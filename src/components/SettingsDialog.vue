@@ -5,9 +5,12 @@ import { buildMcpConfigSnippet } from "../agentBridge";
 import { useTasks } from "../composables/useTasks";
 import { errorText } from "../composables/useToast";
 import { usePlatform } from "../composables/usePlatform";
+import { useAppEvent } from "../composables/useAppEvent";
 import type {
   AgentBindingsOverview,
   AgentBridgeStatus,
+  AiProvider,
+  ClassificationResult,
   PeerSyncStatus,
   TailscaleStatus,
   UpdateInfo,
@@ -19,7 +22,7 @@ const emit = defineEmits<{ close: [] }>();
 // 手机端没有 `tailscale` 命令，列不出其他设备，所以那边改成手动填对端地址
 const { isMobile } = usePlatform();
 const {
-  settings, saveApiKey, saveAiConfig, loadSettings,
+  settings, saveAiConfig, loadSettings,
   setTheme, exportToFile, importData,
   saveWebdav, getWebdavConfig, syncToWebdav, restoreFromWebdav,
   getTailscaleStatus, getPeerSyncStatus, savePeerSyncConfig,
@@ -208,9 +211,7 @@ async function copyMcpConfig() {
   }
 }
 
-const key = ref("");
 const showKey = ref(false);
-const saved = ref(false);
 const theme = ref("light");
 
 const webdav = reactive<WebdavConfig>({ url: "", username: "", password: "" });
@@ -229,8 +230,32 @@ const showPeerSecret = ref(false);
 const peerMsg = ref("");
 const peerBusy = ref(false);
 
-const ai = reactive({ provider: "jevai" as "jevai" | "openai", base_url: "", model: "", api_key: "" });
+const ai = reactive<{
+  provider: AiProvider;
+  base_url: string;
+  model: string;
+  capabilities: string;
+  api_key: string;
+}>({
+  provider: "openai",
+  base_url: "",
+  model: "",
+  capabilities: "",
+  api_key: "",
+});
 const aiMsg = ref("");
+const aiTesting = ref(false);
+
+function syncAiFormFromSettings() {
+  ai.provider = settings.value.ai_provider ?? "openai";
+  ai.base_url = settings.value.ai_base_url ?? "";
+  ai.model = settings.value.ai_model ?? "";
+  ai.capabilities = settings.value.ai_capabilities ?? "";
+}
+
+useAppEvent("settings-changed", () => {
+  void loadSettings().then(syncAiFormFromSettings).catch(() => {});
+});
 
 async function saveAi() {
   aiMsg.value = "";
@@ -243,17 +268,33 @@ async function saveAi() {
   }
 }
 
+async function testAiModel() {
+  aiTesting.value = true;
+  aiMsg.value = "";
+  try {
+    await saveAiConfig({ ...ai });
+    ai.api_key = "";
+    const res = await invoke<ClassificationResult>("classify_task", {
+      description: "测试任务：明天上午发布核心服务安全补丁",
+    });
+    aiMsg.value = `测试通过：Q${res.quadrant}（重要性 ${res.importance_score.toFixed(1)} / 紧急性 ${res.urgency_score.toFixed(1)}）`;
+  } catch (err) {
+    aiMsg.value = `测试失败: ${errorText(err)}`;
+  } finally {
+    aiTesting.value = false;
+  }
+}
+
 function useOllama() {
-  ai.base_url = "http://localhost:11434/v1";
-  if (!ai.model) ai.model = "qwen2.5:7b";
+  ai.provider = "openai";
+  ai.base_url = "http://127.0.0.1:11434/v1";
+  if (!ai.model) ai.model = "qwen3:8b";
 }
 
 onMounted(async () => {
   await loadSettings();
   theme.value = settings.value.theme || "light";
-  ai.provider = settings.value.ai_provider ?? "jevai";
-  ai.base_url = settings.value.ai_base_url ?? "";
-  ai.model = settings.value.ai_model ?? "";
+  syncAiFormFromSettings();
 
   try {
     const saved = await getWebdavConfig();
@@ -275,14 +316,6 @@ const webdavInsecure = computed(() => {
     return false;
   }
 });
-
-async function saveKey() {
-  if (!key.value.trim()) return;
-  await saveApiKey(key.value.trim());
-  saved.value = true;
-  key.value = "";
-  setTimeout(() => (saved.value = false), 2000);
-}
 
 async function switchTheme(t: string) {
   theme.value = t;
@@ -521,42 +554,94 @@ async function doRestore() {
             </div>
           </div>
           <div class="section">
-            <label class="section-label">AI 服务</label>
+            <label class="section-label">AI 决策模型协议（无硬编码，支持 Agent 自然语言配置）</label>
             <div class="theme-row" role="radiogroup" aria-label="AI 服务">
-              <button class="theme-btn" :class="{ active: ai.provider === 'jevai' }" role="radio" :aria-checked="ai.provider === 'jevai'" @click="ai.provider = 'jevai'; saveAi()">TypeSafe AI</button>
-              <button class="theme-btn" :class="{ active: ai.provider === 'openai' }" role="radio" :aria-checked="ai.provider === 'openai'" @click="ai.provider = 'openai'">OpenAI 兼容 / Ollama</button>
+              <button class="theme-btn" :class="{ active: ai.provider === 'openai' }" role="radio" :aria-checked="ai.provider === 'openai'" @click="ai.provider = 'openai'">OpenAI 兼容 / 本地端口</button>
+              <button class="theme-btn" :class="{ active: ai.provider === 'anthropic' }" role="radio" :aria-checked="ai.provider === 'anthropic'" @click="ai.provider = 'anthropic'">Anthropic / Claude</button>
+              <button class="theme-btn" :class="{ active: ai.provider === 'jevai' }" role="radio" :aria-checked="ai.provider === 'jevai'" @click="ai.provider = 'jevai'">SystemOne (JevAI)</button>
             </div>
+            <p class="hint">你也可以直接用自然语言对 Agent 说“把四象限模型改成本地 11434 端口的 qwen3:8b”或指定任意接口、模型和偏好。</p>
           </div>
-          <div v-if="ai.provider === 'openai'" class="section">
-            <label class="section-label">OpenAI 兼容接口</label>
-            <input v-model="ai.base_url" type="text" placeholder="https://api.openai.com/v1" aria-label="接口地址" />
-            <input v-model="ai.model" type="text" placeholder="模型名称，如 gpt-4o-mini、deepseek-chat、qwen2.5:7b" aria-label="模型名称" />
+          <div class="section">
+            <label class="section-label">
+              {{
+                ai.provider === "openai"
+                  ? "OpenAI 兼容接口与模型"
+                  : ai.provider === "anthropic"
+                    ? "Anthropic Messages 接口与模型"
+                    : "SystemOne / JevAI 接口与模型"
+              }}
+            </label>
             <input
-              v-model="ai.api_key"
-              type="password"
-              :placeholder="settings.openai_key_configured ? '已保存 Key（留空则不修改）' : 'API Key（本地 Ollama 可不填）'"
-              aria-label="API Key"
+              v-model="ai.base_url"
+              type="text"
+              :placeholder="
+                ai.provider === 'openai'
+                  ? '接口地址或本地端口，如 http://127.0.0.1:11434/v1、https://api.deepseek.com/v1'
+                  : ai.provider === 'anthropic'
+                    ? '接口地址（留空默认 https://api.anthropic.com，可填自定义代理端口）'
+                    : '接口地址（留空默认 https://api.typesafe.ai/v1/systemone，可填自定义地址）'
+              "
+              aria-label="接口地址"
             />
-            <p class="hint">支持 OpenAI、DeepSeek、通义千问、Moonshot 等兼容接口。<button class="link-btn" @click="useOllama">使用本机 Ollama</button>：任务内容不离开这台电脑。</p>
+            <input
+              v-model="ai.model"
+              type="text"
+              :placeholder="
+                ai.provider === 'openai'
+                  ? '模型名称，如 deepseek-chat、qwen3:8b、gpt-4o-mini'
+                  : ai.provider === 'anthropic'
+                    ? '模型名称，如 claude-sonnet-5-5'
+                    : '模型名称（留空默认 jev-latest，可自定义）'
+              "
+              aria-label="模型名称"
+            />
+            <div class="key-row">
+              <input
+                v-model="ai.api_key"
+                :type="showKey ? 'text' : 'password'"
+                :placeholder="
+                  (ai.provider === 'openai' && settings.openai_key_configured) ||
+                  (ai.provider === 'anthropic' && settings.anthropic_key_configured) ||
+                  (ai.provider === 'jevai' && settings.jevai_key_configured)
+                    ? '已保存 Key（留空则不修改）'
+                    : 'API Key（本地模型可留空；保存在系统凭据管理器）'
+                "
+                aria-label="API Key"
+              />
+              <button class="btn btn-ghost btn-sm" @click="showKey = !showKey">{{ showKey ? "隐藏" : "显示" }}</button>
+            </div>
+            <textarea
+              v-model="ai.capabilities"
+              rows="2"
+              class="cap-input"
+              placeholder="模型功能与决策偏好说明（可选自然语言，如：偏向研发与核心交付，琐事与例会倾向 Q3/Q4）"
+              aria-label="模型功能与决策偏好"
+            ></textarea>
+            <p class="hint">
+              支持 DeepSeek、Qwen、OpenAI、Claude、OpenRouter、vLLM、LM Studio 及任意本地端口服务。
+              <button class="link-btn" @click="useOllama">填入本机 Ollama (11434)</button>
+            </p>
+            <div class="status" :class="settings.api_key_configured ? 'ok' : 'warn'">
+              <span class="dot"></span>{{ settings.api_key_configured ? "当前决策模型已就绪" : "尚未完整配置当前决策模型" }}
+            </div>
             <div class="sync-row">
-              <button class="btn btn-primary btn-sm" :disabled="!ai.base_url.trim() || !ai.model.trim()" @click="saveAi">保存</button>
+              <button
+                class="btn btn-primary btn-sm"
+                :disabled="(ai.provider === 'openai' && (!ai.base_url.trim() || !ai.model.trim())) || (ai.provider === 'anthropic' && !ai.model.trim())"
+                @click="saveAi"
+              >
+                保存配置
+              </button>
+              <button
+                class="btn btn-ghost btn-sm"
+                :disabled="aiTesting || (ai.provider === 'openai' && (!ai.base_url.trim() || !ai.model.trim())) || (ai.provider === 'anthropic' && !ai.model.trim())"
+                @click="testAiModel"
+              >
+                {{ aiTesting ? "测试中…" : "测试决策模型" }}
+              </button>
               <span v-if="aiMsg" class="hint">{{ aiMsg }}</span>
             </div>
-          </div>
-          <div v-else class="section">
-            <label class="section-label">TypeSafe AI (JevAI) API Key</label>
-            <div class="key-row">
-              <input v-model="key" :type="showKey ? 'text' : 'password'" placeholder="sk-..." />
-              <button class="btn btn-ghost btn-sm" @click="showKey = !showKey">显示</button>
-            </div>
-            <p class="hint">前往 <a href="https://dashboard.typesafe.ai" target="_blank" rel="noopener">dashboard.typesafe.ai</a> 获取 Key。Key 保存在系统凭据管理器中。</p>
-            <p class="hint">隐私提示：AI 分类会把你在向导里填写的任务内容发送给所选的 AI 服务；快速添加和手动选象限不会联网。想完全离线可以改用本机 Ollama。</p>
-            <div class="status" :class="settings.api_key_configured ? 'ok' : 'warn'">
-              <span class="dot"></span>{{ settings.api_key_configured ? "AI 分析已启用" : "未配置，AI 分析不可用" }}
-            </div>
-            <button class="btn btn-primary btn-sm" :disabled="!key.trim() || saved" @click="saveKey">
-              {{ saved ? "已保存 ✓" : "保存 Key" }}
-            </button>
           </div>
 
           <div class="section">
@@ -966,6 +1051,18 @@ h3 { font-size: 16px; font-weight: 700; }
 }
 .peer-name { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .peer-meta { font-size: 11px; color: var(--text-muted); word-break: break-all; }
+.cap-input {
+  width: 100%;
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
 .bind-info { min-width: 0; flex: 1; }
 .bind-tag {
   font-size: 10.5px;

@@ -43,15 +43,19 @@ export interface ClassificationResult {
   urgency_label: string;
 }
 
+export type AiProvider = "openai" | "anthropic" | "jevai";
+
 export interface Settings {
   api_key_configured: boolean;
   theme: string;
   webdav_configured: boolean;
-  ai_provider?: "jevai" | "openai";
+  ai_provider?: AiProvider;
   ai_base_url?: string;
   ai_model?: string;
+  ai_capabilities?: string;
   jevai_key_configured?: boolean;
   openai_key_configured?: boolean;
+  anthropic_key_configured?: boolean;
   /** The OS credential store was unavailable, so secrets sit in the local database. */
   secrets_stored_in_plaintext?: boolean;
   /** Whether the AI config (including the API key) travels with WebDAV / peer sync. */
@@ -59,10 +63,12 @@ export interface Settings {
 }
 
 export interface AiConfig {
-  provider: "jevai" | "openai";
+  provider: AiProvider;
   base_url: string;
   model: string;
+  capabilities?: string;
   api_key: string;
+  clear_api_key?: boolean;
 }
 
 

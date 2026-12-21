@@ -42,6 +42,9 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 | `eisenhower_close_popup` | 关闭/隐藏迷你小窗口 |
 | `eisenhower_check_update` | 直接检查官方 GitHub Releases 最新版本，发现更新时自动写入缓存供下次启动提示 |
 | `eisenhower_binding_status` | 查看本软件在 Claude Code / Codex / Cursor / Claude Desktop 中的 MCP 与 Skill 绑定状态 |
+| `eisenhower_get_ai_config` | 查看当前决策模型协议、接口地址/端口、模型名、自然语言功能与偏好描述及 Key 状态（不暴露明文 Key） |
+| `eisenhower_configure_ai_model` | **自然语言配置决策模型**：支持 `openai` 兼容 / `anthropic` / `jevai` 三协议，传 `port` 或 `base_url`、`model`、`capabilities`（模型功能与决策偏好）、可选 `api_key` 与 `test: true` 连通性测试 |
+| `eisenhower_classify_task` | 调用当前已配置的决策模型对任务进行重要性×紧急性评分并返回象限建议 |
 
 ### 一键绑定到 MCP 与 Skill（全局复用）
 

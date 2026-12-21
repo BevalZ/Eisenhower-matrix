@@ -218,6 +218,83 @@ const TOOLS = [
       "查看 Eisenhower Matrix 在 Claude Code、Claude Desktop、Cursor、Codex 等宿主上的 MCP 与 Skill 绑定状态。",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "eisenhower_get_ai_config",
+    description:
+      "查看当前配置的四象限决策模型（协议 provider、接口地址/端口 base_url、模型名 model、自然语言功能与决策偏好 capabilities、API Key 配置状态，不返回明文 Key）。",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "eisenhower_configure_ai_model",
+    description:
+      "通过自然语言直接写入或切换四象限的决策模型配置（支持 OpenAI 兼容 / 本地端口 Ollama / vLLM / DeepSeek / Qwen / Anthropic Claude / 自定义 SystemOne 等，无硬编码）。支持传端口 port 或完整 base_url、模型名 model、自然语言描述的模型功能/决策偏好 capabilities 与可选 api_key，并可设置 test=true 立即验证连通性。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: {
+          type: "string",
+          enum: ["openai", "anthropic", "jevai"],
+          description:
+            "协议类型：openai（推荐，兼容 OpenAI / DeepSeek / 通义千问 / Moonshot / OpenRouter / vLLM / LM Studio / Ollama 本地端口）、anthropic（Claude 或 Anthropic 兼容代理）、jevai（SystemOne 兼容接口）。可省略，将按 base_url/model 自动推断。",
+        },
+        base_url: {
+          type: "string",
+          description:
+            "接口地址（可含端口，如 http://127.0.0.1:11434/v1、http://127.0.0.1:8000、https://api.deepseek.com/v1、https://api.anthropic.com）。",
+        },
+        host: {
+          type: "string",
+          description: "配合 port 使用的主机名，默认 127.0.0.1。",
+        },
+        port: {
+          type: "integer",
+          minimum: 1,
+          maximum: 65535,
+          description: "本地或内网模型服务端口（例如 11434、8000、1234），未传 base_url 时自动拼出接口地址。",
+        },
+        path: {
+          type: "string",
+          description: "配合 port 使用的自定义路径（默认 openai 为 /v1，anthropic 为空）。",
+        },
+        model: {
+          type: "string",
+          description: "模型名称（如 qwen3:8b、deepseek-reasoner、claude-sonnet-5-5、gpt-4o-mini 等）。",
+        },
+        capabilities: {
+          type: "string",
+          description:
+            "用自然语言描述这个决策模型本身的功能、擅长场景与分类偏好（例如“偏向研发架构与线上稳定性，杂务放 Q3/Q4”），将持久化并注入分类提示词。",
+        },
+        api_key: {
+          type: "string",
+          description: "可选 API Key（本地模型可不填；桌面端会存入系统凭据库，不会回显明文）。",
+        },
+        clear_api_key: {
+          type: "boolean",
+          description: "设为 true 时清除当前协议已保存的 API Key。",
+        },
+        test: {
+          type: "boolean",
+          description: "设为 true 时，保存后立即用一条测试任务调用该模型验证接口与评分是否可用。",
+        },
+      },
+    },
+  },
+  {
+    name: "eisenhower_classify_task",
+    description:
+      "使用当前已配置的决策模型对一段任务描述进行重要性×紧急性评分，返回建议的象限与优先级。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        description: {
+          type: "string",
+          description: "任务标题、背景与截止时间描述",
+        },
+      },
+      required: ["description"],
+    },
+  },
 ];
 
 const RESOURCES = [
@@ -358,6 +435,23 @@ export async function executeTool(client, name, args = {}) {
     }
     case "eisenhower_binding_status": {
       return getBindingStatus();
+    }
+    case "eisenhower_get_ai_config": {
+      return await client.call("/v1/ai/config");
+    }
+    case "eisenhower_configure_ai_model": {
+      return await client.call("/v1/ai/config", {
+        method: "PUT",
+        body: args,
+        timeoutMs: args?.test ? 65_000 : 15_000,
+      });
+    }
+    case "eisenhower_classify_task": {
+      return await client.call("/v1/ai/classify", {
+        method: "POST",
+        body: { description: args.description },
+        timeoutMs: 65_000,
+      });
     }
     default:
       throw new Error(`未知工具: ${name}`);

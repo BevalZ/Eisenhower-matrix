@@ -14,11 +14,12 @@ const SERVICE: &str = "com.eisenhower.app";
 pub const API_KEY: &str = "api_key";
 pub const WEBDAV_PASSWORD: &str = "webdav_password";
 pub const OPENAI_API_KEY: &str = "openai_api_key";
+pub const ANTHROPIC_API_KEY: &str = "anthropic_api_key";
 
 /// Set while at least one secret sits in the database in cleartext.
 const PLAINTEXT_FLAG: &str = "secrets_plaintext";
 
-const ALL: [&str; 3] = [API_KEY, WEBDAV_PASSWORD, OPENAI_API_KEY];
+const ALL: [&str; 4] = [API_KEY, WEBDAV_PASSWORD, OPENAI_API_KEY, ANTHROPIC_API_KEY];
 
 /// Android and iOS builds ship without a credential-store backend, so `keyring` is only a
 /// dependency on desktop and these two helpers are the only place that knows about it.
@@ -53,8 +54,26 @@ fn keyring_load(_name: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn keyring_delete(name: &str) {
+    if let Ok(e) = entry(name) {
+        let _ = e.delete_credential();
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn keyring_delete(_name: &str) {}
+
 fn flag(name: &str) -> String {
     format!("{name}_set")
+}
+
+pub fn clear(db: &Db, name: &str) -> Result<(), String> {
+    keyring_delete(name);
+    db.delete_setting(name)?;
+    db.delete_setting(&flag(name))?;
+    refresh_plaintext_flag(db);
+    Ok(())
 }
 
 pub fn set(db: &Db, name: &str, value: &str) -> Result<(), String> {
@@ -96,17 +115,18 @@ pub fn stored_in_plaintext(db: &Db) -> Result<bool, String> {
 }
 
 /// provider 对应的凭据名。
-fn provider_key(provider: &str) -> &'static str {
-    if provider == "openai" {
-        OPENAI_API_KEY
-    } else {
-        API_KEY
+pub fn provider_key(provider: &str) -> &'static str {
+    match provider {
+        "openai" => OPENAI_API_KEY,
+        "anthropic" => ANTHROPIC_API_KEY,
+        _ => API_KEY,
     }
 }
 
 /// 组装随同步一起走的 AI 配置；密钥只在用户允许「同步 AI 密钥」时才带上。
 pub fn ai_sync_snapshot(db: &Db) -> Result<crate::models::SyncAiSettings, String> {
     let (provider, base_url, model, saved_at) = db.ai_config_snapshot()?;
+    let capabilities = db.get_setting("ai_capabilities")?.unwrap_or_default();
     let api_key = if db.sync_ai_key_enabled()? {
         get(db, provider_key(&provider))?
     } else {
@@ -116,6 +136,7 @@ pub fn ai_sync_snapshot(db: &Db) -> Result<crate::models::SyncAiSettings, String
         provider,
         base_url,
         model,
+        capabilities,
         api_key,
         saved_at,
     })

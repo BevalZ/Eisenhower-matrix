@@ -43,6 +43,12 @@ fn notify_tasks_changed() {
     }
 }
 
+fn notify_settings_changed() {
+    if let Some(app) = APP.get() {
+        let _ = app.emit("settings-changed", ());
+    }
+}
+
 fn emit_popup_payload(payload: &AgentPopupPayload) {
     if let Some(app) = APP.get() {
         let _ = app.emit("agent-popup-payload", payload);
@@ -953,6 +959,48 @@ async fn dispatch_bridge(
                 .await
                 .map_err(err_500)?;
             serde_json::to_value(info).map_err(err_500)
+        }
+
+        ("GET", "/v1/ai/config") => {
+            let view = crate::read_ai_config_view(db).map_err(err_500)?;
+            serde_json::to_value(view).map_err(err_500)
+        }
+
+        ("PUT", "/v1/ai/config") | ("POST", "/v1/ai/config") => {
+            let patch: AgentAiConfigPatch = serde_json::from_slice(&req.body)
+                .map_err(|e| err_400(format!("JSON 解析失败: {e}")))?;
+            let run_test = patch.test;
+            let view = crate::apply_ai_config_patch(db, patch).map_err(err_400)?;
+            notify_settings_changed();
+            let mut out = json!({
+                "ok": true,
+                "config": view,
+            });
+            if run_test {
+                match crate::classify_with_db(db, "测试任务：明天上午发布核心服务安全补丁").await {
+                    Ok(res) => {
+                        out["test_ok"] = json!(true);
+                        out["test_result"] = serde_json::to_value(res).map_err(err_500)?;
+                    }
+                    Err(err) => {
+                        out["test_ok"] = json!(false);
+                        out["test_error"] = json!(err);
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        ("POST", "/v1/ai/classify") => {
+            let input: AgentAiClassifyInput = serde_json::from_slice(&req.body)
+                .map_err(|e| err_400(format!("JSON 解析失败: {e}")))?;
+            if input.description.trim().is_empty() {
+                return Err(("400 Bad Request", "description 不能为空".into()));
+            }
+            let res = crate::classify_with_db(db, &input.description)
+                .await
+                .map_err(err_500)?;
+            serde_json::to_value(res).map_err(err_500)
         }
 
         ("GET", "/v1/tasks") => {

@@ -908,6 +908,9 @@ impl Db {
         if !remote.model.is_empty() || !remote.provider.is_empty() {
             self.set_setting("ai_model", remote.model.trim())?;
         }
+        if !remote.capabilities.is_empty() || !remote.provider.is_empty() {
+            self.set_setting("ai_capabilities", remote.capabilities.trim())?;
+        }
         if remote.saved_at > 0 {
             self.set_setting("ai_saved_at", &remote.saved_at.to_string())?;
         }
@@ -1816,6 +1819,7 @@ mod tests {
             provider: "openai".into(),
             base_url: "http://localhost:11434/v1".into(),
             model: "qwen2.5:7b".into(),
+            capabilities: String::new(),
             api_key: None,
             saved_at: 1000,
         })
@@ -1829,6 +1833,7 @@ mod tests {
             provider: "jevai".into(),
             base_url: String::new(),
             model: String::new(),
+            capabilities: String::new(),
             api_key: None,
             saved_at: 500,
         })
@@ -1840,6 +1845,7 @@ mod tests {
             provider: "jevai".into(),
             base_url: String::new(),
             model: String::new(),
+            capabilities: String::new(),
             api_key: None,
             saved_at: 2000,
         })

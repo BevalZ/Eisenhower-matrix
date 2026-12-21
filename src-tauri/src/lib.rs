@@ -104,18 +104,18 @@ async fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, Str
 fn read_settings(db: &Db) -> Result<Settings, String> {
     let theme = db.get_setting("theme")?.unwrap_or_else(|| "light".into());
     let webdav_url = db.get_setting("webdav_url")?;
-    let ai = ai_settings(db)?;
-    let jevai_key = secrets::is_set(db, secrets::API_KEY)?;
-    let openai_key = secrets::is_set(db, secrets::OPENAI_API_KEY)?;
+    let view = read_ai_config_view(db)?;
     Ok(Settings {
-        api_key_configured: if ai.0 == "openai" { !ai.1.is_empty() && !ai.2.is_empty() } else { jevai_key },
+        api_key_configured: view.configured,
         theme,
         webdav_configured: webdav_url.is_some(),
-        ai_provider: ai.0,
-        ai_base_url: ai.1,
-        ai_model: ai.2,
-        jevai_key_configured: jevai_key,
-        openai_key_configured: openai_key,
+        ai_provider: view.provider,
+        ai_base_url: view.base_url,
+        ai_model: view.model,
+        ai_capabilities: view.capabilities,
+        jevai_key_configured: view.jevai_key_configured,
+        openai_key_configured: view.openai_key_configured,
+        anthropic_key_configured: view.anthropic_key_configured,
         secrets_stored_in_plaintext: secrets::stored_in_plaintext(db)?,
         sync_ai_key: db.sync_ai_key_enabled()?,
     })
@@ -127,39 +127,225 @@ fn set_sync_ai_key(enabled: bool, state: tauri::State<AppState>) -> Result<(), S
     state.db.set_sync_ai_key(enabled)
 }
 
-/// (provider, base_url, model)
-fn ai_settings(db: &Db) -> Result<(String, String, String), String> {
-    Ok((
-        db.get_setting("ai_provider")?.unwrap_or_else(|| "jevai".into()),
-        db.get_setting("ai_base_url")?.unwrap_or_default(),
-        db.get_setting("ai_model")?.unwrap_or_default(),
-    ))
+/// (provider, base_url, model, capabilities)
+fn ai_settings(db: &Db) -> Result<(String, String, String, String), String> {
+    let raw_provider = db.get_setting("ai_provider")?;
+    let base_url = db.get_setting("ai_base_url")?.unwrap_or_default();
+    let model = db.get_setting("ai_model")?.unwrap_or_default();
+    let capabilities = db.get_setting("ai_capabilities")?.unwrap_or_default();
+    let provider = match raw_provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => normalize_provider_name(p).unwrap_or_else(|| "openai".into()),
+        None => {
+            if base_url.trim().is_empty()
+                && model.trim().is_empty()
+                && secrets::is_set(db, secrets::API_KEY).unwrap_or(false)
+            {
+                "jevai".into()
+            } else {
+                "openai".into()
+            }
+        }
+    };
+    Ok((provider, base_url, model, capabilities))
+}
+
+fn normalize_provider_name(raw: &str) -> Option<String> {
+    match raw.trim().to_lowercase().as_str() {
+        "openai" | "openai-compatible" | "openai_compatible" | "ollama" | "deepseek" | "vllm" | "local" | "custom" => {
+            Some("openai".into())
+        }
+        "anthropic" | "claude" => Some("anthropic".into()),
+        "jevai" | "typesafe" | "systemone" => Some("jevai".into()),
+        _ => None,
+    }
+}
+
+fn infer_provider(base_url: &str, model: &str) -> Option<String> {
+    let url_l = base_url.to_lowercase();
+    let model_l = model.to_lowercase();
+    if url_l.contains("anthropic.com") || model_l.starts_with("claude-") {
+        return Some("anthropic".into());
+    }
+    if url_l.contains("typesafe.ai") || url_l.contains("/systemone") || model_l.starts_with("jev-") {
+        return Some("jevai".into());
+    }
+    if !base_url.trim().is_empty() {
+        return Some("openai".into());
+    }
+    None
+}
+
+fn build_url_from_port(provider: &str, host: Option<&str>, port: u16, path: Option<&str>) -> String {
+    let h = host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1");
+    let scheme_host = if h.starts_with("http://") || h.starts_with("https://") {
+        if let Ok(mut parsed) = reqwest::Url::parse(h) {
+            if parsed.port().is_none() {
+                let _ = parsed.set_port(Some(port));
+            }
+            parsed.as_str().trim_end_matches('/').to_string()
+        } else {
+            h.trim_end_matches('/').to_string()
+        }
+    } else {
+        format!("http://{h}:{port}")
+    };
+    let clean_path = path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| {
+            if p.starts_with('/') {
+                p.to_string()
+            } else {
+                format!("/{p}")
+            }
+        })
+        .unwrap_or_else(|| match provider {
+            "anthropic" => String::new(),
+            "jevai" => "/v1/systemone".into(),
+            _ => "/v1".into(),
+        });
+    format!("{scheme_host}{clean_path}")
+}
+
+fn validate_http_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "接口地址无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("接口地址需要以 http:// 或 https:// 开头".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn read_ai_config_view(db: &Db) -> Result<AgentAiConfigView, String> {
+    let (provider, base_url, model, capabilities) = ai_settings(db)?;
+    let saved_at = db
+        .get_setting("ai_saved_at")?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let jevai_key = secrets::is_set(db, secrets::API_KEY)?;
+    let openai_key = secrets::is_set(db, secrets::OPENAI_API_KEY)?;
+    let anthropic_key = secrets::is_set(db, secrets::ANTHROPIC_API_KEY)?;
+    let active_key = match provider.as_str() {
+        "openai" => openai_key,
+        "anthropic" => anthropic_key,
+        _ => jevai_key,
+    };
+    let configured = match provider.as_str() {
+        "openai" => !base_url.trim().is_empty() && !model.trim().is_empty(),
+        "anthropic" => !model.trim().is_empty() && (anthropic_key || !base_url.trim().is_empty()),
+        _ => jevai_key || !base_url.trim().is_empty(),
+    };
+    Ok(AgentAiConfigView {
+        provider,
+        base_url,
+        model,
+        capabilities,
+        configured,
+        api_key_configured: active_key,
+        openai_key_configured: openai_key,
+        anthropic_key_configured: anthropic_key,
+        jevai_key_configured: jevai_key,
+        saved_at,
+        supported_providers: vec!["openai".into(), "anthropic".into(), "jevai".into()],
+    })
+}
+
+pub(crate) fn apply_ai_config_patch(
+    db: &Db,
+    patch: AgentAiConfigPatch,
+) -> Result<AgentAiConfigView, String> {
+    let (cur_provider, cur_base_url, cur_model, cur_capabilities) = ai_settings(db)?;
+
+    let raw_base_url_hint = patch.base_url.as_deref().unwrap_or("");
+    let raw_model_hint = patch.model.as_deref().unwrap_or("");
+    let provider = if let Some(ref p) = patch.provider {
+        normalize_provider_name(p).ok_or_else(|| {
+            format!("未知的 AI 协议: {p}（支持 openai / anthropic / jevai）")
+        })?
+    } else if let Some(inferred) = infer_provider(raw_base_url_hint, raw_model_hint) {
+        inferred
+    } else if patch.port.is_some() {
+        "openai".into()
+    } else {
+        cur_provider
+    };
+
+    let base_url = if let Some(ref u) = patch.base_url {
+        let trimmed = u.trim().to_string();
+        if !trimmed.is_empty() {
+            validate_http_url(&trimmed)?;
+        }
+        trimmed
+    } else if let Some(port) = patch.port {
+        let built = build_url_from_port(&provider, patch.host.as_deref(), port, patch.path.as_deref());
+        validate_http_url(&built)?;
+        built
+    } else {
+        cur_base_url
+    };
+
+    let model = match patch.model {
+        Some(m) => m.trim().to_string(),
+        None => cur_model,
+    };
+
+    let capabilities = match patch.capabilities {
+        Some(c) => c.trim().chars().take(4000).collect(),
+        None => cur_capabilities,
+    };
+
+    match provider.as_str() {
+        "openai" => {
+            if base_url.is_empty() {
+                return Err("OpenAI 兼容协议需要提供接口地址（base_url）或本地端口（port）".into());
+            }
+            if model.is_empty() {
+                return Err("请填写模型名称（model）".into());
+            }
+        }
+        "anthropic" => {
+            if model.is_empty() {
+                return Err("Anthropic 协议需要填写模型名称（model）".into());
+            }
+        }
+        "jevai" => {}
+        _ => return Err("未知的 AI 服务".into()),
+    }
+
+    db.set_setting("ai_provider", &provider)?;
+    db.set_setting("ai_base_url", &base_url)?;
+    db.set_setting("ai_model", &model)?;
+    db.set_setting("ai_capabilities", &capabilities)?;
+
+    let key_slot = secrets::provider_key(&provider);
+    if patch.clear_api_key {
+        secrets::clear(db, key_slot)?;
+    } else if let Some(key) = patch.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        secrets::set(db, key_slot, key)?;
+    }
+
+    db.mark_ai_saved()?;
+    read_ai_config_view(db)
 }
 
 #[tauri::command]
 fn save_ai_config(config: AiConfig, state: tauri::State<AppState>) -> Result<(), String> {
-    match config.provider.as_str() {
-        "jevai" => {}
-        "openai" => {
-            let url = config.base_url.trim();
-            let parsed = reqwest::Url::parse(url).map_err(|_| "接口地址无效".to_string())?;
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return Err("接口地址需要以 http:// 或 https:// 开头".into());
-            }
-            if config.model.trim().is_empty() {
-                return Err("请填写模型名称".into());
-            }
-            state.db.set_setting("ai_base_url", url)?;
-            state.db.set_setting("ai_model", config.model.trim())?;
-            if !config.api_key.trim().is_empty() {
-                secrets::set(&state.db, secrets::OPENAI_API_KEY, config.api_key.trim())?;
-            }
-        }
-        _ => return Err("未知的 AI 服务".into()),
-    }
-    state.db.set_setting("ai_provider", &config.provider)?;
-    // 记下保存时间，同步时用它判断谁的 AI 配置更新
-    state.db.mark_ai_saved()
+    let patch = AgentAiConfigPatch {
+        provider: Some(config.provider),
+        base_url: Some(config.base_url),
+        model: Some(config.model),
+        capabilities: Some(config.capabilities),
+        api_key: if config.api_key.trim().is_empty() {
+            None
+        } else {
+            Some(config.api_key)
+        },
+        clear_api_key: config.clear_api_key,
+        ..Default::default()
+    };
+    apply_ai_config_patch(&state.db, patch).map(|_| ())
 }
 
 
@@ -211,18 +397,61 @@ pub(crate) async fn classify_with_db(
     description: &str,
 ) -> Result<ClassificationResult, String> {
     let (imp_bias, urg_bias) = db.get_calibration_bias()?;
-    let (provider, base_url, model) = ai_settings(db)?;
-    if provider == "openai" {
-        if base_url.is_empty() || model.is_empty() {
-            return Err("请先在设置中填写 OpenAI 兼容接口地址和模型".into());
+    let (provider, base_url, model, capabilities) = ai_settings(db)?;
+    let cap_opt = (!capabilities.trim().is_empty()).then_some(capabilities.as_str());
+    match provider.as_str() {
+        "openai" => {
+            if base_url.trim().is_empty() || model.trim().is_empty() {
+                return Err("请先在设置中或通过 Agent 配置决策模型的接口地址（含端口）和模型名称".into());
+            }
+            let key = secrets::get(db, secrets::OPENAI_API_KEY)?;
+            openai::classify(
+                &base_url,
+                key.as_deref(),
+                &model,
+                cap_opt,
+                description,
+                imp_bias,
+                urg_bias,
+            )
+            .await
         }
-        let key = secrets::get(db, secrets::OPENAI_API_KEY)?;
-        return openai::classify(&base_url, key.as_deref(), &model, description, imp_bias, urg_bias).await;
+        "anthropic" => {
+            if model.trim().is_empty() {
+                return Err("请先填写 Anthropic 模型名称".into());
+            }
+            let key = secrets::get(db, secrets::ANTHROPIC_API_KEY)?;
+            if key.is_none() && base_url.trim().is_empty() {
+                return Err("请先填写 Anthropic API Key 或自定义代理地址".into());
+            }
+            openai::classify_anthropic(
+                &base_url,
+                key.as_deref(),
+                &model,
+                cap_opt,
+                description,
+                imp_bias,
+                urg_bias,
+            )
+            .await
+        }
+        _ => {
+            let api_key = secrets::get(db, secrets::API_KEY)?;
+            if api_key.is_none() && base_url.trim().is_empty() {
+                return Err("尚未配置决策模型 API Key 或自定义接口地址".into());
+            }
+            jevai::classify(
+                api_key.as_deref(),
+                (!base_url.trim().is_empty()).then_some(base_url.as_str()),
+                (!model.trim().is_empty()).then_some(model.as_str()),
+                cap_opt,
+                description,
+                imp_bias,
+                urg_bias,
+            )
+            .await
+        }
     }
-    let api_key = secrets::get(db, secrets::API_KEY)?.ok_or(
-        "尚未配置 API Key，请先在设置中填入 TypeSafe AI API Key",
-    )?;
-    jevai::classify(&api_key, description, imp_bias, urg_bias).await
 }
 
 #[tauri::command]

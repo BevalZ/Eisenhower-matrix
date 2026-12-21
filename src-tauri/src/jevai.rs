@@ -2,11 +2,15 @@ use serde_json::json;
 
 use crate::models::*;
 
-const API_URL: &str = "https://api.typesafe.ai/v1/systemone";
+pub const DEFAULT_API_URL: &str = "https://api.typesafe.ai/v1/systemone";
+pub const DEFAULT_MODEL: &str = "jev-latest";
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub async fn classify(
-    api_key: &str,
+    api_key: Option<&str>,
+    base_url: Option<&str>,
+    model: Option<&str>,
+    capabilities: Option<&str>,
     description: &str,
     imp_bias: f64,
     urg_bias: f64,
@@ -28,13 +32,27 @@ pub async fn classify(
 
     // Without today's date the model cannot tell how close "下周五" is.
     let today = chrono::Local::now().format("%Y-%m-%d (%A)");
+    let cap_block = capabilities
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\n\nDecision preferences / model profile:\n{s}"))
+        .unwrap_or_default();
     let state = format!(
-        "Today is {today}. Judge any dates or deadlines relative to today.\n\n{description}"
+        "Today is {today}. Judge any dates or deadlines relative to today.{cap_block}\n\n{description}"
     );
+
+    let endpoint = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_API_URL);
+    let model_name = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MODEL);
 
     let body = json!({
         "state": state,
-        "model": "jev-latest",
+        "model": model_name,
         "questions": {
             "importance": {
                 "type": "score",
@@ -49,11 +67,11 @@ pub async fn classify(
         }
     });
 
-    let resp = crate::http::client()?
-        .post(API_URL)
-        .timeout(TIMEOUT)
-        .bearer_auth(api_key)
-        .json(&body)
+    let mut req = crate::http::client()?.post(endpoint).timeout(TIMEOUT).json(&body);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| {

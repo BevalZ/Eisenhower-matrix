@@ -65,12 +65,15 @@ pub struct Settings {
     pub api_key_configured: bool,
     pub theme: String,
     pub webdav_configured: bool,
-    /// "jevai" or "openai" (any OpenAI-compatible endpoint, including Ollama).
+    /// "openai" (OpenAI-compatible / Ollama / local port), "anthropic", or "jevai" (SystemOne).
     pub ai_provider: String,
     pub ai_base_url: String,
     pub ai_model: String,
+    /// Natural-language description of model capabilities / decision preferences.
+    pub ai_capabilities: String,
     pub jevai_key_configured: bool,
     pub openai_key_configured: bool,
+    pub anthropic_key_configured: bool,
     /// The OS credential store was unavailable and a secret had to be kept in the database.
     pub secrets_stored_in_plaintext: bool,
     /// Whether the AI config (including the API key) travels with WebDAV / peer sync.
@@ -80,11 +83,63 @@ pub struct Settings {
 #[derive(Debug, Deserialize)]
 pub struct AiConfig {
     pub provider: String,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
     pub model: String,
+    /// Natural-language capability / decision preference hint injected into classification prompts.
+    #[serde(default)]
+    pub capabilities: String,
     /// Empty = keep the saved key.
     #[serde(default)]
     pub api_key: String,
+    /// True = remove the saved key for this provider.
+    #[serde(default)]
+    pub clear_api_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentAiConfigView {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub capabilities: String,
+    pub configured: bool,
+    pub api_key_configured: bool,
+    pub openai_key_configured: bool,
+    pub anthropic_key_configured: bool,
+    pub jevai_key_configured: bool,
+    pub saved_at: i64,
+    pub supported_providers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentAiConfigPatch {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    #[serde(default)]
+    pub test: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentAiClassifyInput {
+    pub description: String,
 }
 
 
@@ -167,6 +222,8 @@ pub struct SyncAiSettings {
     pub base_url: String,
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub capabilities: String,
     #[serde(default)]
     pub api_key: Option<String>,
     /// 本机最后一次保存 AI 配置的时间（ms）：谁的更新就用谁的，避免旧设备覆盖新配置。

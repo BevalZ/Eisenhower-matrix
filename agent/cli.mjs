@@ -74,6 +74,8 @@ function printHelp() {
   stats                       查看统计摘要
   popup                       弹出迷你交互小窗口（--mode board|focus|pick|review --title --message --quadrant --proposals <json> --wait --timeout <ms> --no-browser）
   events                      拉取用户在小窗口发送给 Agent 的事件（--since <seq>）
+  ai-config                   查看或配置决策模型（--provider openai|anthropic|jevai --base-url <url> --host <h> --port <p> --model <m> --capabilities "..." --api-key <k> --clear-key --test）
+  classify <description>      使用当前配置的决策模型对任务进行四象限打分分类
   check-update                检查 GitHub Releases 最新版本（发现新版会写入下次启动提示缓存）
   platform                    识别当前终端系统/架构及推荐的桌面端安装包格式
   fetch-app                   依据当前终端系统（Linux/Windows/macOS）自动从官方 Release 拉取对应安装包（--dest <dir> --platform linux|win32|darwin --arch x64|arm64 --prefer portable|deb --dry-run）
@@ -310,6 +312,56 @@ async function main() {
       case "events": {
         const since = flags.since ? Number(flags.since) : 0;
         result = await client.call(`/v1/events?since_seq=${since}`);
+        break;
+      }
+      case "ai-config": {
+        const hasWrite =
+          flags.provider !== undefined ||
+          flags["base-url"] !== undefined ||
+          flags.url !== undefined ||
+          flags.host !== undefined ||
+          flags.port !== undefined ||
+          flags.path !== undefined ||
+          flags.model !== undefined ||
+          flags.capabilities !== undefined ||
+          flags["api-key"] !== undefined ||
+          flags["clear-key"] !== undefined ||
+          flags.test !== undefined;
+        if (!hasWrite) {
+          result = await client.call("/v1/ai/config");
+        } else {
+          const patch = {
+            ...(typeof flags.provider === "string" ? { provider: flags.provider } : {}),
+            ...(typeof flags["base-url"] === "string"
+              ? { base_url: flags["base-url"] }
+              : typeof flags.url === "string"
+                ? { base_url: flags.url }
+                : {}),
+            ...(typeof flags.host === "string" ? { host: flags.host } : {}),
+            ...(flags.port !== undefined ? { port: Number(flags.port) } : {}),
+            ...(typeof flags.path === "string" ? { path: flags.path } : {}),
+            ...(typeof flags.model === "string" ? { model: flags.model } : {}),
+            ...(typeof flags.capabilities === "string" ? { capabilities: flags.capabilities } : {}),
+            ...(typeof flags["api-key"] === "string" ? { api_key: flags["api-key"] } : {}),
+            ...(flags["clear-key"] ? { clear_api_key: true } : {}),
+            ...(flags.test ? { test: true } : {}),
+          };
+          result = await client.call("/v1/ai/config", {
+            method: "PUT",
+            body: patch,
+            timeoutMs: patch.test ? 65_000 : 15_000,
+          });
+        }
+        break;
+      }
+      case "classify": {
+        const description = positionals.slice(1).join(" ").trim() || String(flags.desc || "").trim();
+        if (!description) throw new Error('请提供任务描述，例如: classify "明天上线前修复支付超时"');
+        result = await client.call("/v1/ai/classify", {
+          method: "POST",
+          body: { description },
+          timeoutMs: 65_000,
+        });
         break;
       }
       case "check-update": {

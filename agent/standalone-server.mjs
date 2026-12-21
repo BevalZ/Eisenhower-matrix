@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { applyAiConfigPatch, classifyWithDb, readAiConfig } from "./ai.mjs";
 import { AgentTaskDb } from "./db.mjs";
 import { getDbPath } from "./paths.mjs";
 import { fetchLatestRelease, savePendingUpdateToDb } from "./updater.mjs";
@@ -488,6 +489,36 @@ export class StandaloneAgentServer {
       const info = await fetchLatestRelease();
       savePendingUpdateToDb(this.db, info);
       return info;
+    }
+
+    if (method === "GET" && pathname === "/v1/ai/config") {
+      return readAiConfig(this.db);
+    }
+
+    if ((method === "PUT" || method === "POST") && pathname === "/v1/ai/config") {
+      const body = await readJsonBody(req);
+      const config = applyAiConfigPatch(this.db, body);
+      const out = { ok: true, config };
+      if (body?.test) {
+        try {
+          out.test_result = await classifyWithDb(
+            this.db,
+            "测试任务：明天上午发布核心服务安全补丁",
+          );
+          out.test_ok = true;
+        } catch (err) {
+          out.test_ok = false;
+          out.test_error = err.message || String(err);
+        }
+      }
+      return out;
+    }
+
+    if (method === "POST" && pathname === "/v1/ai/classify") {
+      const body = await readJsonBody(req);
+      const description = String(body?.description || "").trim();
+      if (!description) throw new Error("description 不能为空");
+      return await classifyWithDb(this.db, description);
     }
 
     if (method === "GET" && pathname === "/v1/tasks") {

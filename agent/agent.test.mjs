@@ -5,8 +5,17 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  applyAiConfigPatch,
+  classifyWithDb,
+  normalizeAnthropicEndpoint,
+  normalizeOpenAiEndpoint,
+  parseScoreReply,
+  readAiConfig,
+} from "./ai.mjs";
 import { bindAgentTargets, getBindingStatus, unbindAgentTargets } from "./bind.mjs";
 import { EisenhowerBridgeClient } from "./bridge-client.mjs";
+import { AgentTaskDb } from "./db.mjs";
 import { executeTool, handleRpcMessage } from "./mcp-server.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
 import {
@@ -466,5 +475,134 @@ test("bindAgentTargets and unbindAgentTargets preserve unrelated MCP entries and
     assert.equal(fs.existsSync(skillFile), false);
   } finally {
     fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test("dynamic decision model configuration via MCP supports port, custom protocol, capabilities, and reasoning models", async () => {
+  assert.equal(normalizeOpenAiEndpoint("http://127.0.0.1:11434"), "http://127.0.0.1:11434/v1/chat/completions");
+  assert.equal(normalizeOpenAiEndpoint("http://127.0.0.1:11434/v1"), "http://127.0.0.1:11434/v1/chat/completions");
+  assert.equal(normalizeAnthropicEndpoint("https://api.anthropic.com"), "https://api.anthropic.com/v1/messages");
+  assert.deepEqual(
+    parseScoreReply('<think>draft {wrong: true}</think>\n```json\n{"importance": 3.5, "urgency": 2.8}\n```'),
+    { importance: 3.5, urgency: 2.8 },
+  );
+
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  try {
+    // 1. Fresh DB has no built-in JevAI key and defaults to non-hardcoded OpenAI-compatible mode.
+    const initial = await executeTool(client, "eisenhower_get_ai_config", {});
+    assert.equal(initial.jevai_key_configured, false);
+    assert.equal(initial.openai_key_configured, false);
+    assert.equal(initial.anthropic_key_configured, false);
+    assert.equal(initial.configured, false);
+
+    // 2. Agent configures local decision model by port + model + natural-language capabilities.
+    const configured = await executeTool(client, "eisenhower_configure_ai_model", {
+      port: 11434,
+      model: "qwen3:8b",
+      capabilities: "偏向研发架构与线上稳定性，行政杂务优先放到 Q3/Q4",
+      api_key: "sk-local-secret-should-not-echo",
+    });
+    assert.equal(configured.ok, true);
+    assert.equal(configured.config.provider, "openai");
+    assert.equal(configured.config.base_url, "http://127.0.0.1:11434/v1");
+    assert.equal(configured.config.model, "qwen3:8b");
+    assert.match(configured.config.capabilities, /线上稳定性/);
+    assert.equal(configured.config.api_key_configured, true);
+    assert.equal(JSON.stringify(configured).includes("sk-local-secret-should-not-echo"), false);
+
+    // 3. Switch to Anthropic protocol via model name inference + custom endpoint.
+    const anthropicRes = await executeTool(client, "eisenhower_configure_ai_model", {
+      base_url: "http://127.0.0.1:8088",
+      model: "claude-sonnet-5-5",
+      capabilities: "聚焦长期高价值战略目标",
+    });
+    assert.equal(anthropicRes.config.provider, "anthropic");
+    assert.equal(anthropicRes.config.base_url, "http://127.0.0.1:8088");
+
+    // 4. Verify direct multi-protocol classifyWithDb against mock fetch (OpenAI reasoning + Anthropic + custom SystemOne).
+    const db = new AgentTaskDb(dbPath);
+    try {
+      applyAiConfigPatch(db, {
+        provider: "openai",
+        port: 8000,
+        model: "deepseek-r1",
+        capabilities: "重视生产故障",
+      });
+      let seenPrompt = "";
+      const r1 = await classifyWithDb(db, "修复生产支付超时", {
+        fetchImpl: async (url, init) => {
+          assert.equal(url, "http://127.0.0.1:8000/v1/chat/completions");
+          const body = JSON.parse(init.body);
+          seenPrompt = body.messages[0].content;
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                choices: [
+                  { message: { content: '<think>分析中 {x:1}</think>{"importance": 3.8, "urgency": 3.9}' } },
+                ],
+              };
+            },
+          };
+        },
+      });
+      assert.match(seenPrompt, /重视生产故障/);
+      assert.equal(r1.quadrant, 1);
+
+      applyAiConfigPatch(db, {
+        provider: "anthropic",
+        base_url: "http://127.0.0.1:9000",
+        model: "claude-sonnet-5-5",
+        api_key: "sk-ant-test",
+      });
+      const r2 = await classifyWithDb(db, "季度架构演进规划", {
+        fetchImpl: async (url, init) => {
+          assert.equal(url, "http://127.0.0.1:9000/v1/messages");
+          assert.equal(init.headers["x-api-key"], "sk-ant-test");
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                content: [{ type: "text", text: '{"importance": 3.5, "urgency": 1.2}' }],
+              };
+            },
+          };
+        },
+      });
+      assert.equal(r2.quadrant, 2);
+
+      // Custom JevAI/SystemOne endpoint (no hardcoded URL or model).
+      applyAiConfigPatch(db, {
+        provider: "jevai",
+        base_url: "http://127.0.0.1:9100/custom/decision",
+        model: "my-decision-v2",
+      });
+      const r3 = await classifyWithDb(db, "回复普通推广邮件", {
+        fetchImpl: async (url, init) => {
+          assert.equal(url, "http://127.0.0.1:9100/custom/decision");
+          assert.equal(JSON.parse(init.body).model, "my-decision-v2");
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { answers: { importance: { score: 0.8 }, urgency: { score: 1.0 } } };
+            },
+          };
+        },
+      });
+      assert.equal(r3.quadrant, 4);
+
+      const finalCfg = readAiConfig(db);
+      assert.equal(finalCfg.model, "my-decision-v2");
+    } finally {
+      db.close();
+    }
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
