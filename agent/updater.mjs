@@ -25,7 +25,7 @@ export function getCurrentVersion() {
   } catch {
     /* fallback */
   }
-  return "3.5.1";
+  return "3.5.2";
 }
 
 export function parseSemver(raw) {

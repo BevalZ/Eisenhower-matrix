@@ -72,14 +72,15 @@ jobs:
           tagName: ${{ github.event.inputs.tag || github.ref_name }}
           releaseName: "Eisenhower Matrix ${{ github.event.inputs.tag || github.ref_name }}"
           releaseBody: |
-            ## 本次更新（v3.5.1）
+            ## 本次更新（v3.5.2）
 
-            - **解耦决策模型硬编码（多协议动态切换）**：不再绑定 JevAI 接口与模型，同时支持 **OpenAI 兼容 / 本地端口**（DeepSeek、Qwen、OpenAI、OpenRouter、vLLM、LM Studio、Ollama 等，自动兼容 `<think>` 推理块）、**Anthropic Messages**（Claude 及兼容代理）和自定义 **SystemOne** 接口；数据库与安装包中不内置任何第三方 API Key
-            - **Agent 自然语言直写决策模型配置**：新增 MCP 工具 `eisenhower_get_ai_config` / `eisenhower_configure_ai_model` / `eisenhower_classify_task` 与 CLI `ai-config` / `classify`，可直接在对话中指定接口地址或本地端口、模型名、自然语言模型功能与决策偏好（`capabilities`）并一键测试连通性
-            - **终端一键原地升级**：新增 `node agent/cli.mjs upgrade`（`npm run agent:upgrade`），在终端一条命令即可完成拉取最新代码、按当前终端系统下载最新安装包（Linux AppImage 自动装至 `~/.local/bin/eisenhower-matrix`、Windows 便携版自动就位）并刷新 MCP 与 Skill 绑定
-            - **桌面端专注发布**：常规推送与桌面 Release 仅并行打包 Windows、macOS（arm64 + x64）与 Linux，Android 改为手动按需触发，不再占用常规构建队列
+            - **修复启动时序竞态报错（`state not managed for field 'state' on command 'get_tasks_delta'`）**：
+              - 将 `tauri.conf.json` / `tauri.android.conf.json` 中所有窗口设为 `"create": false`，改为在 `AppState` 与 SQLite 数据库完全初始化并注册（`manage`）之后再按配置逐个创建窗口；桌面端同时在 `tauri::Builder` 阶段预注册 `AppState`，彻底消除前端先于后端状态就绪发起 IPC 调用的问题
+              - 打开 SQLite 时设置 5 秒 `busy_timeout`，避免桌面端与 Agent 独立服务并发访问 `tasks.db` 时偶发锁库
+              - 前端首屏加载补充针对状态初始化中的轻量重试兜底
+            - **包含 v3.5.1 全部特性**：多协议动态决策模型（OpenAI 兼容 / 本地端口 / Anthropic / SystemOne）、Agent 自然语言配置模型与能力偏好、终端一键原地升级（`node agent/cli.mjs upgrade`）
 
-            任务数据结构与同步协议保持向后兼容，可从 3.4.x / 3.5.0 平滑升级。
+            任务数据结构与同步协议保持向后兼容，可从 3.4.x / 3.5.x 平滑升级。
 
             ## 安装
 
@@ -91,8 +92,6 @@ jobs:
 
             **终端一键升级（已安装用户）**：
             ```bash
-            npm run agent:upgrade
-            # 或任意目录运行：
             node agent/cli.mjs upgrade
             ```
 

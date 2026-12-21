@@ -4,6 +4,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "四象限任务管理器",
         "width": 1100,
         "height": 750,

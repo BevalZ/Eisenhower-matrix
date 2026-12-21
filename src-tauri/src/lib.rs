@@ -1005,9 +1005,36 @@ fn parse_launch_options() -> LaunchOptions {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_dialog::init());
+
+    // 桌面端必须在创建任何 WebView 窗口之前注册 AppState。
+    // Tauri 2 会先创建 tauri.conf.json 中配置的窗口再执行 .setup()，若把 app.manage()
+    // 放在 .setup() 里，主窗口 WebView 往往在 .setup() 完成前就调用 get_tasks_delta，
+    // 触发 "state not managed for field `state` on command `get_tasks_delta`"。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(base) = dirs::data_dir() {
+        let dir = base.join("eisenhower-matrix");
+        match Db::open(dir.join("tasks.db")) {
+            Ok(db) => {
+                let db = Arc::new(db);
+                let sync = Arc::new(SyncControl::new());
+                let agent_ctrl = Arc::new(AgentControl::new(dir.clone()));
+                builder = builder.manage(AppState {
+                    db,
+                    sync,
+                    agent: agent_ctrl,
+                    data_dir: dir,
+                });
+            }
+            Err(err) => {
+                eprintln!("[eisenhower] 预初始化数据库失败，将在 setup 中重试: {err}");
+            }
+        }
+    }
+
+    builder
         .invoke_handler(tauri::generate_handler![
             get_tasks,
             get_tasks_delta,
@@ -1063,29 +1090,58 @@ pub fn run() {
             platform,
         ])
         .setup(|app| {
-            // 手机上没有「悬浮球」与「Agent 迷你窗」这种多窗口形态：tauri.android.conf.json 已经去掉了它们，
-            // 这里再兜一层，万一仍被创建出来也立刻关掉，免得挡住看板。
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            for label in ["floating-ball", "agent-popup"] {
-                if let Some(win) = app.get_webview_window(label) {
-                    let _ = win.close();
+            sync::set_app(app.handle().clone());
+            agent::set_app(app.handle().clone());
+
+            // 桌面端已在 Builder 阶段预注册 AppState；移动端（依赖 app_data_dir）或预初始化回退在此注册。
+            let (dir, db, sync, agent_ctrl) = if let Some(existing) = app.try_state::<AppState>() {
+                (
+                    existing.data_dir.clone(),
+                    Arc::clone(&existing.db),
+                    Arc::clone(&existing.sync),
+                    Arc::clone(&existing.agent),
+                )
+            } else {
+                let dir = data_dir(app.handle())?;
+                let db = Arc::new(Db::open(dir.join("tasks.db"))?);
+                let sync = Arc::new(SyncControl::new());
+                let agent_ctrl = Arc::new(AgentControl::new(dir.clone()));
+                app.manage(AppState {
+                    db: Arc::clone(&db),
+                    sync: Arc::clone(&sync),
+                    agent: Arc::clone(&agent_ctrl),
+                    data_dir: dir.clone(),
+                });
+                (dir, db, sync, agent_ctrl)
+            };
+
+            // 所有窗口在 tauri.conf.json / tauri.android.conf.json 中均设为 "create": false，
+            // 统一在 AppState 确定注册完成后再按配置创建，彻底杜绝前端先于 app.manage() 调用命令的竞态。
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let launch = parse_launch_options();
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let Some(payload) = launch.popup_payload {
+                agent_ctrl.set_popup_payload(payload);
+            }
+
+            let window_configs = app.config().app.windows.clone();
+            for window_config in window_configs {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if matches!(window_config.label.as_str(), "floating-ball" | "agent-popup") {
+                    continue;
+                }
+                #[allow(unused_mut)]
+                let mut window_config = window_config;
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if launch.popup_only && window_config.label == "main" {
+                    window_config.visible = false;
+                }
+                if app.get_webview_window(&window_config.label).is_none() {
+                    tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?
+                        .build()?;
                 }
             }
 
-            // The database is opened here rather than while building the app, because the
-            // mobile data directory is only known once the app handle exists.
-            let dir = data_dir(app.handle())?;
-            let db = Arc::new(Db::open(dir.join("tasks.db"))?);
-            sync::set_app(app.handle().clone());
-            agent::set_app(app.handle().clone());
-            let sync = Arc::new(SyncControl::new());
-            let agent_ctrl = Arc::new(AgentControl::new(dir.clone()));
-            app.manage(AppState {
-                db: Arc::clone(&db),
-                sync: Arc::clone(&sync),
-                agent: Arc::clone(&agent_ctrl),
-                data_dir: dir.clone(),
-            });
             // 后台同步内置 MCP Server 与 Skill 文件，方便独立安装包一键绑定复用。
             let bundle_dir = dir;
             std::thread::spawn(move || binding::sync_bundled_agent_files(&bundle_dir));
@@ -1110,14 +1166,7 @@ pub fn run() {
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                let launch = parse_launch_options();
-                if let Some(payload) = launch.popup_payload {
-                    agent_ctrl.set_popup_payload(payload);
-                }
                 if launch.popup_only {
-                    if let Some(main) = app.get_webview_window("main") {
-                        let _ = main.hide();
-                    }
                     let _ = agent::show_popup_window(Some(true), None, None);
                 }
                 let bridge_enabled = db.get_setting("agent_bridge_enabled").unwrap_or(None);

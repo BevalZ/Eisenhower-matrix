@@ -49,6 +49,7 @@ impl Db {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let conn = Connection::open(&path).map_err(|e| e.to_string())?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         let db = Db {
             conn: Mutex::new(conn),
             generation: AtomicU64::new(1),

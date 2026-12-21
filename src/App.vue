@@ -75,11 +75,25 @@ async function openAgentPopup() {
   }
 }
 
+async function retryIfStateStarting<T>(fn: () => Promise<T>): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (i >= 8 || !String(err).toLowerCase().includes("state not managed")) throw err;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+  }
+}
+
 onMounted(async () => {
   window.addEventListener("keydown", onGlobalKeyDown);
   document.addEventListener("visibilitychange", onVisibilityChange);
   // Both loads are independent: one failing still applies the theme and reports its own reason.
-  const [tasksResult, settingsResult] = await Promise.allSettled([loadTasks(), loadSettings()]);
+  const [tasksResult, settingsResult] = await Promise.allSettled([
+    retryIfStateStarting(() => loadTasks()),
+    retryIfStateStarting(() => loadSettings()),
+  ]);
   if (settingsResult.status === "fulfilled") applyTheme(settings.value.theme || "light");
   if (tasksResult.status === "rejected") showError("读取任务失败", tasksResult.reason);
   if (settingsResult.status === "rejected") showError("读取设置失败", settingsResult.reason);
