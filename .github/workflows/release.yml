@@ -72,39 +72,32 @@ jobs:
           tagName: ${{ github.event.inputs.tag || github.ref_name }}
           releaseName: "Eisenhower Matrix ${{ github.event.inputs.tag || github.ref_name }}"
           releaseBody: |
-            ## 本次更新
+            ## 本次更新（v3.5.0）
 
-            - **大列表明显更快**：任务量上千以后，看板只渲染屏幕上看得见的卡片（一万条任务常驻 DOM 从 10,000 张降到 36 张），滚动、拖拽不再卡；实测一万条任务打开看板从约 17 秒降到约 3 秒
-            - **刷新只传变化的部分**：同步、拖拽、编辑之后不再整表重读，只读取真正改动的那几行；批量导入 / WebDAV 恢复 / 多端同步后仍会自动做一次完整校对
-            - **内存与启动**：主窗口与悬浮球按需加载（悬浮球不再加载任务列表），统计页、设置、向导打开时才加载
-            - **细节**：截止提醒只在有截止时间的任务上刷新，导入导出与统计查询移到后台线程，SQLite 查询加了索引
+            - **Agent 友好模式 & 迷你交互小窗**：支持由 Claude Code / Cursor / Codex 等智能体直接唤起置顶迷你小窗口（`agent-popup`），支持列表 / 2×2 四象限视图、人机协同提案审核（勾选、改象限、附言）并实时把结果回传给对话
+            - **MCP 与 Skill 一键全局绑定**：安装包内置 MCP Server 与标准 `SKILL.md`；在「设置 → Agent」或运行 `node agent/cli.mjs bind --target all` 即可非破坏性绑定到 Claude Code、Codex、Cursor、Claude Desktop，全局复用
+            - **自动更新（下次启动提示）**：内置官方 GitHub Releases 发布地址，桌面端与 Android 启动后后台静默检查并在**下一次启动时**弹窗提醒下载（零网络阻塞），同时支持在「设置 → 常规」手动检查与开关
+            - **按终端自动拉取软件**：新增 `AGENT_INSTALL.md` 与 `node agent/cli.mjs fetch-app`，智能体可根据当前终端平台（Windows / macOS arm64 & x64 / Linux AppImage & deb）自动识别并拉取对应安装包
 
-            任务数据结构与同步协议没有改动，与 3.4.3 及更早版本互相兼容。
+            任务数据结构与同步协议保持向后兼容，可从 3.4.x 平滑升级。
 
             ## 功能一览
 
-            - **Android 端**：arm64 APK（Android 7.0+），看板、统计、AI 对话式新建都可用；触屏上下滑动滚动列表，按住卡片约 0.26 秒后再拖动即可移动 / 排序
-            - **同步**：WebDAV 合并同步（手机 ↔ 电脑）与 Tailscale 直连（桌面自动发现设备、手机手动填地址），任务按修改时间合并
-            - **AI**：对话式创建任务，自动判断重要性与紧急性，并按你的修正持续校准
-            - **桌面端**：四象限拖拽看板、统计面板、深浅主题、JSON 导入导出、悬浮球模式
+            - **Agent 联动**：本地回环 Bridge（`127.0.0.1` + 随机 Bearer Token）、MCP Server、CLI 与无桌面端时的 Node 22 独立回退模式
+            - **Android 端**：arm64 APK（Android 7.0+），看板、统计、AI 对话式新建与自动更新提示均可用
+            - **同步**：WebDAV 合并同步（手机 ↔ 电脑）与 Tailscale 直连，任务按修改时间合并
+            - **桌面端**：四象限拖拽看板、统计面板、深浅主题、JSON 导入导出、悬浮球模式、Agent 迷你小窗
 
             ## 安装
 
             | 平台 | 文件 |
             |------|------|
-            | Windows | NSIS 安装版 `.exe` 或便携版 `.exe`（免安装） |
-            | macOS | `.dmg`（Intel / Apple Silicon） |
-            | Linux | `.deb` 或 `.AppImage` |
+            | Windows | NSIS 安装版 `.exe` 或便携版 `*_portable.exe`（免安装） |
+            | macOS | `.dmg`（Apple Silicon `aarch64` / Intel `x64`） |
+            | Linux | `.AppImage` 或 `.deb` |
             | Android | `Eisenhower-Matrix_*_android-arm64-release.apk`（正式签名） |
 
-            手机安装：下载 APK 后需要允许「未知来源」安装。Android 包已使用上传密钥正式签名，同时产出可上传 Google Play 的 AAB。
-
-            ## 首次使用
-
-            1. 安装后打开应用
-            2. 点击右上角 ⚙ 设置，配置 TypeSafe AI API Key（可选）
-            3. 点击任意象限的空白处新建任务
-            4. 手机与电脑之间：用「设置 → WebDAV 同步」，或两端都开 Tailscale 后在「多端」里直连同步
+            **智能体一键安装**：把 `https://raw.githubusercontent.com/BevalZ/Eisenhower-matrix/main/AGENT_INSTALL.md` 发给任意 Agent 即可按当前终端系统自动拉取软件并绑定 MCP 与 Skill。
 
           releaseDraft: false
           prerelease: false
