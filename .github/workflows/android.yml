@@ -8,13 +8,11 @@
 #
 # Only arm64 (`aarch64`) is built: it covers every phone from ~2016 on and keeps the remote
 # build short. Add armv7 by extending the `--target` value below (and the rust targets step).
+# Android builds are manual-only (`workflow_dispatch`) so regular pushes and desktop releases
+# never enqueue Android builds.
 name: Android
 
 on:
-  push:
-    branches: [main, "feat/**", "ci/**"]
-    tags: ["v*"]
-    paths-ignore: ["**.md", "LICENSE", "docs/**", "scripts/**", ".gitignore"]
   workflow_dispatch:
     inputs:
       release:

@@ -140,9 +140,16 @@ node agent/cli.mjs check-update
 - **检查软件更新与绑定状态**
   > 「检查一下 Eisenhower Matrix 有没有新版本，顺便看看 MCP 和 Skill 绑定状态。」
 
-### 常用维护命令
+### 常用维护与终端一键升级命令
 
 ```bash
+# 终端一键原地升级（自动拉取最新代码、构建、按当前终端下载最新安装包并刷新 MCP/Skill 绑定）
+npm run agent:upgrade
+# Windows 如需直接安装免安装便携版：
+node agent/cli.mjs upgrade --prefer portable
+# Linux 如需拉取 .deb：
+node agent/cli.mjs upgrade --prefer deb
+
 # 重新同步绑定
 npm run agent:bind
 

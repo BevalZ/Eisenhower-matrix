@@ -4,6 +4,7 @@ name: Desktop Build
 
 on:
   push:
+    tags-ignore: ["v*"]
     paths-ignore: ["**.md", "LICENSE"]
   workflow_dispatch:
 

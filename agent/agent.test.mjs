@@ -23,7 +23,9 @@ import {
   downloadPlatformPackage,
   fetchLatestRelease,
   isNewerVersion,
+  parseExpandedAssetsHtml,
   pickPlatformAsset,
+  upgradeInstallation,
 } from "./updater.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -321,12 +323,23 @@ test("updater compares semver, selects platform assets, and parses GitHub releas
   assert.equal(info.latest_version, "3.5.0");
   assert.match(info.notes, /MCP\/Skill/);
 
-  // Rate-limited API (403) falls back to releases/latest redirect URL.
+  // Rate-limited API (403) falls back to releases/latest redirect URL + expanded_assets HTML.
   const fallbackInfo = await fetchLatestRelease({
     currentVersion: "3.4.4",
+    platform: "linux",
+    arch: "x64",
     fetchImpl: async (url) => {
       if (url.includes("api.github.com")) {
         return { ok: false, status: 403 };
+      }
+      if (url.includes("expanded_assets")) {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return `<a href="/BevalZ/Eisenhower-matrix/releases/download/v3.6.0/Eisenhower%20Matrix_3.6.0_amd64.AppImage">dl</a>`;
+          },
+        };
       }
       return {
         ok: false,
@@ -337,6 +350,13 @@ test("updater compares semver, selects platform assets, and parses GitHub releas
       };
     },
   });
+  assert.equal(fallbackInfo.latest_version, "3.6.0");
+  assert.equal(fallbackInfo.asset_name, "Eisenhower Matrix_3.6.0_amd64.AppImage");
+  assert.equal(
+    fallbackInfo.download_url,
+    "https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.6.0/Eisenhower%20Matrix_3.6.0_amd64.AppImage",
+  );
+  assert.equal(parseExpandedAssetsHtml("").length, 0);
   assert.equal(fallbackInfo.has_update, true);
   assert.equal(fallbackInfo.latest_version, "3.6.0");
   assert.equal(
@@ -428,6 +448,33 @@ test("detectTerminalTarget and downloadPlatformPackage select and fetch OS-speci
       fetchImpl: fakeFetch,
     });
     assert.equal(winRes.asset_name, "Eisenhower_3.5.0_x64_portable.exe");
+
+    // Verify terminal one-command upgradeInstallation installs Linux AppImage and syncs MCP/Skill bindings.
+    const upgradeHome = fs.mkdtempSync(path.join(os.tmpdir(), "eisenhower-upgrade-home-"));
+    try {
+      const upgradeRes = await upgradeInstallation({
+        repoRoot: tmpDir, // no .git / package.json, exercises download + install + binding sync cleanly
+        destDir: path.join(tmpDir, "dl"),
+        installDir: path.join(upgradeHome, ".local", "bin"),
+        platform: "linux",
+        arch: "x64",
+        homeDir: upgradeHome,
+        bindAll: true,
+        fetchImpl: fakeFetch,
+      });
+      assert.equal(upgradeRes.ok, true);
+      assert.equal(upgradeRes.to_version, "3.5.0");
+      assert.equal(upgradeRes.app.status, "installed");
+      assert.equal(fs.existsSync(upgradeRes.installed_bin), true);
+      assert.equal(upgradeRes.bindings.status, "synced");
+      const claudeCfg = JSON.parse(fs.readFileSync(path.join(upgradeHome, ".claude.json"), "utf8"));
+      assert.equal(
+        claudeCfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_APP_BIN,
+        upgradeRes.installed_bin,
+      );
+    } finally {
+      fs.rmSync(upgradeHome, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -4,7 +4,12 @@ import { EisenhowerBridgeClient } from "./bridge-client.mjs";
 import { startMcpStdio } from "./mcp-server.mjs";
 import { getDbPath } from "./paths.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
-import { detectTerminalTarget, downloadPlatformPackage, fetchLatestRelease } from "./updater.mjs";
+import {
+  detectTerminalTarget,
+  downloadPlatformPackage,
+  fetchLatestRelease,
+  upgradeInstallation,
+} from "./updater.mjs";
 
 function parseArgs(argv) {
   const positionals = [];
@@ -79,6 +84,7 @@ function printHelp() {
   check-update                检查 GitHub Releases 最新版本（发现新版会写入下次启动提示缓存）
   platform                    识别当前终端系统/架构及推荐的桌面端安装包格式
   fetch-app                   依据当前终端系统（Linux/Windows/macOS）自动从官方 Release 拉取对应安装包（--dest <dir> --platform linux|win32|darwin --arch x64|arm64 --prefer portable|deb --dry-run）
+  upgrade                     终端一键原地升级（拉取最新代码与构建、按终端下载最新安装包、自动刷新 MCP/Skill 绑定；支持 --prefer portable|deb --dest <dir> --skip-git --skip-build --skip-app --bind-all）
   bind                        一键绑定 MCP 与 Skill 到 Claude Code / Cursor / Claude Desktop / Codex（--target all|mcp|skill|claude-code|...）
   unbind                      解除 MCP / Skill 绑定（--target all|...）
   binding-status              查看各 Agent 宿主的 MCP & Skill 绑定状态
@@ -163,6 +169,27 @@ async function main() {
       platform,
       arch,
       prefer,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "upgrade") {
+    const platform = normalizePlatformFlag(flags.platform);
+    const arch = typeof flags.arch === "string" ? flags.arch : process.arch;
+    const prefer = typeof flags.prefer === "string" ? flags.prefer : "";
+    const res = await upgradeInstallation({
+      destDir: typeof flags.dest === "string" ? flags.dest : undefined,
+      installDir: typeof flags["install-dir"] === "string" ? flags["install-dir"] : undefined,
+      platform,
+      arch,
+      prefer,
+      skipGit: Boolean(flags["skip-git"]),
+      skipBuild: Boolean(flags["skip-build"]),
+      skipApp: Boolean(flags["skip-app"]),
+      skipBind: Boolean(flags["skip-bind"]),
+      bindAll: Boolean(flags["bind-all"]),
+      homeDir: typeof flags.home === "string" ? flags.home : undefined,
     });
     console.log(JSON.stringify(res, null, 2));
     return;
