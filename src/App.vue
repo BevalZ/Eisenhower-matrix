@@ -63,6 +63,14 @@ async function minimizeToBall() {
   }
 }
 
+async function openAgentPopup() {
+  try {
+    await invoke("open_agent_popup", { payload: null });
+  } catch (err) {
+    showError("无法打开 Agent 迷你窗", err);
+  }
+}
+
 onMounted(async () => {
   window.addEventListener("keydown", onGlobalKeyDown);
   document.addEventListener("visibilitychange", onVisibilityChange);
@@ -109,6 +117,12 @@ onMounted(async () => {
       <div class="actions">
         <button class="btn btn-ghost btn-sm" @click="clearDone">
           清除已完成
+        </button>
+        <button v-if="!isMobile" class="icon-btn" @click="openAgentPopup" title="打开 Agent 迷你窗">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="2" y="2.5" width="12" height="11" rx="2"/>
+            <path d="M5.5 6.5h5M5.5 9.5h3"/>
+          </svg>
         </button>
         <button v-if="!isMobile" class="icon-btn" @click="minimizeToBall" title="转为悬浮球">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">

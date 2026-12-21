@@ -1,0 +1,98 @@
+# Agent 友好模式与接入指南
+
+Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，支持：
+
+1. **在 Agent 中直接启动并弹出迷你交互小窗口**（`agent-popup` 置顶小窗，支持列表/2×2 紧凑四象限、提案审核、任务勾选与附言回复）
+2. **根据 Agent 对话上下文进行双向数据交互**（Agent 读写任务/统计/上下文快照，或将从对话整理出的提案推送到小窗口让用户勾选微调，结果实时回传给 Agent）
+3. **双引擎无缝运行**：
+   - **桌面端运行中**：自动通过本地回环 Bridge（`127.0.0.1` + 随机 Bearer Token，发现文件 `agent-bridge.json`）直连 Tauri 原生 `agent-popup` 窗口，实时联动主窗口。
+   - **桌面端未启动 / 纯终端环境**：自动回退到内置零依赖 Standalone 服务（Node 22 内置 `node:sqlite` 直接读写同一份 `tasks.db`），并通过浏览器 `--app` 模式弹出同样界面的独立无地址栏小窗口。
+
+---
+
+## 1. MCP 接入（推荐：Claude Code / Cursor / Claude Desktop）
+
+仓库根目录已内置 `.mcp.json`，在支持 MCP 的客户端中配置如下（也可在软件「设置 → Agent」中一键复制）：
+
+```json
+{
+  "mcpServers": {
+    "eisenhower-matrix": {
+      "command": "node",
+      "args": ["/你的绝对路径/Eisenhower-matrix/agent/mcp-server.mjs"]
+    }
+  }
+}
+```
+
+### 可用 MCP Tools
+
+| 工具名 | 作用 |
+|---|---|
+| `eisenhower_get_context` | 获取面向 LLM 优化的实时四象限上下文（统计、逾期、各象限待办、最近用户消息） |
+| `eisenhower_list_tasks` | 按 `quadrant`、`done`、`overdue`、`q`、`ids`、`limit` 筛选任务 |
+| `eisenhower_create_tasks` | 批量创建任务（可给 `quadrant` 或 `importance_score` + `urgency_score` 自动计算象限与优先级） |
+| `eisenhower_update_task` | 局部更新标题、描述、象限、优先级、截止时间（`null` 清除）或完成状态 |
+| `eisenhower_delete_task` | 删除任务（软删除，可在桌面端撤销） |
+| `eisenhower_reorder_tasks` | 批量移动任务到指定象限与优先级 |
+| `eisenhower_get_stats` | 获取完成率、各象限统计、近 7 天完成趋势与逾期数 |
+| `eisenhower_open_popup` | **直接弹出迷你交互小窗口**（支持 `board`/`focus`/`pick`/`review`，`wait: true` 可同步等待用户操作并返回结果） |
+| `eisenhower_propose_changes` | **对话提案人机协同**：将 Agent 整理的新增/修改/移动/完成/删除提案弹到小窗口让用户勾选微调，确认后自动入库并把最终结果与用户附言返给 Agent |
+| `eisenhower_poll_events` | 拉取用户在小窗口主动发给 Agent 的消息、选中的任务和历史提交事件 |
+| `eisenhower_close_popup` | 关闭/隐藏迷你小窗口 |
+
+### 可用 MCP Resources & Prompts
+
+- Resources：`eisenhower://context`、`eisenhower://tasks`、`eisenhower://stats`
+- Prompts：`daily-triage`（每日四象限梳理 + 弹窗确认）、`capture-from-chat`（从对话提取待办并弹出审核窗）
+
+---
+
+## 2. CLI 方式（适用于任意支持 Shell 的 Agent 或终端）
+
+所有子命令输出均为标准 JSON，便于脚本与 Agent 解析：
+
+```bash
+# 查看结构化上下文（统计 + 逾期 + 四象限待办 + 最近事件）
+node agent/cli.mjs context
+
+# 查询与新增任务
+node agent/cli.mjs list --quadrant 1 --done false
+node agent/cli.mjs add "准备产品评审材料" --quadrant 1 --priority 85 --due tomorrow
+node agent/cli.mjs toggle 1
+
+# 直接弹出迷你四象限小窗口（支持 --wait 同步等待用户勾选/回复）
+node agent/cli.mjs popup --mode pick --title "选择今天优先推进的任务" --message "请勾选 2-3 条今日重点并可附带说明" --wait
+
+# 弹出对话提案审核小窗口，等待用户确认应用并获取结果
+node agent/cli.mjs popup --mode review \
+  --title "确认从对话整理的待办" \
+  --message "以下为刚才讨论提取的事项，请勾选并按需调整象限" \
+  --proposals '[{"action":"create","title":"修复登录超时","quadrant":1,"reason":"影响线上用户"},{"action":"create","title":"整理季度规划","quadrant":2,"reason":"长期重要"}]' \
+  --wait
+
+# 启动常驻本地 Bridge（无桌面端时后台运行）
+node agent/cli.mjs serve --port 47322
+```
+
+---
+
+## 3. Tauri 桌面端启动参数与本地 Bridge API
+
+桌面应用支持直接以迷你小窗口模式启动：
+
+```bash
+# 仅弹出置顶迷你交互小窗（隐藏主窗口）
+eisenhower-matrix --popup
+
+# 指定 Bridge 端口与初始弹窗上下文 JSON
+eisenhower-matrix --popup --agent-port 47322 --agent-payload '{"mode":"board","title":"今日聚焦","quadrant":1}'
+```
+
+桌面端启动后默认在 `127.0.0.1` 启动本地 Bridge（可在「设置 → Agent」随时开关），并将连接信息写入数据目录的 `agent-bridge.json`（Unix 下权限 `0600`）：
+
+- Linux：`$XDG_DATA_HOME/eisenhower-matrix/agent-bridge.json`（默认 `~/.local/share/eisenhower-matrix/agent-bridge.json`）
+- macOS：`~/Library/Application Support/eisenhower-matrix/agent-bridge.json`
+- Windows：`%APPDATA%\eisenhower-matrix\agent-bridge.json`
+
+所有 HTTP API（`/v1/health`, `/v1/context`, `/v1/tasks`, `/v1/stats`, `/v1/popup`, `/v1/popup/state`, `/v1/popup/submit`, `/v1/popup/close`, `/v1/events`）均需在请求头携带 `Authorization: Bearer <token>`。

@@ -1,0 +1,338 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  DEFAULT_PRIORITY,
+  QUADRANT_META,
+  UNSCORED,
+  type AgentPopupPayload,
+  type AgentPopupSubmission,
+  type AgentPopupSubmitInput,
+  type AgentProposal,
+  type AgentProposalAction,
+  type Quadrant,
+  type Task,
+} from "./types";
+
+export interface PopupFilterOptions {
+  quadrant: Quadrant | "all" | "overdue";
+  includeDone: boolean;
+  taskIds?: number[];
+  query?: string;
+  now?: number;
+}
+
+export interface AgentPopupTransport {
+  readonly isTauri: boolean;
+  getTasks(): Promise<Task[]>;
+  getPopupState(): Promise<AgentPopupPayload>;
+  createQuickTask(title: string, quadrant: Quadrant, description?: string, dueAt?: number | null): Promise<Task>;
+  toggleTaskDone(id: number): Promise<void>;
+  moveTaskQuadrant(task: Task, quadrant: Quadrant): Promise<void>;
+  deleteTask(id: number): Promise<void>;
+  submitPopup(input: AgentPopupSubmitInput): Promise<AgentPopupSubmission>;
+  closePopup(): Promise<void>;
+  expandToMain(): Promise<void>;
+  setAlwaysOnTop(enabled: boolean): Promise<void>;
+  subscribe(handlers: {
+    onTasksChanged: () => void;
+    onPayload: (payload: AgentPopupPayload) => void;
+  }): () => void;
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function clampQuadrant(q: unknown, fallback: Quadrant = 2): Quadrant {
+  if (q === 1 || q === 2 || q === 3 || q === 4) return q;
+  const n = Number(q);
+  if (n === 1 || n === 2 || n === 3 || n === 4) return n;
+  return fallback;
+}
+
+const VALID_ACTIONS = new Set<AgentProposalAction>(["create", "update", "complete", "delete", "move"]);
+
+export function normalizeProposal(raw: Partial<AgentProposal>, index: number): AgentProposal {
+  const action: AgentProposalAction =
+    raw.action && VALID_ACTIONS.has(raw.action) ? raw.action : "create";
+  const quadrant = clampQuadrant(raw.quadrant, 2);
+  return {
+    id: raw.id?.trim() || `p-${index + 1}`,
+    action,
+    task_id: raw.task_id ?? null,
+    title: raw.title ?? "",
+    description: raw.description ?? "",
+    quadrant,
+    priority: raw.priority ?? DEFAULT_PRIORITY[quadrant],
+    importance_score: raw.importance_score ?? null,
+    urgency_score: raw.urgency_score ?? null,
+    due_at: raw.due_at ?? null,
+    done: raw.done ?? null,
+    reason: raw.reason ?? "",
+  };
+}
+
+export function normalizePopupPayload(raw?: Partial<AgentPopupPayload> | null): AgentPopupPayload {
+  const proposals = (raw?.proposals ?? []).map((p, i) => normalizeProposal(p, i));
+  const mode = raw?.mode ?? (proposals.length > 0 ? "review" : "board");
+  return {
+    session_id: raw?.session_id ?? "",
+    mode,
+    title: raw?.title?.trim() || (mode === "review" ? "确认 Agent 提议" : "四象限 · Agent 迷你窗"),
+    message: raw?.message ?? "",
+    quadrant: raw?.quadrant ? clampQuadrant(raw.quadrant) : null,
+    task_ids: Array.isArray(raw?.task_ids) ? raw.task_ids.filter((id) => typeof id === "number") : [],
+    include_done: Boolean(raw?.include_done),
+    proposals,
+    always_on_top: raw?.always_on_top ?? true,
+    waiting: Boolean(raw?.waiting),
+    created_at: raw?.created_at ?? 0,
+  };
+}
+
+export function filterPopupTasks(tasks: Task[], options: PopupFilterOptions): Task[] {
+  const now = options.now ?? Date.now();
+  const idSet = options.taskIds && options.taskIds.length > 0 ? new Set(options.taskIds) : null;
+  const kw = options.query?.trim().toLowerCase() || "";
+
+  return tasks.filter((task) => {
+    if (idSet && !idSet.has(task.id)) return false;
+    if (!options.includeDone && task.done) return false;
+    if (options.quadrant === "overdue") {
+      if (task.done || task.due_at === null || task.due_at >= now) return false;
+    } else if (options.quadrant !== "all") {
+      if (task.quadrant !== options.quadrant) return false;
+    }
+    if (kw) {
+      const hay = `${task.title} ${task.description}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+}
+
+export function formatTasksForAgent(tasks: Task[], note = ""): string {
+  const lines: string[] = ["## 四象限任务上下文（来自 Eisenhower Matrix）"];
+  if (note.trim()) {
+    lines.push("", `**用户附言**：${note.trim()}`);
+  }
+  if (!tasks.length) {
+    lines.push("", "_当前未选中或没有匹配的待办任务。_");
+  } else {
+    lines.push("", `共 ${tasks.length} 条任务：`);
+    for (const task of tasks) {
+      const meta = QUADRANT_META[task.quadrant];
+      const state = task.done ? "x" : " ";
+      const due = task.due_at ? ` · 截止 ${new Date(task.due_at).toLocaleString("zh-CN")}` : "";
+      const desc = task.description.trim() ? ` — ${task.description.trim()}` : "";
+      lines.push(
+        `- [${state}] #${task.id} [Q${task.quadrant} ${meta.name}] ${task.title}（优先级 ${Math.round(task.priority)}${due}）${desc}`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+export function buildMcpConfigSnippet(serverPath = "agent/mcp-server.mjs"): string {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        "eisenhower-matrix": {
+          command: "node",
+          args: [serverPath],
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+/** HTTP transport used when the popup opens in a standalone browser window (no Tauri WebView). */
+export function createHttpTransport(baseUrl: string, token: string): AgentPopupTransport {
+  const cleanBase = baseUrl.replace(/\/+$/, "");
+
+  async function request<T>(path: string, init?: RequestInit): Promise<T> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+    const res = await fetch(`${cleanBase}${path}`, {
+      ...init,
+      headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok) {
+      throw new Error(typeof data.error === "string" ? data.error : `HTTP ${res.status}`);
+    }
+    return data as T;
+  }
+
+  return {
+    isTauri: false,
+    async getTasks() {
+      const res = await request<{ tasks: Task[] }>("/v1/tasks");
+      return res.tasks ?? [];
+    },
+    async getPopupState() {
+      const raw = await request<Partial<AgentPopupPayload>>("/v1/popup/state");
+      return normalizePopupPayload(raw);
+    },
+    async createQuickTask(title, quadrant, description = "", dueAt = null) {
+      const res = await request<{ task: Task }>("/v1/tasks", {
+        method: "POST",
+        body: JSON.stringify({
+          title,
+          description,
+          quadrant,
+          priority: DEFAULT_PRIORITY[quadrant],
+          importance_score: UNSCORED,
+          urgency_score: UNSCORED,
+          due_at: dueAt,
+        }),
+      });
+      return res.task;
+    },
+    async toggleTaskDone(id) {
+      await request(`/v1/tasks/${id}/toggle`, { method: "POST" });
+    },
+    async moveTaskQuadrant(task, quadrant) {
+      await request(`/v1/tasks/${task.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ quadrant }),
+      });
+    },
+    async deleteTask(id) {
+      await request(`/v1/tasks/${id}`, { method: "DELETE" });
+    },
+    async submitPopup(input) {
+      return await request<AgentPopupSubmission>("/v1/popup/submit", {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    async closePopup() {
+      await request("/v1/popup/close", { method: "POST" });
+      if (typeof window !== "undefined") window.close();
+    },
+    async expandToMain() {
+      if (typeof window !== "undefined") {
+        window.open(cleanBase, "_blank");
+      }
+    },
+    async setAlwaysOnTop() {
+      /* Browsers cannot toggle OS always-on-top; no-op. */
+    },
+    subscribe({ onTasksChanged, onPayload }) {
+      let stopped = false;
+      let lastSessionKey = "";
+      const poll = async () => {
+        if (stopped) return;
+        try {
+          const state = await request<Partial<AgentPopupPayload>>("/v1/popup/state");
+          const normalized = normalizePopupPayload(state);
+          const key = `${normalized.session_id}:${normalized.created_at}:${normalized.waiting}`;
+          if (lastSessionKey && key !== lastSessionKey) {
+            onPayload(normalized);
+          }
+          lastSessionKey = key;
+          onTasksChanged();
+        } catch {
+          /* bridge restarting */
+        }
+      };
+      const timer = window.setInterval(() => void poll(), 2000);
+      return () => {
+        stopped = true;
+        window.clearInterval(timer);
+      };
+    },
+  };
+}
+
+export function createTauriTransport(): AgentPopupTransport {
+  return {
+    isTauri: true,
+    async getTasks() {
+      return await invoke<Task[]>("get_tasks");
+    },
+    async getPopupState() {
+      const raw = await invoke<Partial<AgentPopupPayload>>("get_agent_popup_state");
+      return normalizePopupPayload(raw);
+    },
+    async createQuickTask(title, quadrant, description = "", dueAt = null) {
+      return await invoke<Task>("create_task", {
+        input: {
+          title,
+          description,
+          quadrant,
+          priority: DEFAULT_PRIORITY[quadrant],
+          importance_score: UNSCORED,
+          urgency_score: UNSCORED,
+          due_at: dueAt,
+        },
+      });
+    },
+    async toggleTaskDone(id) {
+      await invoke("toggle_task_done", { id });
+    },
+    async moveTaskQuadrant(task, quadrant) {
+      await invoke("update_task", {
+        input: {
+          id: task.id,
+          title: task.title,
+          description: task.description,
+          quadrant,
+          priority: task.priority,
+          due_at: task.due_at,
+        },
+      });
+    },
+    async deleteTask(id) {
+      await invoke("delete_task", { id });
+    },
+    async submitPopup(input) {
+      return await invoke<AgentPopupSubmission>("submit_agent_popup_result", { input });
+    },
+    async closePopup() {
+      await invoke("close_agent_popup");
+    },
+    async expandToMain() {
+      await invoke("expand_from_agent_popup");
+    },
+    async setAlwaysOnTop(enabled) {
+      await invoke("set_agent_popup_always_on_top", { enabled });
+    },
+    subscribe({ onTasksChanged, onPayload }) {
+      let active = true;
+      const cleanups: (() => void)[] = [];
+      void listen("tasks-changed", () => {
+        if (active) onTasksChanged();
+      }).then((unlisten) => {
+        if (active) cleanups.push(unlisten);
+        else unlisten();
+      });
+      void listen<Partial<AgentPopupPayload>>("agent-popup-payload", (ev) => {
+        if (active) onPayload(normalizePopupPayload(ev.payload));
+      }).then((unlisten) => {
+        if (active) cleanups.push(unlisten);
+        else unlisten();
+      });
+      return () => {
+        active = false;
+        for (const fn of cleanups) fn();
+      };
+    },
+  };
+}
+
+export function resolvePopupTransport(): AgentPopupTransport {
+  if (isTauriRuntime()) {
+    return createTauriTransport();
+  }
+  const params = new URLSearchParams(window.location.search);
+  const bridge = params.get("bridge") || window.location.origin;
+  const token = params.get("token") || "";
+  return createHttpTransport(bridge, token);
+}

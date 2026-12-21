@@ -1,0 +1,244 @@
+#!/usr/bin/env node
+import { EisenhowerBridgeClient } from "./bridge-client.mjs";
+import { startMcpStdio } from "./mcp-server.mjs";
+import { getDbPath } from "./paths.mjs";
+import { StandaloneAgentServer } from "./standalone-server.mjs";
+
+function parseArgs(argv) {
+  const positionals = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      if (eq > 2) {
+        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+      } else {
+        const key = arg.slice(2);
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("--")) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { positionals, flags };
+}
+
+function parseDue(raw) {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (raw === "null" || raw === "none") return null;
+  const now = new Date();
+  const endOfDay = (offsetDays) => {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offsetDays, 23, 59, 0, 0);
+    return d.getTime();
+  };
+  if (raw === "today") return endOfDay(0);
+  if (raw === "tomorrow") return endOfDay(1);
+  if (/^\d+$/.test(String(raw))) return Number(raw);
+  const parsed = Date.parse(String(raw));
+  if (Number.isFinite(parsed)) return parsed;
+  throw new Error(`无法解析截止时间: ${raw}`);
+}
+
+function printHelp() {
+  console.log(`Eisenhower Matrix — Agent CLI
+
+用法:
+  node agent/cli.mjs <command> [options]
+
+命令:
+  context                     输出给 Agent 消费的结构化四象限上下文（JSON）
+  list                        查询任务（--quadrant 1..4 --done true|false --overdue --q 关键词 --limit N）
+  add <title>                 创建任务（--quadrant 1..4 --priority 0..100 --desc "..." --due today|tomorrow|ISO|ms）
+  update <id>                 更新任务（--title --desc --quadrant --priority --due --done true|false）
+  toggle <id>                 切换任务完成状态
+  delete <id>                 删除任务
+  stats                       查看统计摘要
+  popup                       弹出迷你交互小窗口（--mode board|focus|pick|review --title --message --quadrant --proposals <json> --wait --timeout <ms> --no-browser）
+  events                      拉取用户在小窗口发送给 Agent 的事件（--since <seq>）
+  serve                       常驻启动本地 Agent Bridge + Web 迷你窗服务（--port <port>）
+  mcp                         启动标准 MCP (stdio) 服务器
+`);
+}
+
+async function main() {
+  const { positionals, flags } = parseArgs(process.argv.slice(2));
+  const cmd = positionals[0];
+
+  if (!cmd || cmd === "help" || flags.help) {
+    printHelp();
+    return;
+  }
+
+  if (cmd === "mcp") {
+    startMcpStdio({ dbPath: typeof flags.db === "string" ? flags.db : undefined });
+    return;
+  }
+
+  if (cmd === "serve") {
+    const port = flags.port ? Number(flags.port) : 47322;
+    const dbPath = typeof flags.db === "string" ? flags.db : getDbPath();
+    const server = new StandaloneAgentServer({ dbPath, port });
+    const info = await server.start();
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          mode: "standalone",
+          url: info.url,
+          port: info.port,
+          token: info.token,
+          popup_url: server.popupUrl(),
+          db_path: dbPath,
+        },
+        null,
+        2,
+      ),
+    );
+    const shutdown = async () => {
+      await server.stop();
+      process.exit(0);
+    };
+    process.on("SIGINT", () => void shutdown());
+    process.on("SIGTERM", () => void shutdown());
+    return;
+  }
+
+  const customDb = typeof flags.db === "string" ? flags.db : undefined;
+  const client = new EisenhowerBridgeClient({
+    dbPath: customDb,
+    preferStandalone: Boolean(customDb),
+  });
+
+  try {
+    let result;
+    switch (cmd) {
+      case "context": {
+        const qs = new URLSearchParams();
+        if (flags["include-done"] || flags.includeDone) qs.set("include_done", "true");
+        if (flags.max) qs.set("max_per_quadrant", String(flags.max));
+        const suffix = qs.toString() ? `?${qs}` : "";
+        result = await client.call(`/v1/context${suffix}`);
+        break;
+      }
+      case "list": {
+        const qs = new URLSearchParams();
+        for (const key of ["quadrant", "done", "overdue", "q", "ids", "limit"]) {
+          if (flags[key] !== undefined) qs.set(key, String(flags[key]));
+        }
+        const suffix = qs.toString() ? `?${qs}` : "";
+        result = await client.call(`/v1/tasks${suffix}`);
+        break;
+      }
+      case "add": {
+        const title = positionals.slice(1).join(" ").trim() || String(flags.title || "").trim();
+        if (!title) throw new Error("请提供任务标题，例如: add \"准备周会材料\" --quadrant 1");
+        const body = {
+          title,
+          description: typeof flags.desc === "string" ? flags.desc : "",
+          ...(flags.quadrant !== undefined ? { quadrant: Number(flags.quadrant) } : {}),
+          ...(flags.priority !== undefined ? { priority: Number(flags.priority) } : {}),
+          ...(flags.importance !== undefined ? { importance_score: Number(flags.importance) } : {}),
+          ...(flags.urgency !== undefined ? { urgency_score: Number(flags.urgency) } : {}),
+          ...(flags.due !== undefined ? { due_at: parseDue(flags.due) } : {}),
+        };
+        result = await client.call("/v1/tasks", { method: "POST", body });
+        break;
+      }
+      case "update": {
+        const id = Number(positionals[1]);
+        if (!Number.isInteger(id)) throw new Error("请提供有效的任务 ID");
+        const patch = {};
+        if (typeof flags.title === "string") patch.title = flags.title;
+        if (typeof flags.desc === "string") patch.description = flags.desc;
+        if (flags.quadrant !== undefined) patch.quadrant = Number(flags.quadrant);
+        if (flags.priority !== undefined) patch.priority = Number(flags.priority);
+        if (flags.due !== undefined) patch.due_at = parseDue(flags.due);
+        if (flags.done !== undefined) patch.done = String(flags.done) === "true" || flags.done === true;
+        result = await client.call(`/v1/tasks/${id}`, { method: "PATCH", body: patch });
+        break;
+      }
+      case "toggle": {
+        const id = Number(positionals[1]);
+        if (!Number.isInteger(id)) throw new Error("请提供有效的任务 ID");
+        result = await client.call(`/v1/tasks/${id}/toggle`, { method: "POST" });
+        break;
+      }
+      case "delete": {
+        const id = Number(positionals[1]);
+        if (!Number.isInteger(id)) throw new Error("请提供有效的任务 ID");
+        result = await client.call(`/v1/tasks/${id}`, { method: "DELETE" });
+        break;
+      }
+      case "stats": {
+        result = await client.call("/v1/stats");
+        break;
+      }
+      case "popup": {
+        const wait = Boolean(flags.wait);
+        const timeoutMs = flags.timeout ? Number(flags.timeout) : 180_000;
+        const proposals =
+          typeof flags.proposals === "string" ? JSON.parse(flags.proposals) : [];
+        const taskIds =
+          typeof flags["task-ids"] === "string"
+            ? flags["task-ids"]
+                .split(",")
+                .map((s) => Number(s.trim()))
+                .filter(Number.isFinite)
+            : [];
+        const body = {
+          mode: typeof flags.mode === "string" ? flags.mode : proposals.length ? "review" : "board",
+          title: typeof flags.title === "string" ? flags.title : "",
+          message: typeof flags.message === "string" ? flags.message : "",
+          quadrant: flags.quadrant !== undefined ? Number(flags.quadrant) : null,
+          task_ids: taskIds,
+          include_done: Boolean(flags["include-done"]),
+          proposals,
+          wait,
+          timeout_ms: timeoutMs,
+          no_browser: Boolean(flags["no-browser"]),
+        };
+        result = await client.call("/v1/popup", {
+          method: "POST",
+          body,
+          timeoutMs: wait ? timeoutMs + 5_000 : 20_000,
+          launchDesktop: true,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        if (client.standalone && !wait && !flags["no-browser"]) {
+          console.error(
+            `[eisenhower-agent] Standalone 迷你窗服务运行中（${result.popup_url}），按 Ctrl+C 退出。`,
+          );
+          await new Promise((resolve) => {
+            process.once("SIGINT", resolve);
+            process.once("SIGTERM", resolve);
+          });
+        }
+        return;
+      }
+      case "events": {
+        const since = flags.since ? Number(flags.since) : 0;
+        result = await client.call(`/v1/events?since_seq=${since}`);
+        break;
+      }
+      default:
+        throw new Error(`未知命令: ${cmd}（运行 help 查看帮助）`);
+    }
+    console.log(JSON.stringify(result, null, 2));
+  } finally {
+    // If standalone popup was opened without wait in CLI mode, keep process alive briefly only
+    // when wait=true already waited; otherwise close cleanly.
+    await client.close();
+  }
+}
+
+main().catch((err) => {
+  console.error(JSON.stringify({ error: err.message || String(err) }));
+  process.exit(1);
+});

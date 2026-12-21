@@ -10,14 +10,29 @@ try {
   /* storage unavailable */
 }
 
-// The ball has its own small entry: no task store, board or sync listeners in this WebView.
-// Mobile always renders the main app, even if an older config gives it the ball label.
+// The ball and agent popup have their own small entries: no task store or board in the ball,
+// and the popup stays out of the main window's initial bundle budget.
+// Mobile always renders the main app, even if an older config gives it another label.
 const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-const isBall = !isMobile && getCurrentWindow().label === "floating-ball";
+const queryMode = new URLSearchParams(window.location.search).get("mode");
+let windowLabel = "main";
+try {
+  if ("__TAURI_INTERNALS__" in window) {
+    windowLabel = getCurrentWindow().label;
+  }
+} catch {
+  windowLabel = "main";
+}
+const isBall = !isMobile && windowLabel === "floating-ball";
+const isAgentPopup = !isMobile && (windowLabel === "agent-popup" || queryMode === "agent-popup");
 if (isBall) {
   for (const el of [document.documentElement, document.body, document.getElementById("app")]) {
     if (el) el.style.background = "transparent";
   }
 }
-void (isBall ? import("./components/FloatingBall.vue") : import("./App.vue"))
-  .then(({ default: component }) => createApp(component).mount("#app"));
+const loadEntry = isBall
+  ? () => import("./components/FloatingBall.vue")
+  : isAgentPopup
+    ? () => import("./components/AgentPopup.vue")
+    : () => import("./App.vue");
+void loadEntry().then(({ default: component }) => createApp(component).mount("#app"));

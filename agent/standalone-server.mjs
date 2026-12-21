@@ -1,0 +1,719 @@
+import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { AgentTaskDb } from "./db.mjs";
+import { getDbPath } from "./paths.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+const DIST_DIR = path.join(REPO_ROOT, "dist");
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8",
+};
+
+const MAX_EVENTS = 200;
+const MAX_SESSIONS = 64;
+const DEFAULT_WAIT_MS = 180_000;
+const MAX_WAIT_MS = 600_000;
+
+function constantTimeEq(a, b) {
+  const bufA = Buffer.from(String(a));
+  const bufB = Buffer.from(String(b));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function readJsonBody(req, limitBytes = 4 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > limitBytes) {
+        reject(new Error("请求体过大"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8").trim();
+      if (!text) return resolve({});
+      try {
+        resolve(JSON.parse(text));
+      } catch (err) {
+        reject(new Error(`JSON 解析失败: ${err.message}`));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function commandExists(cmd) {
+  const probe = process.platform === "win32" ? "where" : "which";
+  const res = spawnSync(probe, [cmd], { stdio: "ignore" });
+  return res.status === 0;
+}
+
+/**
+ * Opens the mini popup URL in an app-style chromeless small window when a Chromium-family
+ * browser is available, falling back to the OS default browser.
+ */
+export function launchBrowserPopup(url, { width = 480, height = 640 } = {}) {
+  const w = Math.max(360, Math.min(1200, Math.round(width)));
+  const h = Math.max(420, Math.min(1000, Math.round(height)));
+
+  const detach = (cmd, args) => {
+    try {
+      const child = spawn(cmd, args, {
+        detached: true,
+        stdio: "ignore",
+      });
+      child.unref();
+      return { launched: true, launcher: cmd };
+    } catch {
+      return { launched: false, launcher: null };
+    }
+  };
+
+  if (process.platform === "darwin") {
+    for (const app of ["Google Chrome", "Microsoft Edge", "Chromium", "Brave Browser"]) {
+      const appPath = `/Applications/${app}.app`;
+      if (fs.existsSync(appPath)) {
+        const res = detach("open", [
+          "-na",
+          app,
+          "--args",
+          `--app=${url}`,
+          `--window-size=${w},${h}`,
+        ]);
+        if (res.launched) return res;
+      }
+    }
+    return detach("open", [url]);
+  }
+
+  if (process.platform === "win32") {
+    for (const bin of ["msedge.exe", "chrome.exe", "brave.exe"]) {
+      if (commandExists(bin)) {
+        const res = detach(bin, [`--app=${url}`, `--window-size=${w},${h}`]);
+        if (res.launched) return res;
+      }
+    }
+    return detach("cmd", ["/c", "start", "", url]);
+  }
+
+  // Linux
+  for (const bin of [
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "brave-browser",
+  ]) {
+    if (commandExists(bin)) {
+      const res = detach(bin, [`--app=${url}`, `--window-size=${w},${h}`]);
+      if (res.launched) return res;
+    }
+  }
+  if (commandExists("xdg-open")) {
+    return detach("xdg-open", [url]);
+  }
+  return { launched: false, launcher: null };
+}
+
+function fallbackPopupHtml() {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>四象限 · Agent 迷你窗</title>
+<style>
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #f4f6f9; color: #1d2129; padding: 14px; font-size: 13px; }
+  h1 { font-size: 15px; margin: 0 0 8px; }
+  .banner { background: #e8eefc; padding: 8px 10px; border-radius: 8px; margin-bottom: 10px; white-space: pre-wrap; }
+  .card { background: #fff; border: 1px solid #e4e7ed; border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; display: flex; gap: 8px; align-items: center; }
+  .q { font-weight: 700; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: #edf2ff; color: #3457d5; }
+  textarea { width: 100%; box-sizing: border-box; margin-top: 8px; padding: 8px; border-radius: 8px; border: 1px solid #cfd5e2; font-family: inherit; }
+  .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+  button { padding: 6px 12px; border-radius: 7px; border: 1px solid #d0d5dd; background: #fff; cursor: pointer; }
+  button.primary { background: #3457d5; color: #fff; border-color: #3457d5; }
+</style>
+</head>
+<body>
+  <h1 id="title">四象限 · Agent 迷你窗</h1>
+  <div id="banner" class="banner" style="display:none"></div>
+  <div id="list">加载中...</div>
+  <textarea id="note" rows="2" placeholder="输入给 Agent 的补充说明..."></textarea>
+  <div class="row">
+    <button id="cancel">取消</button>
+    <button id="submit" class="primary">确认并回复 Agent</button>
+  </div>
+<script>
+const params = new URLSearchParams(location.search);
+const token = params.get("token") || "";
+const headers = { "Content-Type": "application/json", Authorization: "Bearer " + token };
+let state = { session_id: "", proposals: [], mode: "board" };
+let tasks = [];
+const selected = new Set();
+
+async function api(path, opts) {
+  const res = await fetch(path, { ...opts, headers: { ...headers, ...(opts?.headers || {}) } });
+  return res.json();
+}
+function render() {
+  document.getElementById("title").textContent = state.title || "四象限 · Agent 迷你窗";
+  const b = document.getElementById("banner");
+  if (state.message) { b.style.display = "block"; b.textContent = state.message; }
+  const list = document.getElementById("list");
+  list.innerHTML = "";
+  if (state.proposals && state.proposals.length) {
+    state.proposals.forEach((p, i) => {
+      const div = document.createElement("div");
+      div.className = "card";
+      div.innerHTML = '<input type="checkbox" checked data-p="' + i + '"><span class="q">Q' + p.quadrant + '</span><span>' + (p.title || "") + '</span>';
+      list.appendChild(div);
+    });
+  } else {
+    tasks.forEach((t) => {
+      const div = document.createElement("div");
+      div.className = "card";
+      const checked = selected.has(t.id) ? "checked" : "";
+      div.innerHTML = '<input type="checkbox" ' + checked + ' data-t="' + t.id + '"><span class="q">Q' + t.quadrant + '</span><span>' + t.title + '</span>';
+      div.querySelector("input").addEventListener("change", (e) => {
+        if (e.target.checked) selected.add(t.id); else selected.delete(t.id);
+      });
+      list.appendChild(div);
+    });
+  }
+}
+async function init() {
+  state = await api("/v1/popup/state");
+  const res = await api("/v1/tasks");
+  tasks = res.tasks || [];
+  render();
+}
+async function send(action) {
+  const accepted = [];
+  if (state.proposals && state.proposals.length && action !== "cancelled") {
+    document.querySelectorAll("input[data-p]").forEach((el) => {
+      if (el.checked) accepted.push(state.proposals[Number(el.dataset.p)]);
+    });
+  }
+  await api("/v1/popup/submit", {
+    method: "POST",
+    body: JSON.stringify({
+      session_id: state.session_id || "",
+      action,
+      note: document.getElementById("note").value.trim(),
+      selected_task_ids: [...selected],
+      accepted_proposals: accepted,
+      rejected_count: Math.max(0, (state.proposals?.length || 0) - accepted.length),
+      close_after: false
+    })
+  });
+  document.getElementById("banner").style.display = "block";
+  document.getElementById("banner").textContent = "已回传给 Agent。";
+}
+document.getElementById("submit").addEventListener("click", () => send("submitted"));
+document.getElementById("cancel").addEventListener("click", () => send("cancelled"));
+init();
+</script>
+</body>
+</html>`;
+}
+
+export class StandaloneAgentServer {
+  constructor({ dbPath = getDbPath(), port = 0, token = "", distDir = DIST_DIR } = {}) {
+    this.db = new AgentTaskDb(dbPath);
+    this.preferredPort = port;
+    this.token = token || crypto.randomBytes(24).toString("hex");
+    this.distDir = distDir;
+    this.server = null;
+    this.url = "";
+    this.port = 0;
+
+    this.eventSeq = 0;
+    this.events = [];
+    this.currentPopup = {
+      session_id: "",
+      mode: "board",
+      title: "四象限 · Agent 迷你窗",
+      message: "",
+      quadrant: null,
+      task_ids: [],
+      include_done: false,
+      proposals: [],
+      always_on_top: true,
+      waiting: false,
+      created_at: 0,
+    };
+    this.waiters = new Map();
+    this.submissions = new Map();
+    this.sessionOrder = [];
+  }
+
+  pushEvent(kind, payload) {
+    const ev = {
+      seq: ++this.eventSeq,
+      kind,
+      timestamp: Date.now(),
+      payload,
+    };
+    this.events.push(ev);
+    if (this.events.length > MAX_EVENTS) {
+      this.events.splice(0, this.events.length - MAX_EVENTS);
+    }
+    return ev;
+  }
+
+  recordSubmission(submission) {
+    const id = submission.session_id;
+    const waiters = this.waiters.get(id);
+    if (waiters) {
+      this.waiters.delete(id);
+      for (const resolve of waiters) resolve(submission);
+    }
+    if (id) {
+      if (!this.submissions.has(id)) {
+        this.sessionOrder.push(id);
+        while (this.sessionOrder.length > MAX_SESSIONS) {
+          const old = this.sessionOrder.shift();
+          this.submissions.delete(old);
+        }
+      }
+      this.submissions.set(id, submission);
+    }
+  }
+
+  waitForSession(sessionId, timeoutMs) {
+    if (this.submissions.has(sessionId)) {
+      return Promise.resolve(this.submissions.get(sessionId));
+    }
+    return new Promise((resolve) => {
+      const list = this.waiters.get(sessionId) ?? [];
+      let timer = null;
+      const onDone = (sub) => {
+        if (timer) clearTimeout(timer);
+        resolve(sub);
+      };
+      list.push(onDone);
+      this.waiters.set(sessionId, list);
+      timer = setTimeout(() => {
+        const cur = this.waiters.get(sessionId);
+        if (cur) {
+          const next = cur.filter((fn) => fn !== onDone);
+          if (next.length) this.waiters.set(sessionId, next);
+          else this.waiters.delete(sessionId);
+        }
+        resolve(null);
+      }, timeoutMs);
+    });
+  }
+
+  popupUrl() {
+    return `${this.url}/?mode=agent-popup&token=${encodeURIComponent(this.token)}`;
+  }
+
+  async start() {
+    if (this.server) return { url: this.url, port: this.port, token: this.token };
+    this.server = http.createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+
+    await new Promise((resolve, reject) => {
+      this.server.once("error", reject);
+      this.server.listen(this.preferredPort, "127.0.0.1", () => {
+        const addr = this.server.address();
+        this.port = typeof addr === "object" && addr ? addr.port : this.preferredPort;
+        this.url = `http://127.0.0.1:${this.port}`;
+        resolve();
+      });
+    });
+    return { url: this.url, port: this.port, token: this.token };
+  }
+
+  async stop() {
+    if (this.server) {
+      await new Promise((resolve) => this.server.close(() => resolve()));
+      this.server = null;
+    }
+    this.db.close();
+  }
+
+  isAuthorized(req, parsedUrl) {
+    const auth = req.headers.authorization || "";
+    if (auth.startsWith("Bearer ") && constantTimeEq(auth.slice(7).trim(), this.token)) {
+      return true;
+    }
+    const qToken = parsedUrl.searchParams.get("token");
+    if (qToken && constantTimeEq(qToken.trim(), this.token)) {
+      return true;
+    }
+    return false;
+  }
+
+  sendJson(res, status, data, origin = "") {
+    const body = JSON.stringify(data);
+    const headers = {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": Buffer.byteLength(body),
+    };
+    if (origin) {
+      headers["Access-Control-Allow-Origin"] = origin;
+      headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, PUT, DELETE, OPTIONS";
+      headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type";
+      headers["Vary"] = "Origin";
+    }
+    res.writeHead(status, headers);
+    res.end(body);
+  }
+
+  serveStatic(parsedUrl, res) {
+    const hasDist = fs.existsSync(path.join(this.distDir, "index.html"));
+    if (!hasDist) {
+      const html = fallbackPopupHtml();
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": Buffer.byteLength(html),
+      });
+      res.end(html);
+      return;
+    }
+
+    const reqPath = parsedUrl.pathname === "/" ? "/index.html" : parsedUrl.pathname;
+    const safePath = path.normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, "");
+    let filePath = path.join(this.distDir, safePath);
+    if (!filePath.startsWith(this.distDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      filePath = path.join(this.distDir, "index.html");
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    const content = fs.readFileSync(filePath);
+    res.writeHead(200, {
+      "Content-Type": MIME[ext] || "application/octet-stream",
+      "Content-Length": content.length,
+    });
+    res.end(content);
+  }
+
+  async handleRequest(req, res) {
+    const parsedUrl = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    const pathname = parsedUrl.pathname;
+    const method = (req.method || "GET").toUpperCase();
+    const originHeader = String(req.headers.origin || "");
+    const corsOrigin = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(originHeader)
+      ? originHeader
+      : "";
+
+    if (!pathname.startsWith("/v1/")) {
+      if (method === "GET") {
+        this.serveStatic(parsedUrl, res);
+      } else {
+        this.sendJson(res, 405, { error: "Method Not Allowed" }, corsOrigin);
+      }
+      return;
+    }
+
+    if (method === "OPTIONS") {
+      res.writeHead(204, {
+        ...(corsOrigin
+          ? {
+              "Access-Control-Allow-Origin": corsOrigin,
+              "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
+              "Access-Control-Allow-Headers": "Authorization, Content-Type",
+            }
+          : {}),
+      });
+      res.end();
+      return;
+    }
+
+    if (!this.isAuthorized(req, parsedUrl)) {
+      this.sendJson(res, 401, { error: "unauthorized" }, corsOrigin);
+      return;
+    }
+
+    try {
+      const result = await this.dispatch(method, pathname, parsedUrl, req);
+      this.sendJson(res, 200, result, corsOrigin);
+    } catch (err) {
+      const status = err.statusCode || 400;
+      this.sendJson(res, status, { error: err.message || String(err) }, corsOrigin);
+    }
+  }
+
+  async dispatch(method, pathname, parsedUrl, req) {
+    const query = Object.fromEntries(parsedUrl.searchParams.entries());
+
+    if (method === "GET" && pathname === "/v1/health") {
+      return {
+        ok: true,
+        service: "eisenhower-matrix",
+        mode: "standalone",
+        url: this.url,
+        popup_url: this.popupUrl(),
+      };
+    }
+
+    if (method === "GET" && pathname === "/v1/context") {
+      const includeDone = ["1", "true", "yes"].includes(String(query.include_done || "").toLowerCase());
+      const maxPerQuadrant = Math.max(1, Math.min(500, Number(query.max_per_quadrant) || 30));
+      return this.db.buildContext({
+        includeDone,
+        maxPerQuadrant,
+        recentEvents: this.events.slice(-20),
+      });
+    }
+
+    if (method === "GET" && pathname === "/v1/stats") {
+      return this.db.getStats();
+    }
+
+    if (method === "GET" && pathname === "/v1/tasks") {
+      const tasks = this.db.filterTasks(query);
+      return { count: tasks.length, tasks };
+    }
+
+    if (method === "POST" && pathname === "/v1/tasks") {
+      const body = await readJsonBody(req);
+      if (Array.isArray(body.tasks)) {
+        if (!body.tasks.length) throw new Error("tasks 不能为空");
+        const created = body.tasks.map((item) => this.db.createTask(item));
+        return { created, count: created.length };
+      }
+      const task = this.db.createTask(body);
+      return { task };
+    }
+
+    if (method === "POST" && pathname === "/v1/tasks/reorder") {
+      const body = await readJsonBody(req);
+      this.db.reorderTasks(body.moves || []);
+      return { ok: true, moved: (body.moves || []).length };
+    }
+
+    if (method === "GET" && pathname === "/v1/popup/state") {
+      return this.currentPopup;
+    }
+
+    if (method === "POST" && pathname === "/v1/popup") {
+      const body = await readJsonBody(req);
+      const proposals = Array.isArray(body.proposals)
+        ? body.proposals.map((p, idx) => ({
+            id: p.id || `p-${idx + 1}`,
+            action: p.action || "create",
+            task_id: p.task_id ?? null,
+            title: p.title ?? "",
+            description: p.description ?? "",
+            quadrant: [1, 2, 3, 4].includes(Number(p.quadrant)) ? Number(p.quadrant) : 2,
+            priority: p.priority ?? null,
+            importance_score: p.importance_score ?? null,
+            urgency_score: p.urgency_score ?? null,
+            due_at: p.due_at ?? null,
+            done: p.done ?? null,
+            reason: p.reason ?? "",
+          }))
+        : [];
+      const mode = body.mode || (proposals.length ? "review" : "board");
+      const sessionId = body.session_id?.trim() || crypto.randomUUID();
+      this.currentPopup = {
+        session_id: sessionId,
+        mode,
+        title:
+          body.title?.trim() ||
+          (mode === "review"
+            ? "确认 Agent 提议的任务"
+            : mode === "pick"
+              ? "选择任务发给 Agent"
+              : "四象限 · Agent 迷你窗"),
+        message: body.message ?? "",
+        quadrant: [1, 2, 3, 4].includes(Number(body.quadrant)) ? Number(body.quadrant) : null,
+        task_ids: Array.isArray(body.task_ids) ? body.task_ids.map(Number).filter(Number.isFinite) : [],
+        include_done: Boolean(body.include_done),
+        proposals,
+        always_on_top: body.always_on_top ?? true,
+        waiting: Boolean(body.wait),
+        created_at: Date.now(),
+      };
+
+      const popupUrl = this.popupUrl();
+      const launch = body.no_browser
+        ? { launched: false, launcher: null }
+        : launchBrowserPopup(popupUrl, { width: body.width, height: body.height });
+
+      if (!body.wait) {
+        return {
+          session_id: sessionId,
+          status: "opened",
+          popup_url: popupUrl,
+          window_launched: launch.launched,
+          launcher: launch.launcher,
+          payload: this.currentPopup,
+        };
+      }
+
+      const timeoutMs = Math.max(
+        1_000,
+        Math.min(MAX_WAIT_MS, Number(body.timeout_ms) || DEFAULT_WAIT_MS),
+      );
+      const submission = await this.waitForSession(sessionId, timeoutMs);
+      if (submission) {
+        return {
+          session_id: sessionId,
+          status: submission.action,
+          popup_url: popupUrl,
+          result: submission,
+        };
+      }
+      return {
+        session_id: sessionId,
+        status: "timeout",
+        popup_url: popupUrl,
+        message: "等待用户交互超时，小窗口仍保持打开；可稍后查询会话结果",
+      };
+    }
+
+    if (method === "POST" && pathname === "/v1/popup/submit") {
+      const body = await readJsonBody(req);
+      const appliedTasks = [];
+      const errors = [];
+      const action = body.action || "submitted";
+
+      if (action !== "cancelled" && Array.isArray(body.accepted_proposals)) {
+        for (const proposal of body.accepted_proposals) {
+          try {
+            const task = this.db.applyProposal(proposal);
+            if (task) appliedTasks.push(task);
+          } catch (err) {
+            errors.push(`${proposal?.title || "提案"}: ${err.message}`);
+          }
+        }
+      }
+
+      const selectedIds = Array.isArray(body.selected_task_ids)
+        ? body.selected_task_ids.map(Number).filter(Number.isFinite)
+        : [];
+      const selectedTasks = selectedIds
+        .map((id) => this.db.getTask(id))
+        .filter(Boolean);
+
+      const sessionId = body.session_id?.trim() || this.currentPopup.session_id || "";
+      const submission = {
+        session_id: sessionId,
+        action,
+        note: String(body.note ?? ""),
+        selected_task_ids: selectedIds,
+        selected_tasks: selectedTasks,
+        applied_tasks: appliedTasks,
+        rejected_count: Number(body.rejected_count ?? 0),
+        errors,
+        submitted_at: Date.now(),
+      };
+
+      if (this.currentPopup.session_id === sessionId) {
+        this.currentPopup.waiting = false;
+      }
+      this.recordSubmission(submission);
+
+      const eventKind =
+        action === "cancelled"
+          ? "popup_cancelled"
+          : action === "message"
+            ? "user_message"
+            : "popup_submitted";
+      this.pushEvent(eventKind, submission);
+      return submission;
+    }
+
+    if (method === "POST" && pathname === "/v1/popup/close") {
+      if (this.currentPopup.waiting && this.currentPopup.session_id) {
+        const sub = {
+          session_id: this.currentPopup.session_id,
+          action: "cancelled",
+          note: "",
+          selected_task_ids: [],
+          selected_tasks: [],
+          applied_tasks: [],
+          rejected_count: 0,
+          errors: [],
+          submitted_at: Date.now(),
+        };
+        this.currentPopup.waiting = false;
+        this.recordSubmission(sub);
+        this.pushEvent("popup_cancelled", sub);
+      }
+      return { ok: true };
+    }
+
+    if (method === "GET" && pathname === "/v1/events") {
+      const since = Number(query.since_seq) || 0;
+      const events = this.events.filter((ev) => ev.seq > since);
+      const latestSeq = events.length ? events[events.length - 1].seq : since;
+      return { latest_seq: latestSeq, events };
+    }
+
+    if (method === "GET" && pathname.startsWith("/v1/popup/session/")) {
+      const sessionId = pathname.slice("/v1/popup/session/".length);
+      const wait = ["1", "true", "yes"].includes(String(query.wait || "").toLowerCase());
+      if (this.submissions.has(sessionId)) {
+        const sub = this.submissions.get(sessionId);
+        return { session_id: sessionId, status: sub.action, result: sub };
+      }
+      if (!wait) {
+        return { session_id: sessionId, status: "pending" };
+      }
+      const timeoutMs = Math.max(1_000, Math.min(MAX_WAIT_MS, Number(query.timeout_ms) || 30_000));
+      const sub = await this.waitForSession(sessionId, timeoutMs);
+      return sub
+        ? { session_id: sessionId, status: sub.action, result: sub }
+        : { session_id: sessionId, status: "pending" };
+    }
+
+    if (pathname.startsWith("/v1/tasks/")) {
+      const rest = pathname.slice("/v1/tasks/".length);
+      if (method === "POST" && rest.endsWith("/toggle")) {
+        const id = Number(rest.slice(0, -"/toggle".length));
+        const task = this.db.toggleDone(id);
+        return { ok: true, task };
+      }
+      const id = Number(rest);
+      if (Number.isInteger(id)) {
+        if (method === "GET") {
+          const task = this.db.getTask(id);
+          if (!task) {
+            const err = new Error("任务不存在");
+            err.statusCode = 404;
+            throw err;
+          }
+          return { task };
+        }
+        if (method === "PATCH" || method === "PUT") {
+          const patch = await readJsonBody(req);
+          const task = this.db.patchTask(id, patch);
+          return { task };
+        }
+        if (method === "DELETE") {
+          this.db.deleteTask(id);
+          return { ok: true, deleted_id: id };
+        }
+      }
+    }
+
+    const err = new Error(`未知接口: ${method} ${pathname}`);
+    err.statusCode = 404;
+    throw err;
+  }
+}

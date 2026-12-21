@@ -1,0 +1,1328 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import {
+  filterPopupTasks,
+  formatTasksForAgent,
+  normalizePopupPayload,
+  resolvePopupTransport,
+  type AgentPopupTransport,
+} from "../agentBridge";
+import { dueLabel, dueState } from "../due";
+import { compareTasks } from "../ordering";
+import {
+  QUADRANT_META,
+  type AgentPopupMode,
+  type AgentPopupPayload,
+  type AgentProposal,
+  type Quadrant,
+  type Task,
+} from "../types";
+
+interface EditableProposal extends AgentProposal {
+  accepted: boolean;
+}
+
+const transport: AgentPopupTransport = resolvePopupTransport();
+
+const tasks = ref<Task[]>([]);
+const loading = ref(true);
+const payload = ref<AgentPopupPayload>(normalizePopupPayload(null));
+const activeTab = ref<"review" | "board" | "pick">("board");
+const boardLayout = ref<"list" | "grid">("list");
+const quadrantFilter = ref<Quadrant | "all" | "overdue">("all");
+const showDone = ref(false);
+const searchQuery = ref("");
+const alwaysOnTop = ref(true);
+
+const proposals = ref<EditableProposal[]>([]);
+const selectedIds = ref<Set<number>>(new Set());
+const agentNote = ref("");
+const submitting = ref(false);
+const statusMsg = ref("");
+const errorMsg = ref("");
+
+const quickAdd = reactive<{ open: boolean; title: string; quadrant: Quadrant; busy: boolean }>({
+  open: false,
+  title: "",
+  quadrant: 1,
+  busy: false,
+});
+
+const QUADRANTS: Quadrant[] = [1, 2, 3, 4];
+
+const ACTION_LABELS: Record<AgentProposal["action"], string> = {
+  create: "新增",
+  update: "更新",
+  move: "移动",
+  complete: "完成",
+  delete: "删除",
+};
+
+const sortedTasks = computed(() => [...tasks.value].sort(compareTasks));
+
+const filteredTasks = computed(() =>
+  filterPopupTasks(sortedTasks.value, {
+    quadrant: quadrantFilter.value,
+    includeDone: showDone.value,
+    taskIds: payload.value.mode === "focus" ? payload.value.task_ids : undefined,
+    query: searchQuery.value,
+  }),
+);
+
+const groupedByQuadrant = computed<Record<Quadrant, Task[]>>(() => {
+  const map: Record<Quadrant, Task[]> = { 1: [], 2: [], 3: [], 4: [] };
+  for (const task of sortedTasks.value) {
+    if (!showDone.value && task.done) continue;
+    if (searchQuery.value.trim()) {
+      const kw = searchQuery.value.trim().toLowerCase();
+      if (!`${task.title} ${task.description}`.toLowerCase().includes(kw)) continue;
+    }
+    map[task.quadrant].push(task);
+  }
+  return map;
+});
+
+const counts = computed(() => {
+  const now = Date.now();
+  let pending = 0;
+  let overdue = 0;
+  const byQ: Record<Quadrant, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  for (const t of tasks.value) {
+    if (t.done) continue;
+    pending++;
+    byQ[t.quadrant]++;
+    if (t.due_at !== null && t.due_at < now) overdue++;
+  }
+  return { pending, overdue, byQ };
+});
+
+const acceptedProposals = computed(() => proposals.value.filter((p) => p.accepted));
+const selectedTasks = computed(() =>
+  sortedTasks.value.filter((t) => selectedIds.value.has(t.id)),
+);
+
+function flashStatus(msg: string) {
+  errorMsg.value = "";
+  statusMsg.value = msg;
+  window.setTimeout(() => {
+    if (statusMsg.value === msg) statusMsg.value = "";
+  }, 3200);
+}
+
+function applyPayload(next: AgentPopupPayload) {
+  payload.value = next;
+  alwaysOnTop.value = next.always_on_top ?? true;
+  showDone.value = next.include_done;
+  quadrantFilter.value = next.quadrant ?? "all";
+  proposals.value = next.proposals.map((p) => ({ ...p, accepted: true }));
+  if (next.mode === "review" || next.proposals.length > 0) {
+    activeTab.value = "review";
+  } else if (next.mode === "pick") {
+    activeTab.value = "pick";
+  } else {
+    activeTab.value = "board";
+  }
+  if (next.task_ids.length > 0 && next.mode === "pick") {
+    selectedIds.value = new Set(next.task_ids);
+  }
+  document.title = next.title || "四象限 · Agent 迷你窗";
+}
+
+async function refreshTasks() {
+  try {
+    tasks.value = await transport.getTasks();
+  } catch (err) {
+    errorMsg.value = `加载任务失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function toggleDone(task: Task) {
+  const prev = task.done;
+  task.done = !prev;
+  try {
+    await transport.toggleTaskDone(task.id);
+    await refreshTasks();
+  } catch (err) {
+    task.done = prev;
+    errorMsg.value = `切换失败：${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+async function moveQuadrant(task: Task, target: Quadrant) {
+  if (task.quadrant === target) return;
+  const prev = task.quadrant;
+  task.quadrant = target;
+  try {
+    await transport.moveTaskQuadrant(task, target);
+    await refreshTasks();
+  } catch (err) {
+    task.quadrant = prev;
+    errorMsg.value = `移动失败：${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+async function submitQuickAdd() {
+  const title = quickAdd.title.trim();
+  if (!title || quickAdd.busy) return;
+  quickAdd.busy = true;
+  errorMsg.value = "";
+  try {
+    const created = await transport.createQuickTask(title, quickAdd.quadrant);
+    quickAdd.title = "";
+    quickAdd.open = false;
+    tasks.value = [created, ...tasks.value];
+    flashStatus(`已添加至 Q${created.quadrant}`);
+  } catch (err) {
+    errorMsg.value = `创建失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    quickAdd.busy = false;
+  }
+}
+
+function toggleSelect(id: number) {
+  const next = new Set(selectedIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  selectedIds.value = next;
+}
+
+function selectPreset(preset: "visible" | "q1" | "overdue" | "clear") {
+  if (preset === "clear") {
+    selectedIds.value = new Set();
+    return;
+  }
+  const now = Date.now();
+  const list =
+    preset === "visible"
+      ? filteredTasks.value
+      : preset === "q1"
+        ? sortedTasks.value.filter((t) => !t.done && t.quadrant === 1)
+        : sortedTasks.value.filter((t) => !t.done && t.due_at !== null && t.due_at < now);
+  selectedIds.value = new Set(list.map((t) => t.id));
+}
+
+function toggleAllProposals(accepted: boolean) {
+  for (const item of proposals.value) item.accepted = accepted;
+}
+
+async function sendToAgent(action: "submitted" | "cancelled" | "message") {
+  if (submitting.value) return;
+  submitting.value = true;
+  errorMsg.value = "";
+  try {
+    const isReviewSubmit = action === "submitted" && proposals.value.length > 0;
+    const accepted = isReviewSubmit
+      ? acceptedProposals.value.map(({ accepted: _keep, ...rest }) => rest)
+      : [];
+    const rejectedCount = isReviewSubmit ? proposals.value.length - accepted.length : 0;
+
+    const submission = await transport.submitPopup({
+      session_id: payload.value.session_id,
+      action,
+      note: agentNote.value.trim(),
+      selected_task_ids: [...selectedIds.value],
+      accepted_proposals: accepted,
+      rejected_count: rejectedCount,
+      close_after: false,
+    });
+
+    if (submission.applied_tasks.length > 0) {
+      await refreshTasks();
+      proposals.value = [];
+      activeTab.value = "board";
+    }
+    payload.value = { ...payload.value, waiting: false };
+    agentNote.value = "";
+
+    if (submission.errors.length > 0) {
+      errorMsg.value = `部分执行失败：${submission.errors.join("；")}`;
+    } else if (action === "cancelled") {
+      flashStatus("已取消并通知 Agent");
+    } else if (submission.applied_tasks.length > 0) {
+      flashStatus(`已应用 ${submission.applied_tasks.length} 项变更并回复 Agent`);
+    } else {
+      flashStatus(
+        submission.selected_tasks.length > 0
+          ? `已将 ${submission.selected_tasks.length} 条任务和说明发送给 Agent`
+          : "已将回复发送给 Agent",
+      );
+    }
+  } catch (err) {
+    errorMsg.value = `回传失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    submitting.value = false;
+  }
+}
+
+async function copyContextForAgent() {
+  const source = selectedTasks.value.length > 0 ? selectedTasks.value : filteredTasks.value;
+  const markdown = formatTasksForAgent(source, agentNote.value);
+  try {
+    await navigator.clipboard.writeText(markdown);
+    flashStatus(`已复制 ${source.length} 条任务上下文，可直接粘贴给 Agent`);
+  } catch {
+    errorMsg.value = "无法访问剪贴板";
+  }
+}
+
+async function toggleAlwaysOnTop() {
+  const next = !alwaysOnTop.value;
+  alwaysOnTop.value = next;
+  try {
+    await transport.setAlwaysOnTop(next);
+  } catch {
+    alwaysOnTop.value = !next;
+  }
+}
+
+async function expandToMain() {
+  try {
+    await transport.expandToMain();
+  } catch (err) {
+    errorMsg.value = `无法展开主窗口：${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+async function closeWindow() {
+  try {
+    await transport.closePopup();
+  } catch {
+    /* ignore */
+  }
+}
+
+function onNoteKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    const mode: AgentPopupMode = payload.value.mode;
+    const action =
+      activeTab.value === "review" || payload.value.waiting || mode === "pick"
+        ? "submitted"
+        : "message";
+    void sendToAgent(action);
+  }
+}
+
+let unsubscribe: (() => void) | null = null;
+
+onMounted(async () => {
+  const [stateRes] = await Promise.allSettled([transport.getPopupState(), refreshTasks()]);
+  if (stateRes.status === "fulfilled") {
+    applyPayload(stateRes.value);
+  }
+  unsubscribe = transport.subscribe({
+    onTasksChanged: () => void refreshTasks(),
+    onPayload: (next) => {
+      applyPayload(next);
+      void refreshTasks();
+    },
+  });
+});
+
+onUnmounted(() => {
+  unsubscribe?.();
+});
+</script>
+
+<template>
+  <div class="popup-shell">
+    <!-- Top bar -->
+    <header class="popup-header">
+      <div class="popup-brand">
+        <div class="mini-logo" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none">
+            <rect x="1" y="1" width="8" height="8" rx="1.5" fill="var(--q1)" />
+            <rect x="11" y="1" width="8" height="8" rx="1.5" fill="var(--q2)" />
+            <rect x="1" y="11" width="8" height="8" rx="1.5" fill="var(--q3)" />
+            <rect x="11" y="11" width="8" height="8" rx="1.5" fill="var(--q4)" />
+          </svg>
+        </div>
+        <div class="title-wrap">
+          <h1 class="popup-title">{{ payload.title }}</h1>
+          <span v-if="payload.waiting" class="waiting-pill">Agent 等待回复</span>
+          <span v-else class="stat-pill">待办 {{ counts.pending }}<template v-if="counts.overdue"> · 逾期 {{ counts.overdue }}</template></span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button
+          v-if="transport.isTauri"
+          type="button"
+          class="mini-icon-btn"
+          :class="{ active: alwaysOnTop }"
+          :title="alwaysOnTop ? '取消置顶' : '窗口置顶'"
+          @click="toggleAlwaysOnTop"
+        >
+          置顶
+        </button>
+        <button
+          type="button"
+          class="mini-icon-btn"
+          title="展开完整主窗口"
+          @click="expandToMain"
+        >
+          主窗
+        </button>
+        <button
+          type="button"
+          class="mini-icon-btn close-btn"
+          title="隐藏迷你窗"
+          @click="closeWindow"
+        >
+          ✕
+        </button>
+      </div>
+    </header>
+
+    <!-- Agent context banner -->
+    <section v-if="payload.message" class="agent-banner">
+      <span class="agent-badge">Agent</span>
+      <p class="agent-msg">{{ payload.message }}</p>
+    </section>
+
+    <!-- Mode tabs -->
+    <div class="mode-bar">
+      <div class="tab-group" role="tablist">
+        <button
+          v-if="proposals.length > 0"
+          type="button"
+          class="tab-btn"
+          :class="{ active: activeTab === 'review' }"
+          @click="activeTab = 'review'"
+        >
+          审核提案
+          <span class="badge">{{ acceptedProposals.length }}/{{ proposals.length }}</span>
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          :class="{ active: activeTab === 'board' }"
+          @click="activeTab = 'board'"
+        >
+          四象限
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          :class="{ active: activeTab === 'pick' }"
+          @click="activeTab = 'pick'"
+        >
+          选择回传
+          <span v-if="selectedIds.size" class="badge">{{ selectedIds.size }}</span>
+        </button>
+      </div>
+
+      <div v-if="activeTab === 'board'" class="bar-right">
+        <button
+          type="button"
+          class="tiny-btn"
+          :class="{ active: boardLayout === 'grid' }"
+          @click="boardLayout = boardLayout === 'list' ? 'grid' : 'list'"
+        >
+          {{ boardLayout === "list" ? "2×2 网格" : "列表" }}
+        </button>
+        <button
+          type="button"
+          class="tiny-btn primary"
+          @click="quickAdd.open = !quickAdd.open"
+        >
+          + 速记
+        </button>
+      </div>
+    </div>
+
+    <!-- Quick add bar -->
+    <form v-if="quickAdd.open && activeTab === 'board'" class="quick-add" @submit.prevent="submitQuickAdd">
+      <input
+        v-model="quickAdd.title"
+        type="text"
+        class="quick-input"
+        placeholder="输入任务标题，回车直接加入..."
+        autofocus
+      />
+      <div class="quick-row">
+        <div class="q-picker">
+          <button
+            v-for="q in QUADRANTS"
+            :key="q"
+            type="button"
+            class="q-chip"
+            :class="[`q${q}`, { active: quickAdd.quadrant === q }]"
+            @click="quickAdd.quadrant = q"
+          >
+            Q{{ q }}
+          </button>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm" :disabled="quickAdd.busy || !quickAdd.title.trim()">
+          添加
+        </button>
+      </div>
+    </form>
+
+    <!-- Main scrollable body -->
+    <main class="popup-body">
+      <!-- Review mode: Agent proposals -->
+      <div v-if="activeTab === 'review'" class="review-panel">
+        <div class="review-toolbar">
+          <span class="hint">勾选要应用的提案，可直接调整象限或标题</span>
+          <div class="inline-actions">
+            <button type="button" class="link-btn" @click="toggleAllProposals(true)">全选</button>
+            <button type="button" class="link-btn" @click="toggleAllProposals(false)">全不选</button>
+          </div>
+        </div>
+
+        <div v-if="!proposals.length" class="empty-state">暂无待审核的 Agent 提案</div>
+
+        <article
+          v-for="item in proposals"
+          :key="item.id"
+          class="proposal-card"
+          :class="{ muted: !item.accepted }"
+        >
+          <div class="proposal-top">
+            <label class="check-wrap">
+              <input v-model="item.accepted" type="checkbox" />
+              <span class="action-tag" :class="`act-${item.action}`">{{ ACTION_LABELS[item.action] }}</span>
+            </label>
+            <div class="q-picker">
+              <button
+                v-for="q in QUADRANTS"
+                :key="q"
+                type="button"
+                class="q-chip"
+                :class="[`q${q}`, { active: item.quadrant === q }]"
+                @click="item.quadrant = q"
+              >
+                Q{{ q }}
+              </button>
+            </div>
+          </div>
+          <input
+            v-model="item.title"
+            type="text"
+            class="proposal-title-input"
+            :disabled="!item.accepted || item.action === 'delete'"
+            placeholder="任务标题"
+          />
+          <p v-if="item.description" class="proposal-desc">{{ item.description }}</p>
+          <p v-if="item.reason" class="proposal-reason">理由：{{ item.reason }}</p>
+        </article>
+      </div>
+
+      <!-- Board & Pick modes -->
+      <template v-else>
+        <!-- Filter bar -->
+        <div class="filter-bar">
+          <div class="filter-pills">
+            <button
+              type="button"
+              class="pill"
+              :class="{ active: quadrantFilter === 'all' }"
+              @click="quadrantFilter = 'all'"
+            >
+              全部 {{ counts.pending }}
+            </button>
+            <button
+              v-for="q in QUADRANTS"
+              :key="q"
+              type="button"
+              class="pill"
+              :class="[`q${q}`, { active: quadrantFilter === q }]"
+              @click="quadrantFilter = q"
+            >
+              Q{{ q }} {{ counts.byQ[q] }}
+            </button>
+            <button
+              v-if="counts.overdue > 0"
+              type="button"
+              class="pill overdue"
+              :class="{ active: quadrantFilter === 'overdue' }"
+              @click="quadrantFilter = 'overdue'"
+            >
+              逾期 {{ counts.overdue }}
+            </button>
+          </div>
+          <div class="search-row">
+            <input
+              v-model="searchQuery"
+              type="search"
+              class="search-input"
+              placeholder="搜索任务..."
+            />
+            <label class="done-toggle">
+              <input v-model="showDone" type="checkbox" />
+              <span>已完成</span>
+            </label>
+          </div>
+          <div v-if="activeTab === 'pick'" class="pick-helpers">
+            <button type="button" class="link-btn" @click="selectPreset('visible')">选当前全部</button>
+            <button type="button" class="link-btn" @click="selectPreset('q1')">只选 Q1</button>
+            <button type="button" class="link-btn" @click="selectPreset('overdue')">只选逾期</button>
+            <button type="button" class="link-btn" @click="selectPreset('clear')">清空选择</button>
+          </div>
+        </div>
+
+        <div v-if="loading" class="empty-state">加载中...</div>
+
+        <!-- 2x2 compact grid layout -->
+        <div v-else-if="activeTab === 'board' && boardLayout === 'grid'" class="mini-grid">
+          <section v-for="q in QUADRANTS" :key="q" class="mini-quad" :class="`q${q}`">
+            <header class="mini-quad-head">
+              <span class="q-dot" :style="{ background: QUADRANT_META[q].color }"></span>
+              <span class="q-label">Q{{ q }} {{ QUADRANT_META[q].subtitle }}</span>
+              <span class="q-num">{{ groupedByQuadrant[q].length }}</span>
+            </header>
+            <div class="mini-quad-list">
+              <div v-if="!groupedByQuadrant[q].length" class="mini-empty">无待办</div>
+              <div
+                v-for="task in groupedByQuadrant[q]"
+                :key="task.id"
+                class="mini-grid-item"
+                :class="{ done: task.done }"
+              >
+                <input
+                  type="checkbox"
+                  :checked="task.done"
+                  @change="toggleDone(task)"
+                />
+                <span class="mini-grid-title" :title="task.description || task.title">{{ task.title }}</span>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Compact list layout (board or pick) -->
+        <div v-else class="task-list">
+          <div v-if="!filteredTasks.length" class="empty-state">当前筛选下没有任务</div>
+          <article
+            v-for="task in filteredTasks"
+            :key="task.id"
+            class="mini-card"
+            :class="{
+              done: task.done,
+              selected: activeTab === 'pick' && selectedIds.has(task.id),
+            }"
+            @click="activeTab === 'pick' ? toggleSelect(task.id) : undefined"
+          >
+            <div class="card-left">
+              <input
+                v-if="activeTab === 'pick'"
+                type="checkbox"
+                :checked="selectedIds.has(task.id)"
+                @click.stop
+                @change="toggleSelect(task.id)"
+              />
+              <input
+                v-else
+                type="checkbox"
+                :checked="task.done"
+                title="切换完成状态"
+                @change="toggleDone(task)"
+              />
+            </div>
+
+            <div class="card-main">
+              <div class="card-title-row">
+                <span class="q-tag" :class="`q${task.quadrant}`">Q{{ task.quadrant }}</span>
+                <span class="card-title">{{ task.title }}</span>
+              </div>
+              <p v-if="task.description" class="card-desc">{{ task.description }}</p>
+              <div class="card-meta">
+                <span>#{{ task.id }}</span>
+                <span>优先级 {{ Math.round(task.priority) }}</span>
+                <span
+                  v-if="task.due_at !== null"
+                  class="due-tag"
+                  :class="task.done ? 'later' : dueState(task.due_at, Date.now())"
+                >
+                  {{ dueLabel(task.due_at, Date.now()) }}
+                </span>
+              </div>
+            </div>
+
+            <div v-if="activeTab === 'board'" class="card-q-switch" @click.stop>
+              <button
+                v-for="q in QUADRANTS"
+                :key="q"
+                type="button"
+                class="q-dot-btn"
+                :class="[`q${q}`, { active: task.quadrant === q }]"
+                :title="`移至 Q${q}（${QUADRANT_META[q].name}）`"
+                @click="moveQuadrant(task, q)"
+              >
+                {{ q }}
+              </button>
+            </div>
+          </article>
+        </div>
+      </template>
+    </main>
+
+    <!-- Feedback banners -->
+    <div v-if="errorMsg" class="feedback error">{{ errorMsg }}</div>
+    <div v-else-if="statusMsg" class="feedback ok">{{ statusMsg }}</div>
+
+    <!-- Bottom Agent interaction dock -->
+    <footer class="agent-dock">
+      <textarea
+        v-model="agentNote"
+        rows="2"
+        class="note-input"
+        :placeholder="
+          activeTab === 'review'
+            ? '给 Agent 的补充说明（可选，Ctrl+Enter 确认）'
+            : '输入给 Agent 的指令或反馈（Ctrl+Enter 发送）'
+        "
+        @keydown="onNoteKeydown"
+      />
+      <div class="dock-actions">
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          title="将当前/选中任务复制为 Markdown 上下文"
+          @click="copyContextForAgent"
+        >
+          复制给 Agent
+        </button>
+
+        <div class="dock-right">
+          <button
+            v-if="payload.waiting || activeTab === 'review'"
+            type="button"
+            class="btn btn-ghost btn-sm"
+            :disabled="submitting"
+            @click="sendToAgent('cancelled')"
+          >
+            取消
+          </button>
+          <button
+            v-if="activeTab === 'review' && proposals.length > 0"
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="submitting"
+            @click="sendToAgent('submitted')"
+          >
+            确认应用 ({{ acceptedProposals.length }}) 并回复
+          </button>
+          <button
+            v-else
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="submitting"
+            @click="sendToAgent(payload.waiting || activeTab === 'pick' ? 'submitted' : 'message')"
+          >
+            {{ selectedIds.size ? `发送给 Agent (${selectedIds.size})` : "回复 Agent" }}
+          </button>
+        </div>
+      </div>
+    </footer>
+  </div>
+</template>
+
+<style scoped>
+.popup-shell {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.popup-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border-light);
+}
+
+.popup-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mini-logo {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.popup-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stat-pill {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.waiting-pill {
+  display: inline-block;
+  width: fit-content;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--primary);
+  background: var(--primary-light);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.mini-icon-btn {
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--surface-2);
+}
+
+.mini-icon-btn:hover {
+  color: var(--text);
+  background: var(--border-light);
+}
+
+.mini-icon-btn.active {
+  color: var(--primary);
+  background: var(--primary-light);
+  font-weight: 600;
+}
+
+.mini-icon-btn.close-btn {
+  padding: 4px 7px;
+}
+
+.agent-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--primary-light);
+  border-bottom: 1px solid var(--border-light);
+}
+
+.agent-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--primary);
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.agent-msg {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border-light);
+}
+
+.tab-group {
+  display: flex;
+  gap: 4px;
+  background: var(--surface-2);
+  padding: 2px;
+  border-radius: 8px;
+}
+
+.tab-btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tab-btn.active {
+  background: var(--surface);
+  color: var(--primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.badge {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--primary-light);
+  color: var(--primary);
+}
+
+.bar-right {
+  display: flex;
+  gap: 4px;
+}
+
+.tiny-btn {
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  background: var(--surface-2);
+  color: var(--text-secondary);
+}
+
+.tiny-btn.active,
+.tiny-btn.primary {
+  background: var(--primary-light);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.quick-add {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border-light);
+}
+
+.quick-input,
+.search-input,
+.proposal-title-input,
+.note-input {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-2);
+  color: var(--text);
+  padding: 6px 9px;
+  font-size: 12.5px;
+  font-family: inherit;
+}
+
+.quick-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.q-picker {
+  display: flex;
+  gap: 4px;
+}
+
+.q-chip {
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  background: var(--surface);
+}
+
+.q-chip.q1.active { border-color: var(--q1); color: var(--q1); background: var(--q1-light); }
+.q-chip.q2.active { border-color: var(--q2); color: var(--q2); background: var(--q2-light); }
+.q-chip.q3.active { border-color: var(--q3); color: var(--q3); background: var(--q3-light); }
+.q-chip.q4.active { border-color: var(--q4); color: var(--q4); background: var(--q4-light); }
+
+.popup-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pill {
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.pill.active {
+  background: var(--primary-light);
+  border-color: var(--primary);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.pill.overdue {
+  color: var(--danger);
+  border-color: var(--q1-border);
+}
+
+.pill.overdue.active {
+  background: var(--danger-light);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.done-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.pick-helpers {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.link-btn {
+  font-size: 11.5px;
+  color: var(--primary);
+  background: transparent;
+  padding: 0;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.task-list,
+.review-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.review-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.inline-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.proposal-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.proposal-card.muted {
+  opacity: 0.55;
+}
+
+.proposal-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.check-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.action-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--primary-light);
+  color: var(--primary);
+}
+
+.action-tag.act-complete { background: var(--success-light); color: var(--success); }
+.action-tag.act-delete { background: var(--danger-light); color: var(--danger); }
+.action-tag.act-move { background: var(--warning-light); color: var(--warning); }
+
+.proposal-desc,
+.proposal-reason {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.proposal-reason {
+  color: var(--text-muted);
+}
+
+.mini-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border-light);
+  transition: border-color var(--dur-fast) var(--ease);
+}
+
+.mini-card.selected {
+  border-color: var(--primary);
+  background: var(--primary-light);
+}
+
+.mini-card.done .card-title {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.card-left {
+  padding-top: 2px;
+}
+
+.card-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.q-tag {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.q-tag.q1 { background: var(--q1-light); color: var(--q1); }
+.q-tag.q2 { background: var(--q2-light); color: var(--q2); }
+.q-tag.q3 { background: var(--q3-light); color: var(--q3); }
+.q-tag.q4 { background: var(--q4-light); color: var(--q4); }
+
+.card-title {
+  font-size: 13px;
+  font-weight: 500;
+  word-break: break-word;
+}
+
+.card-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.due-tag.overdue { color: var(--danger); font-weight: 600; }
+.due-tag.soon { color: var(--warning); font-weight: 600; }
+
+.card-q-switch {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.q-dot-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+
+.q-dot-btn.q1.active { background: var(--q1); color: #fff; }
+.q-dot-btn.q2.active { background: var(--q2); color: #fff; }
+.q-dot-btn.q3.active { background: var(--q3); color: #fff; }
+.q-dot-btn.q4.active { background: var(--q4); color: #fff; }
+
+.mini-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+}
+
+.mini-quad {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  display: flex;
+  flex-direction: column;
+  min-height: 140px;
+  overflow: hidden;
+}
+
+.mini-quad-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-light);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.q-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.q-num {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.mini-quad-list {
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow-y: auto;
+}
+
+.mini-grid-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.mini-grid-item.done .mini-grid-title {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.mini-empty,
+.empty-state {
+  text-align: center;
+  color: var(--text-muted);
+  padding: 20px 8px;
+  font-size: 12px;
+}
+
+.feedback {
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.feedback.ok {
+  background: var(--success-light);
+  color: var(--success);
+}
+
+.feedback.error {
+  background: var(--danger-light);
+  color: var(--danger);
+}
+
+.agent-dock {
+  padding: 8px 12px 10px;
+  background: var(--surface);
+  border-top: 1px solid var(--border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.note-input {
+  resize: none;
+  line-height: 1.4;
+}
+
+.dock-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dock-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+</style>

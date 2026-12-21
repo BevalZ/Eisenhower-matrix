@@ -1,0 +1,520 @@
+#!/usr/bin/env node
+import { EisenhowerBridgeClient } from "./bridge-client.mjs";
+
+const PROTOCOL_VERSION = "2024-11-05";
+const SERVER_INFO = {
+  name: "eisenhower-matrix",
+  version: "3.5.0",
+};
+
+const TOOLS = [
+  {
+    name: "eisenhower_get_context",
+    description:
+      "获取四象限任务管理器的实时结构化上下文：包括统计摘要、已逾期任务、四个象限的待办任务列表以及用户最近在小窗口发给 Agent 的消息/事件。适合对话开始时先调用以了解用户当前待办。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        include_done: {
+          type: "boolean",
+          description: "是否包含已完成任务，默认 false",
+        },
+        max_per_quadrant: {
+          type: "integer",
+          description: "每个象限最多返回多少条任务，默认 30",
+        },
+      },
+    },
+  },
+  {
+    name: "eisenhower_list_tasks",
+    description: "按象限、完成状态、逾期状态、关键词或任务 ID 筛选任务列表。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        quadrant: { type: "integer", enum: [1, 2, 3, 4], description: "象限：1重要紧急 2重要不紧急 3紧急不重要 4不重要不紧急" },
+        done: { type: "boolean", description: "过滤完成状态" },
+        overdue: { type: "boolean", description: "是否仅返回已逾期未完成任务" },
+        q: { type: "string", description: "标题/描述关键词搜索" },
+        ids: { type: "array", items: { type: "integer" }, description: "按任务 ID 过滤" },
+        limit: { type: "integer", description: "最多返回条数" },
+      },
+    },
+  },
+  {
+    name: "eisenhower_create_tasks",
+    description:
+      "向四象限直接创建一条或多条任务。可只提供 title 与 quadrant，或提供 importance_score(0-4) 与 urgency_score(0-4) 自动推导象限和优先级。",
+    inputSchema: {
+      type: "object",
+      required: ["tasks"],
+      properties: {
+        tasks: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["title"],
+            properties: {
+              title: { type: "string", description: "任务标题" },
+              description: { type: "string", description: "任务详细描述" },
+              quadrant: { type: "integer", enum: [1, 2, 3, 4], description: "目标象限 1-4" },
+              priority: { type: "number", description: "象限内优先级 0-100" },
+              importance_score: { type: "number", description: "重要性评分 0-4（>=2.5 视为重要）" },
+              urgency_score: { type: "number", description: "紧急性评分 0-4（>=2.5 视为紧急）" },
+              due_at: { type: "integer", description: "截止时间（Unix 毫秒时间戳）" },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: "eisenhower_update_task",
+    description: "局部更新指定任务（标题、描述、象限、优先级、截止时间或完成状态）。",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "integer", description: "任务 ID" },
+        title: { type: "string" },
+        description: { type: "string" },
+        quadrant: { type: "integer", enum: [1, 2, 3, 4] },
+        priority: { type: "number" },
+        due_at: { type: ["integer", "null"], description: "截止时间 Unix ms，传 null 清除截止时间" },
+        done: { type: "boolean", description: "设置完成或未完成" },
+      },
+    },
+  },
+  {
+    name: "eisenhower_delete_task",
+    description: "删除指定任务（软删除，支持在桌面端撤销）。",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "integer", description: "任务 ID" },
+      },
+    },
+  },
+  {
+    name: "eisenhower_reorder_tasks",
+    description: "批量移动任务到指定象限与优先级。",
+    inputSchema: {
+      type: "object",
+      required: ["moves"],
+      properties: {
+        moves: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["id", "quadrant", "priority"],
+            properties: {
+              id: { type: "integer" },
+              quadrant: { type: "integer", enum: [1, 2, 3, 4] },
+              priority: { type: "number" },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: "eisenhower_get_stats",
+    description: "获取四象限完成率、各象限分布、近 7 天完成趋势和逾期任务数。",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "eisenhower_open_popup",
+    description:
+      "直接弹出四象限「Agent 迷你交互小窗口」给用户操作！支持看板浏览(board)、焦点聚焦(focus)、勾选回传(pick)和提案审核(review)。当 wait=true 时会同步等待用户在小窗口中勾选任务或填写回复并把结构化数据直接返回给 Agent。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mode: {
+          type: "string",
+          enum: ["board", "focus", "pick", "review"],
+          description: "弹窗模式：board=迷你四象限, focus=聚焦指定任务/象限, pick=让用户勾选任务回传给 Agent, review=审核提案",
+        },
+        title: { type: "string", description: "小窗口标题" },
+        message: { type: "string", description: "展示在小窗口顶部的 Agent 对话背景或提问说明" },
+        quadrant: { type: "integer", enum: [1, 2, 3, 4], description: "默认筛选象限" },
+        task_ids: { type: "array", items: { type: "integer" }, description: "聚焦或预选的任务 ID 列表" },
+        include_done: { type: "boolean", description: "是否展示已完成任务" },
+        always_on_top: { type: "boolean", description: "窗口是否置顶（桌面端），默认 true" },
+        width: { type: "number", description: "窗口宽度，默认 480" },
+        height: { type: "number", description: "窗口高度，默认 620" },
+        wait: {
+          type: "boolean",
+          description: "是否等待用户在小窗口中完成交互并同步返回结果，默认 false",
+        },
+        timeout_ms: { type: "integer", description: "wait=true 时的等待超时（毫秒，默认 180000）" },
+        no_browser: { type: "boolean", description: "仅 Standalone 测试模式：不自动拉起浏览器进程" },
+      },
+    },
+  },
+  {
+    name: "eisenhower_propose_changes",
+    description:
+      "人机协同核心工具：将 Agent 根据对话整理出来的任务变更提案（新增/修改/移动/完成/删除）弹出到迷你小窗口，让用户勾选、微调象限与标题后一键落库，并把最终应用的任务与用户附言回传给 Agent。",
+    inputSchema: {
+      type: "object",
+      required: ["proposals"],
+      properties: {
+        title: { type: "string", description: "小窗口标题，如「确认从对话提取的 3 项待办」" },
+        message: { type: "string", description: "向用户解释这批提案的对话来源与建议理由" },
+        proposals: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["action"],
+            properties: {
+              id: { type: "string" },
+              action: { type: "string", enum: ["create", "update", "move", "complete", "delete"] },
+              task_id: { type: "integer", description: "update/move/complete/delete 时必填" },
+              title: { type: "string" },
+              description: { type: "string" },
+              quadrant: { type: "integer", enum: [1, 2, 3, 4] },
+              priority: { type: "number" },
+              due_at: { type: "integer" },
+              done: { type: "boolean" },
+              reason: { type: "string", description: "向用户展示的象限分类/修改理由" },
+            },
+          },
+        },
+        wait: { type: "boolean", description: "是否等待用户确认结果，默认 true" },
+        timeout_ms: { type: "integer", description: "等待超时（毫秒，默认 180000）" },
+        no_browser: { type: "boolean", description: "仅 Standalone 测试模式：不自动拉起浏览器" },
+      },
+    },
+  },
+  {
+    name: "eisenhower_poll_events",
+    description: "拉取用户在小窗口中主动发送给 Agent 的消息、选中任务和确认记录。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        since_seq: { type: "integer", description: "上次收到的 latest_seq，默认 0" },
+      },
+    },
+  },
+  {
+    name: "eisenhower_close_popup",
+    description: "关闭/隐藏四象限 Agent 迷你小窗口。",
+    inputSchema: { type: "object", properties: {} },
+  },
+];
+
+const RESOURCES = [
+  {
+    uri: "eisenhower://context",
+    name: "四象限任务实时上下文",
+    description: "包含四象限待办、逾期任务、统计和最近用户事件的结构化 JSON",
+    mimeType: "application/json",
+  },
+  {
+    uri: "eisenhower://tasks",
+    name: "全部任务列表",
+    description: "四象限当前所有未删除任务",
+    mimeType: "application/json",
+  },
+  {
+    uri: "eisenhower://stats",
+    name: "任务统计摘要",
+    description: "完成率、各象限数量、近 7 天完成趋势与逾期数",
+    mimeType: "application/json",
+  },
+];
+
+const PROMPTS = [
+  {
+    name: "daily-triage",
+    description: "读取当前四象限待办与逾期任务，给出今日优先级建议并弹出迷你交互窗让用户确认。",
+    arguments: [],
+  },
+  {
+    name: "capture-from-chat",
+    description: "从当前对话中提取待办事项，按艾森豪威尔四象限分类，并弹出审核小窗让用户确认入库。",
+    arguments: [
+      {
+        name: "topic",
+        description: "本次对话的主题或背景（可选）",
+        required: false,
+      },
+    ],
+  },
+];
+
+function buildQuery(params) {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(params || {})) {
+    if (value === undefined || value === null || value === "") continue;
+    if (Array.isArray(value)) {
+      if (value.length) qs.set(key, value.join(","));
+    } else {
+      qs.set(key, String(value));
+    }
+  }
+  const str = qs.toString();
+  return str ? `?${str}` : "";
+}
+
+export async function executeTool(client, name, args = {}) {
+  switch (name) {
+    case "eisenhower_get_context": {
+      const qs = buildQuery({
+        include_done: args.include_done,
+        max_per_quadrant: args.max_per_quadrant,
+      });
+      return await client.call(`/v1/context${qs}`);
+    }
+    case "eisenhower_list_tasks": {
+      const qs = buildQuery(args);
+      return await client.call(`/v1/tasks${qs}`);
+    }
+    case "eisenhower_create_tasks": {
+      return await client.call("/v1/tasks", {
+        method: "POST",
+        body: { tasks: args.tasks },
+      });
+    }
+    case "eisenhower_update_task": {
+      const { id, ...patch } = args;
+      return await client.call(`/v1/tasks/${Number(id)}`, {
+        method: "PATCH",
+        body: patch,
+      });
+    }
+    case "eisenhower_delete_task": {
+      return await client.call(`/v1/tasks/${Number(args.id)}`, {
+        method: "DELETE",
+      });
+    }
+    case "eisenhower_reorder_tasks": {
+      return await client.call("/v1/tasks/reorder", {
+        method: "POST",
+        body: { moves: args.moves },
+      });
+    }
+    case "eisenhower_get_stats": {
+      return await client.call("/v1/stats");
+    }
+    case "eisenhower_open_popup": {
+      const wait = Boolean(args.wait);
+      const timeoutMs = wait ? (Number(args.timeout_ms) || 180_000) + 5_000 : 20_000;
+      return await client.call("/v1/popup", {
+        method: "POST",
+        body: args,
+        timeoutMs,
+        launchDesktop: true,
+      });
+    }
+    case "eisenhower_propose_changes": {
+      const wait = args.wait !== false;
+      const timeoutMs = wait ? (Number(args.timeout_ms) || 180_000) + 5_000 : 20_000;
+      return await client.call("/v1/popup", {
+        method: "POST",
+        body: {
+          mode: "review",
+          title: args.title || "确认 Agent 提议的任务变更",
+          message: args.message || "请勾选并按需调整象限或标题，点击确认后将同步入库并回复 Agent。",
+          proposals: args.proposals,
+          wait,
+          timeout_ms: args.timeout_ms,
+          no_browser: args.no_browser,
+        },
+        timeoutMs,
+        launchDesktop: true,
+      });
+    }
+    case "eisenhower_poll_events": {
+      const qs = buildQuery({ since_seq: args.since_seq ?? 0 });
+      return await client.call(`/v1/events${qs}`);
+    }
+    case "eisenhower_close_popup": {
+      return await client.call("/v1/popup/close", { method: "POST" });
+    }
+    default:
+      throw new Error(`未知工具: ${name}`);
+  }
+}
+
+export async function handleRpcMessage(client, msg) {
+  if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    return null;
+  }
+  const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
+
+  const ok = (result) => (hasId ? { jsonrpc: "2.0", id: msg.id, result } : null);
+  const fail = (code, message) =>
+    hasId ? { jsonrpc: "2.0", id: msg.id, error: { code, message } } : null;
+
+  try {
+    switch (msg.method) {
+      case "initialize":
+        return ok({
+          protocolVersion: PROTOCOL_VERSION,
+          capabilities: {
+            tools: {},
+            resources: {},
+            prompts: {},
+          },
+          serverInfo: SERVER_INFO,
+        });
+      case "notifications/initialized":
+      case "notifications/cancelled":
+        return null;
+      case "ping":
+        return ok({});
+      case "tools/list":
+        return ok({ tools: TOOLS });
+      case "tools/call": {
+        const toolName = msg.params?.name;
+        const toolArgs = msg.params?.arguments || {};
+        try {
+          const data = await executeTool(client, toolName, toolArgs);
+          return ok({
+            content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+          });
+        } catch (err) {
+          return ok({
+            isError: true,
+            content: [{ type: "text", text: err.message || String(err) }],
+          });
+        }
+      }
+      case "resources/list":
+        return ok({ resources: RESOURCES });
+      case "resources/read": {
+        const uri = msg.params?.uri;
+        let data;
+        if (uri === "eisenhower://context") data = await client.call("/v1/context");
+        else if (uri === "eisenhower://tasks") data = await client.call("/v1/tasks");
+        else if (uri === "eisenhower://stats") data = await client.call("/v1/stats");
+        else return fail(-32602, `未知资源 URI: ${uri}`);
+        return ok({
+          contents: [
+            {
+              uri,
+              mimeType: "application/json",
+              text: JSON.stringify(data, null, 2),
+            },
+          ],
+        });
+      }
+      case "prompts/list":
+        return ok({ prompts: PROMPTS });
+      case "prompts/get": {
+        const name = msg.params?.name;
+        if (name === "daily-triage") {
+          return ok({
+            description: "每日四象限任务梳理",
+            messages: [
+              {
+                role: "user",
+                content: {
+                  type: "text",
+                  text: "请先调用 eisenhower_get_context 查看我当前的四象限任务与逾期项，帮我梳理今天最优先的 3 件事，然后调用 eisenhower_open_popup(mode='pick', wait=true) 弹出迷你小窗口让我勾选确认今日重点。",
+                },
+              },
+            ],
+          });
+        }
+        if (name === "capture-from-chat") {
+          const topic = msg.params?.arguments?.topic ? `（主题：${msg.params.arguments.topic}）` : "";
+          return ok({
+            description: "从对话提取四象限待办",
+            messages: [
+              {
+                role: "user",
+                content: {
+                  type: "text",
+                  text: `请把我们刚刚讨论的内容${topic}整理成具体的待办事项，按艾森豪威尔四象限（Q1 重要紧急 / Q2 重要不紧急 / Q3 紧急不重要 / Q4 不重要不紧急）给出建议与理由，然后调用 eisenhower_propose_changes 弹出审核小窗口让我微调并一键入库。`,
+                },
+              },
+            ],
+          });
+        }
+        return fail(-32602, `未知 Prompt: ${name}`);
+      }
+      default:
+        return fail(-32601, `Method not found: ${msg.method}`);
+    }
+  } catch (err) {
+    return fail(-32603, err.message || String(err));
+  }
+}
+
+export function startMcpStdio({ dbPath, preferStandalone } = {}) {
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone });
+  let buffer = "";
+
+  const writeResponse = (resp) => {
+    if (!resp) return;
+    process.stdout.write(`${JSON.stringify(resp)}\n`);
+  };
+
+  const processLine = async (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch (err) {
+      writeResponse({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: `Parse error: ${err.message}` },
+      });
+      return;
+    }
+    const resp = await handleRpcMessage(client, msg);
+    writeResponse(resp);
+  };
+
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buffer += chunk;
+    while (true) {
+      // Support optional Content-Length framing as well as standard NDJSON.
+      if (buffer.startsWith("Content-Length:")) {
+        const headerEnd = buffer.indexOf("\r\n\r\n");
+        if (headerEnd === -1) break;
+        const header = buffer.slice(0, headerEnd);
+        const match = /Content-Length:\s*(\d+)/i.exec(header);
+        if (!match) {
+          buffer = buffer.slice(headerEnd + 4);
+          continue;
+        }
+        const len = Number(match[1]);
+        const bodyStart = headerEnd + 4;
+        if (Buffer.byteLength(buffer.slice(bodyStart), "utf8") < len) break;
+        const bodyBuf = Buffer.from(buffer.slice(bodyStart), "utf8");
+        const jsonText = bodyBuf.subarray(0, len).toString("utf8");
+        buffer = bodyBuf.subarray(len).toString("utf8");
+        void processLine(jsonText);
+        continue;
+      }
+
+      const nl = buffer.indexOf("\n");
+      if (nl === -1) break;
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      void processLine(line);
+    }
+  });
+
+  const cleanup = async () => {
+    await client.close();
+    process.exit(0);
+  };
+  process.stdin.on("end", () => void cleanup());
+  process.on("SIGINT", () => void cleanup());
+  process.on("SIGTERM", () => void cleanup());
+}
+
+const isMain = process.argv[1] && new URL(import.meta.url).pathname.endsWith(process.argv[1].replace(/\\/g, "/"));
+if (isMain || process.argv[1]?.endsWith("mcp-server.mjs")) {
+  startMcpStdio();
+}

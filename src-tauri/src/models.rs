@@ -293,6 +293,214 @@ pub struct LearningStats {
     pub recent_corrections: Vec<FeedbackRecord>,
 }
 
+// ---- Agent integration ----
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentBridgeStatus {
+    pub running: bool,
+    pub enabled: bool,
+    pub url: String,
+    pub port: u16,
+    pub token: String,
+    pub discovery_path: String,
+    pub last_error: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentTaskCreate {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub quadrant: Option<i64>,
+    #[serde(default)]
+    pub priority: Option<f64>,
+    #[serde(default)]
+    pub importance_score: Option<f64>,
+    #[serde(default)]
+    pub urgency_score: Option<f64>,
+    #[serde(default)]
+    pub due_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentTaskPatch {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub quadrant: Option<i64>,
+    #[serde(default)]
+    pub priority: Option<f64>,
+    /// Outer Option = whether field was provided; inner Option = Some(ts) or None to clear.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub due_at: Option<Option<i64>>,
+    #[serde(default)]
+    pub done: Option<bool>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// A proposed mutation suggested by an Agent from conversation context.
+/// Users can inspect, tweak, toggle, and apply proposals in the mini popup window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentProposal {
+    #[serde(default)]
+    pub id: String,
+    /// "create" | "update" | "complete" | "delete" | "move"
+    #[serde(default = "default_proposal_action")]
+    pub action: String,
+    #[serde(default)]
+    pub task_id: Option<i64>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_quadrant")]
+    pub quadrant: i64,
+    #[serde(default)]
+    pub priority: Option<f64>,
+    #[serde(default)]
+    pub importance_score: Option<f64>,
+    #[serde(default)]
+    pub urgency_score: Option<f64>,
+    #[serde(default)]
+    pub due_at: Option<i64>,
+    #[serde(default)]
+    pub done: Option<bool>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+fn default_proposal_action() -> String {
+    "create".into()
+}
+
+fn default_quadrant() -> i64 {
+    2
+}
+
+/// Payload pushed into the `agent-popup` mini window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentPopupPayload {
+    #[serde(default)]
+    pub session_id: String,
+    /// "board" | "focus" | "review" | "pick"
+    #[serde(default = "default_popup_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub quadrant: Option<i64>,
+    #[serde(default)]
+    pub task_ids: Vec<i64>,
+    #[serde(default)]
+    pub include_done: bool,
+    #[serde(default)]
+    pub proposals: Vec<AgentProposal>,
+    #[serde(default)]
+    pub always_on_top: Option<bool>,
+    #[serde(default)]
+    pub waiting: bool,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+fn default_popup_mode() -> String {
+    "board".into()
+}
+
+impl Default for AgentPopupPayload {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            mode: default_popup_mode(),
+            title: "四象限 · Agent 迷你窗".into(),
+            message: String::new(),
+            quadrant: None,
+            task_ids: Vec::new(),
+            include_done: false,
+            proposals: Vec::new(),
+            always_on_top: Some(true),
+            waiting: false,
+            created_at: 0,
+        }
+    }
+}
+
+/// Submitted from the `agent-popup` frontend back to Rust & waiting Agent callers.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentPopupSubmitInput {
+    #[serde(default)]
+    pub session_id: String,
+    /// "submitted" | "cancelled" | "message"
+    #[serde(default = "default_submit_action")]
+    pub action: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub selected_task_ids: Vec<i64>,
+    #[serde(default)]
+    pub accepted_proposals: Vec<AgentProposal>,
+    #[serde(default)]
+    pub rejected_count: usize,
+    #[serde(default)]
+    pub close_after: bool,
+}
+
+fn default_submit_action() -> String {
+    "submitted".into()
+}
+
+/// Result delivered back to the Agent after user interaction in the popup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentPopupSubmission {
+    pub session_id: String,
+    pub action: String,
+    pub note: String,
+    pub selected_task_ids: Vec<i64>,
+    pub selected_tasks: Vec<Task>,
+    pub applied_tasks: Vec<Task>,
+    pub rejected_count: usize,
+    pub errors: Vec<String>,
+    pub submitted_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentEvent {
+    pub seq: u64,
+    pub kind: String,
+    pub timestamp: i64,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentQuadrantBucket {
+    pub quadrant: i64,
+    pub name: String,
+    pub pending_count: usize,
+    pub done_count: usize,
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentContextSnapshot {
+    pub generated_at: i64,
+    pub stats: StatsSummary,
+    pub overdue: Vec<Task>,
+    pub quadrants: Vec<AgentQuadrantBucket>,
+    pub recent_events: Vec<AgentEvent>,
+}
+
 pub const IMPORTANCE_LABELS: [&str; 5] = [
     "无关紧要，没有实际影响",
     "影响较小，锦上添花",

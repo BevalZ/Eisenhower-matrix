@@ -9,8 +9,12 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run --dir src",
+    "test:agent": "node --test agent/agent.test.mjs",
     "perf": "vitest run src/performance.test.ts",
     "perf:bundle": "npm run build && node scripts/check-bundle.mjs",
+    "agent:mcp": "node agent/mcp-server.mjs",
+    "agent:cli": "node agent/cli.mjs",
+    "agent:serve": "node agent/cli.mjs serve",
     "tauri": "tauri"
   },
   "dependencies": {

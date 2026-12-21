@@ -141,6 +141,73 @@ export interface LearningStats {
   recent_corrections: FeedbackRecord[];
 }
 
+// ---- Agent integration ----
+
+export type AgentPopupMode = "board" | "focus" | "review" | "pick";
+
+export type AgentProposalAction = "create" | "update" | "complete" | "delete" | "move";
+
+export interface AgentBridgeStatus {
+  running: boolean;
+  enabled: boolean;
+  url: string;
+  port: number;
+  token: string;
+  discovery_path: string;
+  last_error: string;
+}
+
+export interface AgentProposal {
+  id: string;
+  action: AgentProposalAction;
+  task_id?: number | null;
+  title: string;
+  description: string;
+  quadrant: Quadrant;
+  priority?: number | null;
+  importance_score?: number | null;
+  urgency_score?: number | null;
+  due_at?: number | null;
+  done?: boolean | null;
+  reason: string;
+}
+
+export interface AgentPopupPayload {
+  session_id: string;
+  mode: AgentPopupMode;
+  title: string;
+  message: string;
+  quadrant?: Quadrant | null;
+  task_ids: number[];
+  include_done: boolean;
+  proposals: AgentProposal[];
+  always_on_top?: boolean | null;
+  waiting: boolean;
+  created_at: number;
+}
+
+export interface AgentPopupSubmitInput {
+  session_id: string;
+  action: "submitted" | "cancelled" | "message";
+  note: string;
+  selected_task_ids: number[];
+  accepted_proposals: AgentProposal[];
+  rejected_count: number;
+  close_after: boolean;
+}
+
+export interface AgentPopupSubmission {
+  session_id: string;
+  action: string;
+  note: string;
+  selected_task_ids: number[];
+  selected_tasks: Task[];
+  applied_tasks: Task[];
+  rejected_count: number;
+  errors: string[];
+  submitted_at: number;
+}
+
 /** Colors are CSS variables so the dark theme in style.css applies. */
 export const QUADRANT_META: Record<
   Quadrant,

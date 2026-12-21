@@ -17,6 +17,7 @@ jobs:
       - run: npm install
       - run: npx vue-tsc --noEmit
       - run: npm test
+      - run: npm run test:agent
       - run: npm run build
       - run: node scripts/check-bundle.mjs
 

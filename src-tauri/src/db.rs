@@ -458,6 +458,45 @@ impl Db {
         Ok(())
     }
 
+    pub fn get_task(&self, id: i64) -> Result<Option<Task>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1 AND deleted_at IS NULL"
+        );
+        conn.query_row(&sql, params![id], read_task)
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_done(&self, id: i64, done: bool) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let current: i64 = conn
+            .query_row(
+                "SELECT done FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or("任务不存在或已被删除")?;
+        let target = if done { 1 } else { 0 };
+        if current == target {
+            return Ok(());
+        }
+        let now = self.next_stamp(Utc::now().timestamp_millis());
+        let completed_at = if target == 1 { Some(now) } else { None };
+        let device = device_id_locked(&conn)?;
+        conn.execute(
+            "UPDATE tasks
+             SET done = ?1, completed_at = ?2,
+                 updated_at = ?3, updated_by = ?4
+             WHERE id = ?5 AND deleted_at IS NULL",
+            params![target, completed_at, now, device, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn delete_task(&self, id: i64) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = self.next_stamp(Utc::now().timestamp_millis());

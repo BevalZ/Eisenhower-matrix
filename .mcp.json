@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "eisenhower-matrix": {
+      "command": "node",
+      "args": ["agent/mcp-server.mjs"]
+    }
+  }
+}

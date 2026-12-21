@@ -7,10 +7,12 @@ mod secrets;
 
 mod webdav;
 mod sync;
+mod agent;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use agent::AgentControl;
 use models::*;
 use db::Db;
 use sync::SyncControl;
@@ -19,6 +21,7 @@ use tauri::Manager;
 struct AppState {
     db: Arc<Db>,
     sync: Arc<SyncControl>,
+    agent: Arc<AgentControl>,
 }
 
 // SQLite and its mutex may wait for disk/sync. Keep that work off the window thread.
@@ -200,25 +203,31 @@ fn get_webdav_config(state: tauri::State<AppState>) -> Result<WebdavInfo, String
 
 // ---- AI ----
 
+pub(crate) async fn classify_with_db(
+    db: &Db,
+    description: &str,
+) -> Result<ClassificationResult, String> {
+    let (imp_bias, urg_bias) = db.get_calibration_bias()?;
+    let (provider, base_url, model) = ai_settings(db)?;
+    if provider == "openai" {
+        if base_url.is_empty() || model.is_empty() {
+            return Err("请先在设置中填写 OpenAI 兼容接口地址和模型".into());
+        }
+        let key = secrets::get(db, secrets::OPENAI_API_KEY)?;
+        return openai::classify(&base_url, key.as_deref(), &model, description, imp_bias, urg_bias).await;
+    }
+    let api_key = secrets::get(db, secrets::API_KEY)?.ok_or(
+        "尚未配置 API Key，请先在设置中填入 TypeSafe AI API Key",
+    )?;
+    jevai::classify(&api_key, description, imp_bias, urg_bias).await
+}
+
 #[tauri::command]
 async fn classify_task(
     description: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<ClassificationResult, String> {
-    let (imp_bias, urg_bias) = state.db.get_calibration_bias()?;
-    let (provider, base_url, model) = ai_settings(&state.db)?;
-    if provider == "openai" {
-        if base_url.is_empty() || model.is_empty() {
-            return Err("请先在设置中填写 OpenAI 兼容接口地址和模型".into());
-        }
-        let key = secrets::get(&state.db, secrets::OPENAI_API_KEY)?;
-        return openai::classify(&base_url, key.as_deref(), &model, &description, imp_bias, urg_bias).await;
-    }
-    let api_key = secrets::get(&state.db, secrets::API_KEY)?.ok_or(
-        "尚未配置 API Key，请先在设置中填入 TypeSafe AI API Key",
-    )?;
-    jevai::classify(&api_key, &description, imp_bias, urg_bias).await
-
+    classify_with_db(&state.db, &description).await
 }
 
 #[tauri::command]
@@ -289,6 +298,85 @@ fn restore_from_ball(app: tauri::AppHandle) -> Result<(), String> {
     main.show().map_err(|e| e.to_string())?;
     main.set_focus().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// ---- Agent Bridge & Mini Popup ----
+
+#[tauri::command]
+fn get_agent_bridge_status(state: tauri::State<AppState>) -> Result<AgentBridgeStatus, String> {
+    let enabled = state.db.get_setting("agent_bridge_enabled")?.as_deref() != Some("0");
+    Ok(state.agent.status(enabled))
+}
+
+#[tauri::command]
+async fn set_agent_bridge_enabled(
+    enabled: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<AgentBridgeStatus, String> {
+    state
+        .db
+        .set_setting("agent_bridge_enabled", if enabled { "1" } else { "0" })?;
+    if enabled {
+        state.agent.start(Arc::clone(&state.db), None).await
+    } else {
+        state.agent.stop().await;
+        Ok(state.agent.status(false))
+    }
+}
+
+#[tauri::command]
+fn open_agent_popup(
+    payload: Option<AgentPopupPayload>,
+    state: tauri::State<AppState>,
+) -> Result<AgentPopupPayload, String> {
+    let next = payload.unwrap_or_default();
+    let stored = state.agent.set_popup_payload(next);
+    agent::show_popup_window(stored.always_on_top, None, None)?;
+    Ok(stored)
+}
+
+#[tauri::command]
+fn close_agent_popup(state: tauri::State<AppState>) -> Result<(), String> {
+    state.agent.cancel_active_if_waiting();
+    agent::hide_popup_window();
+    Ok(())
+}
+
+#[tauri::command]
+fn expand_from_agent_popup(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(popup) = app.get_webview_window("agent-popup") {
+        let _ = popup.hide();
+    }
+    let main = app.get_webview_window("main").ok_or("no main")?;
+    let _ = main.unminimize();
+    main.show().map_err(|e| e.to_string())?;
+    main.set_focus().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_agent_popup_state(state: tauri::State<AppState>) -> AgentPopupPayload {
+    state.agent.current_popup()
+}
+
+#[tauri::command]
+async fn submit_agent_popup_result(
+    input: AgentPopupSubmitInput,
+    state: tauri::State<'_, AppState>,
+) -> Result<AgentPopupSubmission, String> {
+    let db = Arc::clone(&state.db);
+    let agent = Arc::clone(&state.agent);
+    tauri::async_runtime::spawn_blocking(move || agent.submit_popup(&db, input))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn set_agent_popup_always_on_top(enabled: bool, app: tauri::AppHandle) -> Result<(), String> {
+    let win = app
+        .get_webview_window("agent-popup")
+        .ok_or("未找到 agent-popup 窗口")?;
+    win.set_always_on_top(enabled).map_err(|e| e.to_string())
 }
 
 // ---- Import / Export ----
@@ -549,6 +637,47 @@ fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("无法确定应用数据目录: {e}"))
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct LaunchOptions {
+    popup_only: bool,
+    agent_port: Option<u16>,
+    popup_payload: Option<AgentPopupPayload>,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn parse_launch_options() -> LaunchOptions {
+    let mut opts = LaunchOptions {
+        popup_only: false,
+        agent_port: None,
+        popup_payload: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--popup" | "--mini" | "--agent-popup" => opts.popup_only = true,
+            "--agent-port" => {
+                if let Some(val) = args.next() {
+                    opts.agent_port = val.parse::<u16>().ok();
+                }
+            }
+            "--agent-payload" => {
+                if let Some(val) = args.next() {
+                    let raw = if val.trim_start().starts_with('{') {
+                        Some(val)
+                    } else {
+                        std::fs::read_to_string(&val).ok()
+                    };
+                    if let Some(text) = raw {
+                        opts.popup_payload = serde_json::from_str::<AgentPopupPayload>(&text).ok();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    opts
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -582,6 +711,14 @@ pub fn run() {
             restore_from_webdav,
             minimize_to_ball,
             restore_from_ball,
+            get_agent_bridge_status,
+            set_agent_bridge_enabled,
+            open_agent_popup,
+            close_agent_popup,
+            expand_from_agent_popup,
+            get_agent_popup_state,
+            submit_agent_popup_result,
+            set_agent_popup_always_on_top,
             tailscale_status,
             peer_sync_status,
             reveal_sync_secret,
@@ -592,11 +729,13 @@ pub fn run() {
             platform,
         ])
         .setup(|app| {
-            // 手机上没有「悬浮球」这种窗口形态：tauri.android.conf.json 已经去掉了它，这里再兜一层，
-            // 万一它仍被创建出来也立刻关掉，免得球被推到前台挡住看板。
+            // 手机上没有「悬浮球」与「Agent 迷你窗」这种多窗口形态：tauri.android.conf.json 已经去掉了它们，
+            // 这里再兜一层，万一仍被创建出来也立刻关掉，免得挡住看板。
             #[cfg(any(target_os = "android", target_os = "ios"))]
-            if let Some(ball) = app.get_webview_window("floating-ball") {
-                let _ = ball.close();
+            for label in ["floating-ball", "agent-popup"] {
+                if let Some(win) = app.get_webview_window(label) {
+                    let _ = win.close();
+                }
             }
 
             // The database is opened here rather than while building the app, because the
@@ -604,10 +743,13 @@ pub fn run() {
             let dir = data_dir(app.handle())?;
             let db = Arc::new(Db::open(dir.join("tasks.db"))?);
             sync::set_app(app.handle().clone());
+            agent::set_app(app.handle().clone());
             let sync = Arc::new(SyncControl::new());
+            let agent_ctrl = Arc::new(AgentControl::new(dir));
             app.manage(AppState {
                 db: Arc::clone(&db),
                 sync: Arc::clone(&sync),
+                agent: Arc::clone(&agent_ctrl),
             });
             // Moving old plaintext secrets may wait on the OS keyring; keep it off the UI thread.
             let migrate_db = Arc::clone(&db);
@@ -619,12 +761,48 @@ pub fn run() {
                     let _ = sync.start(listen_db).await;
                 });
             }
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let launch = parse_launch_options();
+                if let Some(payload) = launch.popup_payload {
+                    agent_ctrl.set_popup_payload(payload);
+                }
+                if launch.popup_only {
+                    if let Some(main) = app.get_webview_window("main") {
+                        let _ = main.hide();
+                    }
+                    let _ = agent::show_popup_window(Some(true), None, None);
+                }
+                let bridge_enabled = db.get_setting("agent_bridge_enabled").unwrap_or(None);
+                if bridge_enabled.as_deref() != Some("0") {
+                    let bridge_db = Arc::clone(&db);
+                    let bridge_agent = Arc::clone(&agent_ctrl);
+                    let port = launch.agent_port;
+                    tauri::async_runtime::spawn(async move {
+                        let _ = bridge_agent.start(bridge_db, port).await;
+                    });
+                }
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                if window.label() == "main" {
-                    window.app_handle().exit(0);
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                if window.label() == "agent-popup" {
+                    // Keep the mini popup WebView alive for instant re-opening by Agents;
+                    // cancel any pending blocking session so the Agent never hangs.
+                    api.prevent_close();
+                    if let Some(state) = app.try_state::<AppState>() {
+                        state.agent.cancel_active_if_waiting();
+                    }
+                    let _ = window.hide();
+                } else if window.label() == "main" {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        state.agent.remove_discovery_file();
+                    }
+                    app.exit(0);
                 }
             }
         })

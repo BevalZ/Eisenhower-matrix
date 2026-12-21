@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { ref, onMounted, reactive, computed } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import { buildMcpConfigSnippet } from "../agentBridge";
 import { useTasks } from "../composables/useTasks";
 import { errorText } from "../composables/useToast";
 import { usePlatform } from "../composables/usePlatform";
-import type { PeerSyncStatus, TailscaleStatus, WebdavConfig } from "../types";
+import type { AgentBridgeStatus, PeerSyncStatus, TailscaleStatus, WebdavConfig } from "../types";
 
 const emit = defineEmits<{ close: [] }>();
 // 手机端没有 `tailscale` 命令，列不出其他设备，所以那边改成手动填对端地址
@@ -24,8 +26,73 @@ function flash(target: { value: string }, text: string, ms = 2000) {
   }, ms);
 }
 
-type Tab = "general" | "data" | "sync" | "tailscale";
+type Tab = "general" | "data" | "sync" | "tailscale" | "agent";
 const activeTab = ref<Tab>("general");
+
+const agentBridge = ref<AgentBridgeStatus | null>(null);
+const agentBusy = ref(false);
+const agentMsg = ref("");
+const mcpSnippet = buildMcpConfigSnippet();
+
+async function openAgentTab() {
+  activeTab.value = "agent";
+  await refreshAgentBridge();
+}
+
+async function refreshAgentBridge() {
+  try {
+    agentBridge.value = await invoke<AgentBridgeStatus>("get_agent_bridge_status");
+  } catch (err) {
+    agentMsg.value = `读取 Agent 状态失败: ${errorText(err)}`;
+  }
+}
+
+async function toggleAgentBridge() {
+  if (!agentBridge.value) return;
+  agentBusy.value = true;
+  agentMsg.value = "";
+  try {
+    agentBridge.value = await invoke<AgentBridgeStatus>("set_agent_bridge_enabled", {
+      enabled: !agentBridge.value.enabled,
+    });
+    flash(agentMsg, agentBridge.value.running ? "本地 Agent 服务已开启" : "本地 Agent 服务已关闭");
+  } catch (err) {
+    agentMsg.value = `切换失败: ${errorText(err)}`;
+  } finally {
+    agentBusy.value = false;
+  }
+}
+
+async function testAgentPopup() {
+  try {
+    await invoke("open_agent_popup", {
+      payload: {
+        session_id: "",
+        mode: "board",
+        title: "四象限 · Agent 迷你窗",
+        message: "这是 Agent 迷你交互窗口预览。通过 MCP 或 CLI，Agent 可以直接带着对话提案和筛选条件弹出此窗口与你交互。",
+        quadrant: null,
+        task_ids: [],
+        include_done: false,
+        proposals: [],
+        always_on_top: true,
+        waiting: false,
+        created_at: Date.now(),
+      },
+    });
+  } catch (err) {
+    agentMsg.value = `无法弹出小窗口: ${errorText(err)}`;
+  }
+}
+
+async function copyMcpConfig() {
+  try {
+    await navigator.clipboard.writeText(mcpSnippet);
+    flash(agentMsg, "已复制 MCP 配置 JSON");
+  } catch {
+    agentMsg.value = "无法访问剪贴板，请手动复制下方配置";
+  }
+}
 
 const key = ref("");
 const showKey = ref(false);
@@ -319,6 +386,7 @@ async function doRestore() {
         <button class="tab" :class="{ active: activeTab === 'data' }" @click="activeTab = 'data'">数据</button>
         <button class="tab" :class="{ active: activeTab === 'sync' }" @click="activeTab = 'sync'">WebDAV</button>
         <button class="tab" :class="{ active: activeTab === 'tailscale' }" @click="openTailscale">多端</button>
+        <button v-if="!isMobile" class="tab" :class="{ active: activeTab === 'agent' }" @click="openAgentTab">Agent</button>
       </div>
 
       <div class="tab-content">
@@ -502,6 +570,38 @@ async function doRestore() {
           </div>
           <p v-if="peerMsg" class="sync-msg peer-msg">{{ peerMsg }}</p>
         </div>
+
+        <div v-if="activeTab === 'agent'" class="pane">
+          <div class="section">
+            <label class="section-label">本地 Agent Bridge</label>
+            <p class="hint">
+              仅监听本机回环地址（127.0.0.1）并使用随机 Bearer Token 鉴权，供 Claude Code、Cursor 等 Agent 通过 MCP / CLI 读写四象限数据并直接弹出交互小窗口。
+            </p>
+            <div class="sync-row">
+              <button class="btn btn-primary btn-sm" :disabled="agentBusy" @click="toggleAgentBridge">
+                {{ agentBridge?.running ? "停止本地服务" : "启动本地服务" }}
+              </button>
+              <button class="btn btn-ghost btn-sm" @click="testAgentPopup">弹出迷你交互窗</button>
+              <button class="btn btn-ghost btn-sm" @click="refreshAgentBridge">刷新状态</button>
+            </div>
+            <p v-if="agentBridge?.running" class="hint">
+              运行中：<code>{{ agentBridge.url }}</code><br />
+              发现文件：<code>{{ agentBridge.discovery_path }}</code>
+            </p>
+            <p v-else class="hint">当前未监听（桌面版默认开启，无桌面端时 MCP 也会自动回退到本地 SQLite + 独立弹窗）。</p>
+            <p v-if="agentBridge?.last_error" class="hint">{{ agentBridge.last_error }}</p>
+          </div>
+
+          <div class="section">
+            <label class="section-label">MCP 接入配置（Claude Code / Cursor / Claude Desktop）</label>
+            <p class="hint">把下面配置加入 <code>.mcp.json</code> 或客户端 MCP 设置（将路径替换为本仓库实际路径）：</p>
+            <pre class="code-box">{{ mcpSnippet }}</pre>
+            <div class="sync-row">
+              <button class="btn btn-ghost btn-sm" @click="copyMcpConfig">复制 MCP 配置</button>
+              <span v-if="agentMsg" class="hint">{{ agentMsg }}</span>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -581,6 +681,17 @@ h3 { font-size: 16px; font-weight: 700; }
   flex: 1;
   overflow-y: auto;
   padding: 20px 24px;
+}
+.code-box {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-x: auto;
+  color: var(--text);
 }
 .pane { display: flex; flex-direction: column; gap: 20px; }
 .section { display: flex; flex-direction: column; gap: 8px; }

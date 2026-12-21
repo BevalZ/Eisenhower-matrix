@@ -13,7 +13,7 @@
 
 桌面端（Windows/macOS/Linux）与 **Android 端**功能齐备，代码在 `main`；所有安装包与 APK 都由 **GitHub Actions 远程构建**，本机不需要也不应该打包。Android **已配置正式签名**（上传密钥在仓库 Secrets 里），每次构建产出签名 APK + AAB。
 
-- 版本：工作区 `3.4.3`（三处版本已一致；本轮未发布）。2026-10-25 落实性能机制与回归预算、2026-10-29 落地增量任务刷新与看板虚拟列表，详见 [性能报告](docs/performance.md)。
+- 版本：工作区 `3.4.4`（三处版本一致；本轮新增 Agent 友好改造，未发布）。详见 [Agent 接入指南](docs/agent-integration.md) 与 [性能报告](docs/performance.md)。
 - 最新发布：[Release v3.4.2](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.4.2)（详见第 8 轮）
 - 上一个发布：[Release v3.4.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.4.0)（`03d4083`，Android 资产已替换为签名版）
 - Android 签名：密钥库备份在 `D:\Github_repos\Hydens\android-signing\`（PKCS12 + 口令说明 + 生成脚本），证书 SHA-256 `A3:58:FA:49:…:62:A9`；**这份备份需要你自己再存一份**，丢了无法用同一签名更新已分发的应用
@@ -107,7 +107,8 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 | `components/QuadrantColumn.vue` | 单个象限的列表：全量渲染或在 200 行以上开窗口渲染；注册给看板的拖拽几何与 `ensureVisible` |
 | `components/TaskCard.vue` | 卡片渲染、键盘操作、截止时间徽标；**`touch-action: none` 是触屏滚动手势实现的前提**；`enter` 关闭入场动画 |
 | `components/TaskWizard.vue` | AI 对话式新建（五问 + 本地兜底估算） |
-| `components/TaskEditDialog.vue` / `StatsPanel.vue` / `SettingsDialog.vue` / `FloatingBall.vue` / `ToastHost.vue` | 编辑 / 统计 / 设置（常规·数据·WebDAV·多端）/ 桌面悬浮球 / 提示条 |
+| `components/TaskEditDialog.vue` / `StatsPanel.vue` / `SettingsDialog.vue` / `FloatingBall.vue` / `AgentPopup.vue` / `ToastHost.vue` | 编辑 / 统计 / 设置（常规·数据·WebDAV·多端·Agent）/ 桌面悬浮球 / Agent 迷你交互小窗 / 提示条 |
+| `agentBridge.ts` | Agent 迷你窗双传输层（Tauri IPC / HTTP Bridge）、筛选、提案规范化、Markdown 上下文格式化与 MCP 配置生成 |
 | `composables/useTasks.ts` | **全局状态唯一入口**：所有 `invoke` 封装、增量游标、乐观更新与回滚、象限分组的 computed |
 | `composables/useBoardDrag.ts` | 指针拖拽 + 触屏手势（滑动滚动 / 长按后拖动）、ghost 动画；窗口列由 `geometry` 回调给落点 |
 | `composables/usePlatform.ts` | 平台判定（`platform` 命令），手机端隐藏桌面专属 UI |
@@ -133,6 +134,7 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 | `lib.rs` | 所有 `#[tauri::command]`、`setup`（解析数据目录并打开数据库、迁移凭据、恢复监听）、`platform` 命令 |
 | `db.rs` | SQLite 访问、迁移（`ensure_sync_columns` → `prune_tombstones`）、统计、按 uid 合并同步数据、导入导出校验 |
 | `sync.rs` | Tailscale 状态读取、TCP 同步服务（`POST /v1/sync`，Bearer 密钥）、HTTP 请求解析 |
+| `agent.rs` | 本地回环 Agent Bridge HTTP API（127.0.0.1 + Bearer Token + 发现文件）、弹窗交互会话等待与事件队列 |
 | `webdav.rs` | WebDAV 下载/上传与错误提示 |
 | `jevai.rs` / `openai.rs` | 两家 AI 的分类调用与解析（共用 `classification()` 做偏置校准） |
 | `secrets.rs` | 凭据存储：桌面走系统凭据库，**Android/iOS 走应用数据库并标记为明文** |
@@ -190,6 +192,14 @@ python scripts/ci.py watch main android.yml
 ---
 
 ## 8. 变更日志（新的一轮追加在最上面）
+
+### 第 11 轮 · 2026-12-21 · Agent 友好改造（迷你交互小窗 + 本地 Bridge + MCP Server + CLI）
+
+- **Rust 桌面原生 Agent 能力**：新增 `src-tauri/src/agent.rs`，桌面启动后默认在 `127.0.0.1` 启动本地 Agent Bridge（Bearer Token 鉴权，发现文件写入 `<data_dir>/agent-bridge.json`，Unix `0600`）；提供完整 `/v1/context`、`/v1/tasks`、`/v1/stats`、`/v1/popup`（支持 `wait: true` 阻塞等待用户交互结果）、`/v1/popup/submit`、`/v1/events` 等接口；`tauri.conf.json` 新增 `agent-popup` 独立迷你窗口（移动端由 `tauri.android.conf.json` 与 `lib.rs` cfg 隔离）；支持 `--popup`/`--mini`、`--agent-port`、`--agent-payload` 启动参数。
+- **前端 Agent 迷你交互小窗**：新增 `src/components/AgentPopup.vue` 与 `src/agentBridge.ts`，由 `main.ts` 按 `label === "agent-popup"` 或 `?mode=agent-popup` 懒加载，不影响主窗与悬浮球首屏预算；支持 `review`（审核并微调 Agent 提案后一键落库并回复）、`board`/`focus`（紧凑列表与 2×2 四象限切换、快速勾选/移象限/速记）、`pick`（多选任务 + 附言回传 Agent）以及「复制给 Agent」；`App.vue` 标题栏新增迷你窗入口，`SettingsDialog.vue` 新增「Agent」配置页。
+- **跨平台零依赖 MCP Server & CLI（`agent/`）**：新增 `agent/mcp-server.mjs`（标准 MCP JSON-RPC 2.0 over stdio，11 个 Tools + 3 个 Resources + 2 个 Prompts）、`agent/cli.mjs`、`agent/bridge-client.mjs`、`agent/standalone-server.mjs`、`agent/db.mjs`（Node 22 内置 `node:sqlite` 直接读写同一份 `tasks.db`，无桌面进程时自动提供同协议本地服务并用浏览器 `--app` 模式弹出迷你窗）；新增 `.mcp.json` 与 `docs/agent-integration.md`，`ci.yml` 增加 `npm run test:agent`。
+- **验证**：`vue-tsc --noEmit` 0 错误、`npm test` 77/77 通过（新增 `src/agentBridge.test.ts` 5 项）、`npm run test:agent` 4/4 端到端通过（含真实 SQLite + HTTP 鉴权 + MCP stdio + `wait: true` 弹窗回传流）、`npm run perf:bundle` 通过（主窗 JS 140,093 / 143,360 B，悬浮球 JS 102,232 / 112,640 B）、`agent/cli.mjs` 实测通过。
+- **未验证**：本机未安装 `rustc`/`cargo`，`src-tauri` 的 `cargo check` / `cargo test` 及 Android 构建需交由 CI 验证。
 
 ### 第 10 轮 · 2026-10-29 · 增量刷新 + 看板虚拟列表（工作区，未发布）
 
