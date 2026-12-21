@@ -10,7 +10,7 @@
 [![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
-[界面预览](#界面预览) · [功能特性](#功能特性) · [下载安装](#下载安装) · [快捷键](#快捷键) · [配置](#配置) · [从源码构建](#从源码构建)
+[界面预览](#界面预览) · [功能特性](#功能特性) · [Agent 一键安装](./AGENT_INSTALL.md) · [下载安装](#下载安装) · [快捷键](#快捷键) · [配置](#配置) · [从源码构建](#从源码构建)
 
 > *"The key is not to prioritize what's on your schedule, but to schedule your priorities."*
 > — Stephen Covey
