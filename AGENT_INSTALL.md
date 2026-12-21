@@ -33,15 +33,9 @@
 ### 步骤 2：拉取 / 更新代码并构建前端资源
 
 ```bash
-# 若目录不存在则克隆（优先选择包含 agent/bind.mjs 的分支）
+# 若目录不存在则克隆主分支 main
 git clone https://github.com/BevalZ/Eisenhower-matrix.git <安装目录>
 cd <安装目录>
-
-# 如当前分支尚未包含 agent/bind.mjs，切换到 feat/agent-friendly
-if [ ! -f agent/bind.mjs ]; then
-  git fetch origin feat/agent-friendly
-  git checkout feat/agent-friendly
-fi
 
 # 若目录已存在，则执行增量更新
 git pull --ff-only
@@ -54,6 +48,26 @@ npm install
 npm run build
 ```
 
+### 步骤 2.5：依据当前终端平台自动拉取桌面客户端（Linux / Windows / macOS）
+
+运行以下命令识别当前终端系统与架构，并自动从官方 GitHub Releases 拉取对应平台的桌面端安装包（已内置平台路由规则）：
+
+```bash
+# 1) 识别当前终端 OS / 架构 / WSL 状态与推荐安装包格式
+node agent/cli.mjs platform
+
+# 2) 按当前终端自动下载对应平台的桌面客户端到 ./downloads
+node agent/cli.mjs fetch-app --dest ./downloads
+```
+
+各终端对应的拉取与安装指引：
+- **Linux 终端**（`x86_64`）：默认拉取 `.AppImage` 并自动赋予可执行权限（`chmod +x`）；如需 `.deb` 可传 `--prefer deb` 后执行 `sudo dpkg -i ./downloads/*.deb`。
+  - 若当前在 **WSL** 中（`platform` 输出 `is_wsl: true`），建议执行 `node agent/cli.mjs fetch-app --platform windows --prefer portable --dest ./downloads` 拉取 Windows 客户端。
+- **Windows 终端（PowerShell / CMD / Git Bash）**：默认拉取 `-setup.exe` 安装包；如需免安装便携版可传 `--prefer portable` 拉取 `*_portable.exe`。
+- **macOS 终端（Apple Silicon `arm64` / Intel `x64`）**：自动按 CPU 架构匹配 `aarch64.dmg` 或 `x64.dmg`，下载后执行 `hdiutil attach ./downloads/*.dmg` 并将 `Eisenhower Matrix.app` 拖入 `/Applications`。
+- 如需先预览将拉取的包名和链接而不实际下载，可加 `--dry-run`。
+- 如果遇到网络限制或最新 Release 尚未发布对应包，可跳过桌面端下载，直接继续后续步骤（Node 22 独立模式同样可用）。
+
 ### 步骤 3：一键全局绑定到 MCP 与 Skill（非破坏性合并）
 
 执行以下命令将本软件全局绑定到已安装的 Agent 宿主（会自动保留用户原有的其他 `mcpServers` 配置，不会覆盖）：
@@ -62,7 +76,10 @@ npm run build
 node agent/cli.mjs bind --target all
 ```
 
-- 如果用户本机已安装 Eisenhower Matrix 桌面客户端（例如 `eisenhower-matrix`、`Eisenhower Matrix.exe` 或 macOS `.app` 内可执行文件），建议加上 `--app-bin <可执行文件路径>`：
+- 如果步骤 2.5 已拉取/安装桌面客户端，请把可执行文件路径写入绑定（`EISENHOWER_APP_BIN`），使 MCP 自动唤起原生置顶小窗：
+  - Linux：`--app-bin "<下载的 .AppImage 或 /usr/bin/eisenhower-matrix>"`
+  - Windows：`--app-bin "<安装路径或 portable.exe 路径>"`
+  - macOS：`--app-bin "/Applications/Eisenhower Matrix.app/Contents/MacOS/eisenhower-matrix"`
   ```bash
   node agent/cli.mjs bind --target all --app-bin "<桌面端可执行文件路径>"
   ```

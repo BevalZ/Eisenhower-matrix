@@ -18,6 +18,7 @@
     "agent:bind": "node agent/cli.mjs bind --target all",
     "agent:unbind": "node agent/cli.mjs unbind --target all",
     "agent:check-update": "node agent/cli.mjs check-update",
+    "agent:fetch-app": "node agent/cli.mjs fetch-app",
     "tauri": "tauri"
   },
   "dependencies": {

@@ -52,7 +52,12 @@ export function isNewerVersion(latest, current) {
   return a.pre > b.pre;
 }
 
-export function pickPlatformAsset(assets, platform = process.platform, arch = process.arch) {
+export function pickPlatformAsset(
+  assets,
+  platform = process.platform,
+  arch = process.arch,
+  { prefer = "" } = {},
+) {
   if (!Array.isArray(assets) || assets.length === 0) return null;
   const list = assets
     .filter((a) => typeof a?.name === "string" && typeof a?.browser_download_url === "string")
@@ -63,8 +68,16 @@ export function pickPlatformAsset(assets, platform = process.platform, arch = pr
     }));
 
   const find = (pred) => list.find(pred) ?? null;
+  const pref = String(prefer || "").toLowerCase();
 
   if (platform === "win32") {
+    if (pref === "portable") {
+      return (
+        find((a) => a.lower.includes("portable") && a.lower.endsWith(".exe")) ||
+        find((a) => a.lower.endsWith("-setup.exe")) ||
+        find((a) => a.lower.endsWith(".exe"))
+      );
+    }
     return (
       find((a) => a.lower.endsWith("-setup.exe")) ||
       find((a) => a.lower.includes("portable") && a.lower.endsWith(".exe")) ||
@@ -72,10 +85,15 @@ export function pickPlatformAsset(assets, platform = process.platform, arch = pr
     );
   }
   if (platform === "darwin") {
-    const isArm = arch === "arm64";
+    const isArm = arch === "arm64" || arch === "aarch64";
     return (
-      find((a) => a.lower.endsWith(".dmg") && (isArm ? a.lower.includes("aarch64") || a.lower.includes("arm64") : a.lower.includes("x64") || a.lower.includes("x86_64"))) ||
-      find((a) => a.lower.endsWith(".dmg"))
+      find(
+        (a) =>
+          a.lower.endsWith(".dmg") &&
+          (isArm
+            ? a.lower.includes("aarch64") || a.lower.includes("arm64")
+            : a.lower.includes("x64") || a.lower.includes("x86_64")),
+      ) || find((a) => a.lower.endsWith(".dmg"))
     );
   }
   if (platform === "android") {
@@ -84,10 +102,51 @@ export function pickPlatformAsset(assets, platform = process.platform, arch = pr
       find((a) => a.lower.endsWith(".apk"))
     );
   }
+  if (pref === "deb") {
+    return (
+      find((a) => a.lower.endsWith(".deb")) ||
+      find((a) => a.lower.endsWith(".appimage"))
+    );
+  }
   return (
     find((a) => a.lower.endsWith(".appimage")) ||
     find((a) => a.lower.endsWith(".deb"))
   );
+}
+
+export function detectTerminalTarget(
+  platform = process.platform,
+  arch = process.arch,
+  env = process.env,
+) {
+  const normalizedPlatform =
+    platform === "darwin" ? "macos" : platform === "win32" ? "windows" : platform;
+  const normalizedArch = arch === "aarch64" ? "arm64" : arch;
+  const isWsl = platform === "linux" && Boolean(env.WSL_DISTRO_NAME || env.WSL_INTEROP);
+  const shell = env.SHELL || (env.PSModulePath ? "powershell" : env.ComSpec || "unknown");
+
+  let recommendedFormat = "AppImage";
+  let installHint = "chmod +x <file>.AppImage 并直接运行，或使用 sudo dpkg -i 安装 .deb";
+  if (platform === "win32") {
+    recommendedFormat = "setup.exe / portable.exe";
+    installHint = "运行 -setup.exe 安装，或使用 --prefer portable 拉取免安装便携版 .exe";
+  } else if (platform === "darwin") {
+    recommendedFormat = `dmg (${normalizedArch === "arm64" ? "Apple Silicon / aarch64" : "Intel / x86_64"})`;
+    installHint = "hdiutil attach <file>.dmg 后将 Eisenhower Matrix.app 拖入 /Applications";
+  } else if (isWsl) {
+    recommendedFormat = "Windows setup.exe/portable.exe（WSL 环境）";
+    installHint = "当前处于 WSL，可加 --platform windows 拉取 Windows 客户端，或直接运行 Linux AppImage";
+  }
+
+  return {
+    platform,
+    os: normalizedPlatform,
+    arch: normalizedArch,
+    is_wsl: isWsl,
+    shell,
+    recommended_format: recommendedFormat,
+    install_hint: installHint,
+  };
 }
 
 export function extractTagFromReleaseUrl(url) {
@@ -102,6 +161,9 @@ export async function fetchLatestRelease({
   apiUrl = RELEASE_API_URL,
   pageUrl = RELEASE_PAGE_URL,
   currentVersion = getCurrentVersion(),
+  platform = process.platform,
+  arch = process.arch,
+  prefer = "",
   timeoutMs = 10_000,
   fetchImpl = globalThis.fetch,
 } = {}) {
@@ -133,6 +195,7 @@ export async function fetchLatestRelease({
             release_url: loc,
             download_url: loc,
             asset_name: "",
+            assets: [],
             notes: "",
             published_at: "",
             checked_at: Date.now(),
@@ -148,7 +211,7 @@ export async function fetchLatestRelease({
     if (!latestVersion) {
       throw new Error("发布响应缺少版本号");
     }
-    const asset = pickPlatformAsset(data.assets);
+    const asset = pickPlatformAsset(data.assets, platform, arch, { prefer });
     const releaseUrl = String(data.html_url || pageUrl);
     const notes = String(data.body || "").trim().slice(0, 4000);
     return {
@@ -158,6 +221,11 @@ export async function fetchLatestRelease({
       release_url: releaseUrl,
       download_url: asset?.url || releaseUrl,
       asset_name: asset?.name || "",
+      assets: Array.isArray(data.assets)
+        ? data.assets
+            .filter((a) => typeof a?.name === "string" && typeof a?.browser_download_url === "string")
+            .map((a) => ({ name: a.name, url: a.browser_download_url, size: a.size ?? 0 }))
+        : [],
       notes,
       published_at: String(data.published_at || ""),
       checked_at: Date.now(),
@@ -166,6 +234,61 @@ export async function fetchLatestRelease({
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function downloadPlatformPackage({
+  destDir,
+  platform = process.platform,
+  arch = process.arch,
+  prefer = "",
+  apiUrl = RELEASE_API_URL,
+  pageUrl = RELEASE_PAGE_URL,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const target = detectTerminalTarget(platform, arch);
+  const release = await fetchLatestRelease({
+    apiUrl,
+    pageUrl,
+    platform,
+    arch,
+    prefer,
+    fetchImpl,
+  });
+
+  if (!release.asset_name || !release.download_url || release.download_url === release.release_url) {
+    throw new Error(
+      `最新 Release (v${release.latest_version}) 中未找到匹配 ${target.os}/${target.arch} 的安装包，请前往发布页手动下载：${release.release_url}`,
+    );
+  }
+
+  const outDir = path.resolve(destDir || path.join(process.cwd(), "downloads"));
+  fs.mkdirSync(outDir, { recursive: true });
+  const safeName = path.basename(release.asset_name);
+  const outPath = path.join(outDir, safeName);
+
+  const res = await fetchImpl(release.download_url, {
+    headers: { "User-Agent": `Eisenhower-Matrix/${release.current_version}` },
+    redirect: "follow",
+  });
+  if (!res.ok) {
+    throw new Error(`下载安装包失败（HTTP ${res.status}）：${release.download_url}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  fs.writeFileSync(outPath, buf);
+  if (platform === "linux" && safeName.toLowerCase().endsWith(".appimage")) {
+    fs.chmodSync(outPath, 0o755);
+  }
+
+  return {
+    ok: true,
+    target,
+    version: release.latest_version,
+    asset_name: safeName,
+    download_url: release.download_url,
+    saved_path: outPath,
+    bytes: buf.length,
+    install_hint: target.install_hint,
+  };
 }
 
 export function savePendingUpdateToDb(db, info) {

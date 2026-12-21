@@ -4,6 +4,7 @@ import { EisenhowerBridgeClient } from "./bridge-client.mjs";
 import { startMcpStdio } from "./mcp-server.mjs";
 import { getDbPath } from "./paths.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
+import { detectTerminalTarget, downloadPlatformPackage, fetchLatestRelease } from "./updater.mjs";
 
 function parseArgs(argv) {
   const positionals = [];
@@ -29,6 +30,16 @@ function parseArgs(argv) {
     }
   }
   return { positionals, flags };
+}
+
+function normalizePlatformFlag(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return process.platform;
+  const v = raw.trim().toLowerCase();
+  if (v === "windows" || v === "win" || v === "win32") return "win32";
+  if (v === "macos" || v === "mac" || v === "darwin" || v === "osx") return "darwin";
+  if (v === "linux") return "linux";
+  if (v === "android") return "android";
+  throw new Error(`不支持的平台标识: ${raw}（可选：linux, windows/win32, macos/darwin, android）`);
 }
 
 function parseDue(raw) {
@@ -64,6 +75,8 @@ function printHelp() {
   popup                       弹出迷你交互小窗口（--mode board|focus|pick|review --title --message --quadrant --proposals <json> --wait --timeout <ms> --no-browser）
   events                      拉取用户在小窗口发送给 Agent 的事件（--since <seq>）
   check-update                检查 GitHub Releases 最新版本（发现新版会写入下次启动提示缓存）
+  platform                    识别当前终端系统/架构及推荐的桌面端安装包格式
+  fetch-app                   依据当前终端系统（Linux/Windows/macOS）自动从官方 Release 拉取对应安装包（--dest <dir> --platform linux|win32|darwin --arch x64|arm64 --prefer portable|deb --dry-run）
   bind                        一键绑定 MCP 与 Skill 到 Claude Code / Cursor / Claude Desktop / Codex（--target all|mcp|skill|claude-code|...）
   unbind                      解除 MCP / Skill 绑定（--target all|...）
   binding-status              查看各 Agent 宿主的 MCP & Skill 绑定状态
@@ -108,6 +121,46 @@ async function main() {
   if (cmd === "binding-status") {
     const res = getBindingStatus({
       homeDir: typeof flags.home === "string" ? flags.home : undefined,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "platform") {
+    const platform = normalizePlatformFlag(flags.platform);
+    const arch = typeof flags.arch === "string" ? flags.arch : process.arch;
+    console.log(JSON.stringify(detectTerminalTarget(platform, arch), null, 2));
+    return;
+  }
+
+  if (cmd === "fetch-app") {
+    const platform = normalizePlatformFlag(flags.platform);
+    const arch = typeof flags.arch === "string" ? flags.arch : process.arch;
+    const prefer = typeof flags.prefer === "string" ? flags.prefer : "";
+    if (flags["dry-run"]) {
+      const target = detectTerminalTarget(platform, arch);
+      const release = await fetchLatestRelease({ platform, arch, prefer });
+      console.log(
+        JSON.stringify(
+          {
+            dry_run: true,
+            target,
+            version: release.latest_version,
+            asset_name: release.asset_name,
+            download_url: release.download_url,
+            release_url: release.release_url,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    const res = await downloadPlatformPackage({
+      destDir: typeof flags.dest === "string" ? flags.dest : undefined,
+      platform,
+      arch,
+      prefer,
     });
     console.log(JSON.stringify(res, null, 2));
     return;

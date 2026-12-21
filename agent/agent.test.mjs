@@ -9,7 +9,13 @@ import { bindAgentTargets, getBindingStatus, unbindAgentTargets } from "./bind.m
 import { EisenhowerBridgeClient } from "./bridge-client.mjs";
 import { executeTool, handleRpcMessage } from "./mcp-server.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
-import { fetchLatestRelease, isNewerVersion, pickPlatformAsset } from "./updater.mjs";
+import {
+  detectTerminalTarget,
+  downloadPlatformPackage,
+  fetchLatestRelease,
+  isNewerVersion,
+  pickPlatformAsset,
+} from "./updater.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -328,6 +334,94 @@ test("updater compares semver, selects platform assets, and parses GitHub releas
     fallbackInfo.release_url,
     "https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.6.0",
   );
+});
+
+test("detectTerminalTarget and downloadPlatformPackage select and fetch OS-specific installers", async () => {
+  const macArm = detectTerminalTarget("darwin", "arm64", { SHELL: "/bin/zsh" });
+  assert.equal(macArm.os, "macos");
+  assert.match(macArm.recommended_format, /Apple Silicon/);
+
+  const win = detectTerminalTarget("win32", "x64", { PSModulePath: "C:\\Windows" });
+  assert.equal(win.os, "windows");
+
+  const wsl = detectTerminalTarget("linux", "x64", { WSL_DISTRO_NAME: "Ubuntu" });
+  assert.equal(wsl.is_wsl, true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eisenhower-fetch-test-"));
+  try {
+    const assets = [
+      { name: "Eisenhower_3.5.0_x64-setup.exe", browser_download_url: "https://dl.test/win-setup.exe" },
+      { name: "Eisenhower_3.5.0_x64_portable.exe", browser_download_url: "https://dl.test/win-portable.exe" },
+      { name: "Eisenhower_3.5.0_aarch64.dmg", browser_download_url: "https://dl.test/mac-arm64.dmg" },
+      { name: "Eisenhower_3.5.0_x64.dmg", browser_download_url: "https://dl.test/mac-x64.dmg" },
+      { name: "Eisenhower_3.5.0_amd64.AppImage", browser_download_url: "https://dl.test/linux.AppImage" },
+      { name: "Eisenhower_3.5.0_amd64.deb", browser_download_url: "https://dl.test/linux.deb" },
+    ];
+    assert.equal(
+      pickPlatformAsset(assets, "win32", "x64", { prefer: "portable" })?.name,
+      "Eisenhower_3.5.0_x64_portable.exe",
+    );
+    assert.equal(
+      pickPlatformAsset(assets, "linux", "x64", { prefer: "deb" })?.name,
+      "Eisenhower_3.5.0_amd64.deb",
+    );
+    assert.equal(
+      pickPlatformAsset(assets, "darwin", "x64")?.name,
+      "Eisenhower_3.5.0_x64.dmg",
+    );
+
+    const fakeFetch = async (url) => {
+      if (url.includes("api.github.com")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              tag_name: "v3.5.0",
+              html_url: "https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.5.0",
+              assets,
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async arrayBuffer() {
+          return new TextEncoder().encode(`binary-from:${url}`).buffer;
+        },
+      };
+    };
+
+    const linuxRes = await downloadPlatformPackage({
+      destDir: tmpDir,
+      platform: "linux",
+      arch: "x64",
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(linuxRes.ok, true);
+    assert.equal(linuxRes.asset_name, "Eisenhower_3.5.0_amd64.AppImage");
+    assert.equal(fs.readFileSync(linuxRes.saved_path, "utf8"), "binary-from:https://dl.test/linux.AppImage");
+
+    const macRes = await downloadPlatformPackage({
+      destDir: tmpDir,
+      platform: "darwin",
+      arch: "arm64",
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(macRes.asset_name, "Eisenhower_3.5.0_aarch64.dmg");
+
+    const winRes = await downloadPlatformPackage({
+      destDir: tmpDir,
+      platform: "win32",
+      arch: "x64",
+      prefer: "portable",
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(winRes.asset_name, "Eisenhower_3.5.0_x64_portable.exe");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("bindAgentTargets and unbindAgentTargets preserve unrelated MCP entries and manage SKILL.md", () => {

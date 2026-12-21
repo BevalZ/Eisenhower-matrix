@@ -1,17 +1,11 @@
-# Test builds for feature branches: runs the checks, then builds installers and
-# uploads them as workflow artifacts (Actions run page → Artifacts). No release is created.
-name: Test Build
+# Multi-platform desktop builds: runs tests, then builds Windows, Linux, and macOS (arm64 + x64)
+# installers and uploads them as workflow artifacts (Actions run page → Artifacts).
+name: Desktop Build
 
 on:
   push:
-    branches-ignore: [main]
     paths-ignore: ["**.md", "LICENSE"]
   workflow_dispatch:
-    inputs:
-      all_platforms:
-        description: "Also build macOS and Linux"
-        type: boolean
-        default: false
 
 concurrency:
   group: test-build-${{ github.ref }}
@@ -70,7 +64,6 @@ jobs:
 
   linux:
     needs: test
-    if: ${{ inputs.all_platforms }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -99,7 +92,14 @@ jobs:
 
   macos:
     needs: test
-    if: ${{ inputs.all_platforms }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+          - arch: x64
+            rust_target: x86_64-apple-darwin
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -107,14 +107,16 @@ jobs:
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
       - run: npm install
-      - run: npm run tauri build
+      - run: npm run tauri build -- --target ${{ matrix.rust_target }}
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-arm64
-          path: src-tauri/target/release/bundle/dmg/*.dmg
+          name: macos-${{ matrix.arch }}
+          path: src-tauri/target/${{ matrix.rust_target }}/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 14
