@@ -5,7 +5,15 @@ import { buildMcpConfigSnippet } from "../agentBridge";
 import { useTasks } from "../composables/useTasks";
 import { errorText } from "../composables/useToast";
 import { usePlatform } from "../composables/usePlatform";
-import type { AgentBridgeStatus, PeerSyncStatus, TailscaleStatus, WebdavConfig } from "../types";
+import type {
+  AgentBindingsOverview,
+  AgentBridgeStatus,
+  PeerSyncStatus,
+  TailscaleStatus,
+  UpdateInfo,
+  UpdateStatus,
+  WebdavConfig,
+} from "../types";
 
 const emit = defineEmits<{ close: [] }>();
 // 手机端没有 `tailscale` 命令，列不出其他设备，所以那边改成手动填对端地址
@@ -30,13 +38,85 @@ type Tab = "general" | "data" | "sync" | "tailscale" | "agent";
 const activeTab = ref<Tab>("general");
 
 const agentBridge = ref<AgentBridgeStatus | null>(null);
+const agentBindings = ref<AgentBindingsOverview | null>(null);
 const agentBusy = ref(false);
+const bindingBusy = ref(false);
 const agentMsg = ref("");
-const mcpSnippet = buildMcpConfigSnippet();
+
+const updateStatus = ref<UpdateStatus | null>(null);
+const updateChecked = ref<UpdateInfo | null>(null);
+const updateBusy = ref(false);
+const updateMsg = ref("");
+
+const mcpSnippet = computed(() => {
+  const mcpPath = agentBindings.value?.mcp_script;
+  if (!mcpPath) return buildMcpConfigSnippet();
+  const env = agentBindings.value?.app_bin
+    ? { EISENHOWER_APP_BIN: agentBindings.value.app_bin }
+    : undefined;
+  return JSON.stringify(
+    {
+      mcpServers: {
+        "eisenhower-matrix": {
+          command: "node",
+          args: [mcpPath],
+          ...(env ? { env } : {}),
+        },
+      },
+    },
+    null,
+    2,
+  );
+});
+
+async function refreshUpdateStatus() {
+  try {
+    updateStatus.value = await invoke<UpdateStatus>("get_update_status");
+  } catch {
+    /* optional on non-tauri preview */
+  }
+}
+
+async function toggleAutoCheckUpdate(enabled: boolean) {
+  try {
+    await invoke("set_auto_check_update", { enabled });
+    if (updateStatus.value) updateStatus.value.auto_check = enabled;
+    flash(updateMsg, enabled ? "已开启自动检查（新版本将在下次启动时提示）" : "已关闭自动检查更新");
+  } catch (err) {
+    updateMsg.value = `保存失败: ${errorText(err)}`;
+  }
+}
+
+async function checkUpdateNow() {
+  updateBusy.value = true;
+  updateMsg.value = "";
+  try {
+    const info = await invoke<UpdateInfo>("check_update_now");
+    updateChecked.value = info;
+    await refreshUpdateStatus();
+    if (info.has_update) {
+      updateMsg.value = `发现新版本 v${info.latest_version}（已缓存，下次启动也会提示）`;
+    } else {
+      flash(updateMsg, `当前 v${info.current_version} 已是最新版本`);
+    }
+  } catch (err) {
+    updateMsg.value = `检查更新失败: ${errorText(err)}`;
+  } finally {
+    updateBusy.value = false;
+  }
+}
+
+async function openReleaseUrl(url: string) {
+  try {
+    await invoke("open_release_url", { url });
+  } catch (err) {
+    updateMsg.value = errorText(err);
+  }
+}
 
 async function openAgentTab() {
   activeTab.value = "agent";
-  await refreshAgentBridge();
+  await Promise.all([refreshAgentBridge(), refreshAgentBindings()]);
 }
 
 async function refreshAgentBridge() {
@@ -44,6 +124,40 @@ async function refreshAgentBridge() {
     agentBridge.value = await invoke<AgentBridgeStatus>("get_agent_bridge_status");
   } catch (err) {
     agentMsg.value = `读取 Agent 状态失败: ${errorText(err)}`;
+  }
+}
+
+async function refreshAgentBindings() {
+  try {
+    agentBindings.value = await invoke<AgentBindingsOverview>("get_agent_bindings");
+  } catch (err) {
+    agentMsg.value = `读取绑定状态失败: ${errorText(err)}`;
+  }
+}
+
+async function bindTarget(target: string) {
+  bindingBusy.value = true;
+  agentMsg.value = "";
+  try {
+    agentBindings.value = await invoke<AgentBindingsOverview>("bind_agent_target", { target });
+    flash(agentMsg, target === "all" ? "已完成 MCP 与 Skill 绑定，重启对应客户端即可生效" : "已绑定，重启对应客户端即可生效", 3200);
+  } catch (err) {
+    agentMsg.value = `绑定失败: ${errorText(err)}`;
+  } finally {
+    bindingBusy.value = false;
+  }
+}
+
+async function unbindTarget(target: string) {
+  bindingBusy.value = true;
+  agentMsg.value = "";
+  try {
+    agentBindings.value = await invoke<AgentBindingsOverview>("unbind_agent_target", { target });
+    flash(agentMsg, "已解除绑定");
+  } catch (err) {
+    agentMsg.value = `解除绑定失败: ${errorText(err)}`;
+  } finally {
+    bindingBusy.value = false;
   }
 }
 
@@ -87,7 +201,7 @@ async function testAgentPopup() {
 
 async function copyMcpConfig() {
   try {
-    await navigator.clipboard.writeText(mcpSnippet);
+    await navigator.clipboard.writeText(mcpSnippet.value);
     flash(agentMsg, "已复制 MCP 配置 JSON");
   } catch {
     agentMsg.value = "无法访问剪贴板，请手动复制下方配置";
@@ -149,6 +263,7 @@ onMounted(async () => {
   } catch {
     /* form stays empty */
   }
+  await refreshUpdateStatus();
 });
 
 // Basic Auth over plain http sends the password readable to anyone on the path.
@@ -443,6 +558,40 @@ async function doRestore() {
               {{ saved ? "已保存 ✓" : "保存 Key" }}
             </button>
           </div>
+
+          <div class="section">
+            <label class="section-label">自动更新</label>
+            <p class="hint">
+              当前版本：<code>v{{ updateStatus?.current_version || "..." }}</code> · 官方发布页：
+              <button
+                class="link-btn"
+                @click="openReleaseUrl(updateStatus?.release_page_url || 'https://github.com/BevalZ/Eisenhower-matrix/releases/latest')"
+              >
+                GitHub Releases
+              </button>
+            </p>
+            <label class="save-opt">
+              <input
+                type="checkbox"
+                :checked="updateStatus?.auto_check !== false"
+                @change="toggleAutoCheckUpdate(($event.target as HTMLInputElement).checked)"
+              />
+              后台自动检查新版本，并在下一次启动时提醒
+            </label>
+            <div class="sync-row">
+              <button class="btn btn-ghost btn-sm" :disabled="updateBusy" @click="checkUpdateNow">
+                {{ updateBusy ? "检查中…" : "立即检查更新" }}
+              </button>
+              <button
+                v-if="(updateChecked || updateStatus?.pending)?.has_update"
+                class="btn btn-primary btn-sm"
+                @click="openReleaseUrl((updateChecked || updateStatus?.pending)?.download_url || (updateChecked || updateStatus?.pending)?.release_url || 'https://github.com/BevalZ/Eisenhower-matrix/releases/latest')"
+              >
+                下载 v{{ (updateChecked || updateStatus?.pending)?.latest_version }}
+              </button>
+            </div>
+            <p v-if="updateMsg" class="hint">{{ updateMsg }}</p>
+          </div>
         </div>
 
         <div v-else-if="activeTab === 'data'" class="pane">
@@ -507,7 +656,7 @@ async function doRestore() {
           </div>
         </div>
 
-        <div v-else class="pane">
+        <div v-else-if="activeTab === 'tailscale'" class="pane">
           <div class="section">
             <label class="section-label">Tailscale 同步</label>
             <p class="hint">两端登录同一个 tailnet，填写相同密钥和端口，并都点击「开始接受同步」。之后大约每 45 秒自动对齐，也可以手动同步。任务按修改时间合并，不会整库覆盖。系统时间需要大致准确。</p>
@@ -593,8 +742,53 @@ async function doRestore() {
           </div>
 
           <div class="section">
-            <label class="section-label">MCP 接入配置（Claude Code / Cursor / Claude Desktop）</label>
-            <p class="hint">把下面配置加入 <code>.mcp.json</code> 或客户端 MCP 设置（将路径替换为本仓库实际路径）：</p>
+            <label class="section-label">一键绑定到 MCP 与 Skill（全局复用）</label>
+            <p class="hint">
+              自动将本软件内置的 MCP Server（含当前可执行文件路径）与标准 Skill（<code>SKILL.md</code>）写入已安装的 Agent 宿主配置，之后在任意会话/目录都可直接调用四象限与迷你交互窗。
+            </p>
+            <div class="sync-row">
+              <button class="btn btn-primary btn-sm" :disabled="bindingBusy" @click="bindTarget('all')">
+                {{ bindingBusy ? "处理中…" : "一键绑定全部（MCP + Skill）" }}
+              </button>
+              <button class="btn btn-ghost btn-sm" :disabled="bindingBusy" @click="refreshAgentBindings">刷新绑定</button>
+            </div>
+            <div v-if="agentBindings?.targets.length" class="peer-list">
+              <div v-for="item in agentBindings.targets" :key="item.id" class="peer">
+                <div class="bind-info">
+                  <div class="peer-name">
+                    {{ item.label }}
+                    <span class="bind-tag" :class="item.bound ? 'bound' : ''">{{ item.bound ? "已绑定" : "未绑定" }}</span>
+                    <span class="bind-kind">{{ item.kind.toUpperCase() }}</span>
+                  </div>
+                  <div class="peer-meta">{{ item.path }}</div>
+                </div>
+                <button
+                  v-if="item.bound"
+                  class="btn btn-ghost btn-sm"
+                  :disabled="bindingBusy"
+                  @click="unbindTarget(item.id)"
+                >
+                  解绑
+                </button>
+                <button
+                  v-else
+                  class="btn btn-primary btn-sm"
+                  :disabled="bindingBusy"
+                  @click="bindTarget(item.id)"
+                >
+                  绑定
+                </button>
+              </div>
+            </div>
+            <p v-if="agentBindings?.mcp_script" class="hint">
+              已释放 MCP：<code>{{ agentBindings.mcp_script }}</code><br />
+              已释放 Skill：<code>{{ agentBindings.skill_source }}</code>
+            </p>
+          </div>
+
+          <div class="section">
+            <label class="section-label">手动 MCP 接入配置（JSON 片段）</label>
+            <p class="hint">如需手动接入其他支持 MCP 的客户端，可直接复制以下配置：</p>
             <pre class="code-box">{{ mcpSnippet }}</pre>
             <div class="sync-row">
               <button class="btn btn-ghost btn-sm" @click="copyMcpConfig">复制 MCP 配置</button>
@@ -770,10 +964,29 @@ h3 { font-size: 16px; font-weight: 700; }
   border: 1px solid var(--border-light);
   border-radius: var(--radius-sm);
 }
-.peer-name { font-size: 13px; font-weight: 600; }
-.peer-meta { font-size: 11px; color: var(--text-muted); }
-</style>
-
+.peer-name { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.peer-meta { font-size: 11px; color: var(--text-muted); word-break: break-all; }
+.bind-info { min-width: 0; flex: 1; }
+.bind-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+.bind-tag.bound {
+  background: var(--success-light);
+  color: var(--success);
+}
+.bind-kind {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--primary-light);
+  color: var(--primary);
+}
 /* 复选框行（例如「同时同步 AI 配置与 API Key」） */
 .save-opt {
   display: inline-flex;
@@ -786,3 +999,4 @@ h3 { font-size: 16px; font-weight: 700; }
 .save-opt input {
   accent-color: var(--primary);
 }
+</style>

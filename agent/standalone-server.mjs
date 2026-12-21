@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgentTaskDb } from "./db.mjs";
 import { getDbPath } from "./paths.mjs";
+import { fetchLatestRelease, savePendingUpdateToDb } from "./updater.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -481,6 +482,12 @@ export class StandaloneAgentServer {
 
     if (method === "GET" && pathname === "/v1/stats") {
       return this.db.getStats();
+    }
+
+    if (method === "GET" && pathname === "/v1/update/check") {
+      const info = await fetchLatestRelease();
+      savePendingUpdateToDb(this.db, info);
+      return info;
     }
 
     if (method === "GET" && pathname === "/v1/tasks") {

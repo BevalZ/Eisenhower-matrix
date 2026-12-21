@@ -948,6 +948,13 @@ async fn dispatch_bridge(
             serde_json::to_value(stats).map_err(err_500)
         }
 
+        ("GET", "/v1/update/check") => {
+            let info = crate::updater::check_latest_and_cache(db)
+                .await
+                .map_err(err_500)?;
+            serde_json::to_value(info).map_err(err_500)
+        }
+
         ("GET", "/v1/tasks") => {
             let tasks = filter_tasks(db.get_tasks().map_err(err_500)?, &req.query);
             Ok(json!({

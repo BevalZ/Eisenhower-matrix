@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { bindAgentTargets, getBindingStatus, unbindAgentTargets } from "./bind.mjs";
 import { EisenhowerBridgeClient } from "./bridge-client.mjs";
 import { startMcpStdio } from "./mcp-server.mjs";
 import { getDbPath } from "./paths.mjs";
@@ -62,6 +63,10 @@ function printHelp() {
   stats                       查看统计摘要
   popup                       弹出迷你交互小窗口（--mode board|focus|pick|review --title --message --quadrant --proposals <json> --wait --timeout <ms> --no-browser）
   events                      拉取用户在小窗口发送给 Agent 的事件（--since <seq>）
+  check-update                检查 GitHub Releases 最新版本（发现新版会写入下次启动提示缓存）
+  bind                        一键绑定 MCP 与 Skill 到 Claude Code / Cursor / Claude Desktop / Codex（--target all|mcp|skill|claude-code|...）
+  unbind                      解除 MCP / Skill 绑定（--target all|...）
+  binding-status              查看各 Agent 宿主的 MCP & Skill 绑定状态
   serve                       常驻启动本地 Agent Bridge + Web 迷你窗服务（--port <port>）
   mcp                         启动标准 MCP (stdio) 服务器
 `);
@@ -78,6 +83,33 @@ async function main() {
 
   if (cmd === "mcp") {
     startMcpStdio({ dbPath: typeof flags.db === "string" ? flags.db : undefined });
+    return;
+  }
+
+  if (cmd === "bind") {
+    const target = typeof flags.target === "string" ? flags.target : "all";
+    const res = bindAgentTargets(target, {
+      appBin: typeof flags["app-bin"] === "string" ? flags["app-bin"] : undefined,
+      homeDir: typeof flags.home === "string" ? flags.home : undefined,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "unbind") {
+    const target = typeof flags.target === "string" ? flags.target : "all";
+    const res = unbindAgentTargets(target, {
+      homeDir: typeof flags.home === "string" ? flags.home : undefined,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "binding-status") {
+    const res = getBindingStatus({
+      homeDir: typeof flags.home === "string" ? flags.home : undefined,
+    });
+    console.log(JSON.stringify(res, null, 2));
     return;
   }
 
@@ -225,6 +257,10 @@ async function main() {
       case "events": {
         const since = flags.since ? Number(flags.since) : 0;
         result = await client.call(`/v1/events?since_seq=${since}`);
+        break;
+      }
+      case "check-update": {
+        result = await client.call("/v1/update/check", { timeoutMs: 15_000 });
         break;
       }
       default:

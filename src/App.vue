@@ -5,11 +5,13 @@ import QuadrantBoard from "./components/QuadrantBoard.vue";
 const TaskWizard = defineAsyncComponent(() => import("./components/TaskWizard.vue"));
 const StatsPanel = defineAsyncComponent(() => import("./components/StatsPanel.vue"));
 const SettingsDialog = defineAsyncComponent(() => import("./components/SettingsDialog.vue"));
+const UpdateNoticeModal = defineAsyncComponent(() => import("./components/UpdateNoticeModal.vue"));
 import ToastHost from "./components/ToastHost.vue";
 import { useTasks } from "./composables/useTasks";
 import { useToast } from "./composables/useToast";
 import { usePlatform } from "./composables/usePlatform";
 import { useAppEvent } from "./composables/useAppEvent";
+import type { UpdateInfo } from "./types";
 
 const { tasks, loadTasks, loadSettings, clearDone, loading, applyTheme, settings } = useTasks();
 const { showError } = useToast();
@@ -30,6 +32,7 @@ const { isMobile } = usePlatform();
 const view = ref<"board" | "stats">("board");
 const showWizard = ref(false);
 const showSettings = ref(false);
+const pendingUpdate = ref<UpdateInfo | null>(null);
 // Only the very first load shows the skeleton; later reloads keep the board on screen.
 const showSkeleton = computed(() => loading.value && !tasks.value.length);
 
@@ -40,10 +43,11 @@ function openSettingsFromWizard() {
 
 function onGlobalKeyDown(e: KeyboardEvent) {
   if (e.isComposing) return;
-  if (e.key === "Escape" && (showWizard.value || showSettings.value)) {
+  if (e.key === "Escape" && (showWizard.value || showSettings.value || pendingUpdate.value)) {
     e.preventDefault();
     showWizard.value = false;
     showSettings.value = false;
+    pendingUpdate.value = null;
   } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "n") {
     e.preventDefault();
     if (!showSettings.value) showWizard.value = true;
@@ -79,6 +83,12 @@ onMounted(async () => {
   if (settingsResult.status === "fulfilled") applyTheme(settings.value.theme || "light");
   if (tasksResult.status === "rejected") showError("读取任务失败", tasksResult.reason);
   if (settingsResult.status === "rejected") showError("读取设置失败", settingsResult.reason);
+  // Read cached update check from previous run (no network blocking on startup).
+  void invoke<UpdateInfo | null>("get_pending_update")
+    .then((info) => {
+      if (info && info.has_update) pendingUpdate.value = info;
+    })
+    .catch(() => {});
 });
 </script>
 
@@ -161,6 +171,7 @@ onMounted(async () => {
     <!-- Modals -->
     <TaskWizard v-if="showWizard" @close="showWizard = false" @open-settings="openSettingsFromWizard" />
     <SettingsDialog v-if="showSettings" @close="showSettings = false" />
+    <UpdateNoticeModal v-if="pendingUpdate" :update="pendingUpdate" @close="pendingUpdate = null" />
     <ToastHost />
   </div>
 </template>

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import { getBindingStatus } from "./bind.mjs";
 import { EisenhowerBridgeClient } from "./bridge-client.mjs";
+import { fetchLatestRelease } from "./updater.mjs";
 
 const PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = {
@@ -204,6 +206,18 @@ const TOOLS = [
     description: "关闭/隐藏四象限 Agent 迷你小窗口。",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "eisenhower_check_update",
+    description:
+      "检查 Eisenhower Matrix 在 GitHub Releases 的最新版本；若发现新版本会自动缓存，供用户下一次启动桌面端时弹出更新提示。",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "eisenhower_binding_status",
+    description:
+      "查看 Eisenhower Matrix 在 Claude Code、Claude Desktop、Cursor、Codex 等宿主上的 MCP 与 Skill 绑定状态。",
+    inputSchema: { type: "object", properties: {} },
+  },
 ];
 
 const RESOURCES = [
@@ -334,6 +348,16 @@ export async function executeTool(client, name, args = {}) {
     }
     case "eisenhower_close_popup": {
       return await client.call("/v1/popup/close", { method: "POST" });
+    }
+    case "eisenhower_check_update": {
+      try {
+        return await client.call("/v1/update/check", { timeoutMs: 15_000 });
+      } catch {
+        return await fetchLatestRelease();
+      }
+    }
+    case "eisenhower_binding_status": {
+      return getBindingStatus();
     }
     default:
       throw new Error(`未知工具: ${name}`);

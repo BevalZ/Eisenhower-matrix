@@ -8,6 +8,8 @@ mod secrets;
 mod webdav;
 mod sync;
 mod agent;
+mod updater;
+mod binding;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +24,7 @@ struct AppState {
     db: Arc<Db>,
     sync: Arc<SyncControl>,
     agent: Arc<AgentControl>,
+    data_dir: PathBuf,
 }
 
 // SQLite and its mutex may wait for disk/sync. Keep that work off the window thread.
@@ -395,6 +398,83 @@ fn set_agent_popup_always_on_top(enabled: bool, app: tauri::AppHandle) -> Result
     }
 }
 
+// ---- Auto-update ----
+
+#[tauri::command]
+async fn get_pending_update(state: tauri::State<'_, AppState>) -> Result<Option<UpdateInfo>, String> {
+    run_db(state, updater::get_pending_update).await
+}
+
+#[tauri::command]
+async fn get_update_status(state: tauri::State<'_, AppState>) -> Result<UpdateStatus, String> {
+    run_db(state, updater::get_status).await
+}
+
+#[tauri::command]
+async fn check_update_now(state: tauri::State<'_, AppState>) -> Result<UpdateInfo, String> {
+    updater::check_latest_and_cache(&state.db).await
+}
+
+#[tauri::command]
+fn set_auto_check_update(enabled: bool, state: tauri::State<AppState>) -> Result<(), String> {
+    updater::set_auto_check_enabled(&state.db, enabled)
+}
+
+#[tauri::command]
+fn dismiss_update(version: String, state: tauri::State<AppState>) -> Result<(), String> {
+    updater::dismiss_version(&state.db, &version)
+}
+
+#[tauri::command]
+fn open_release_url(url: String, app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let trimmed = url.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "无效的发布链接".to_string())?;
+    let host = parsed.host_str().unwrap_or("");
+    let allowed = parsed.scheme() == "https"
+        && (host == "github.com" || host.ends_with(".githubusercontent.com"));
+    if !allowed {
+        return Err("仅允许打开官方 GitHub 发布链接".into());
+    }
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| format!("无法打开浏览器：{e}"))
+}
+
+// ---- MCP & Skill Binding ----
+
+#[tauri::command]
+async fn get_agent_bindings(
+    state: tauri::State<'_, AppState>,
+) -> Result<AgentBindingsOverview, String> {
+    let dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || binding::get_overview(&dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn bind_agent_target(
+    target: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<AgentBindingsOverview, String> {
+    let dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || binding::bind(&dir, &target))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn unbind_agent_target(
+    target: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<AgentBindingsOverview, String> {
+    let dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || binding::unbind(&dir, &target))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 // ---- Import / Export ----
 
 #[tauri::command]
@@ -735,6 +815,15 @@ pub fn run() {
             get_agent_popup_state,
             submit_agent_popup_result,
             set_agent_popup_always_on_top,
+            get_pending_update,
+            get_update_status,
+            check_update_now,
+            set_auto_check_update,
+            dismiss_update,
+            open_release_url,
+            get_agent_bindings,
+            bind_agent_target,
+            unbind_agent_target,
             tailscale_status,
             peer_sync_status,
             reveal_sync_secret,
@@ -761,11 +850,23 @@ pub fn run() {
             sync::set_app(app.handle().clone());
             agent::set_app(app.handle().clone());
             let sync = Arc::new(SyncControl::new());
-            let agent_ctrl = Arc::new(AgentControl::new(dir));
+            let agent_ctrl = Arc::new(AgentControl::new(dir.clone()));
             app.manage(AppState {
                 db: Arc::clone(&db),
                 sync: Arc::clone(&sync),
                 agent: Arc::clone(&agent_ctrl),
+                data_dir: dir.clone(),
+            });
+            // 后台同步内置 MCP Server 与 Skill 文件，方便独立安装包一键绑定复用。
+            let bundle_dir = dir;
+            std::thread::spawn(move || binding::sync_bundled_agent_files(&bundle_dir));
+            // 自动检查官方发布地址并写入本地缓存，发现新版本后在下一次启动时提示，不打断当前使用。
+            let update_db = Arc::clone(&db);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                if updater::auto_check_enabled(&update_db).unwrap_or(true) {
+                    let _ = updater::check_latest_and_cache(&update_db).await;
+                }
             });
             // Moving old plaintext secrets may wait on the OS keyring; keep it off the UI thread.
             let migrate_db = Arc::clone(&db);

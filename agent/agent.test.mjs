@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { bindAgentTargets, getBindingStatus, unbindAgentTargets } from "./bind.mjs";
 import { EisenhowerBridgeClient } from "./bridge-client.mjs";
 import { executeTool, handleRpcMessage } from "./mcp-server.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
+import { fetchLatestRelease, isNewerVersion, pickPlatformAsset } from "./updater.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -263,5 +265,112 @@ test("handleRpcMessage handles prompts/list and prompts/get", async () => {
   } finally {
     await client.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("updater compares semver, selects platform assets, and parses GitHub release payload", async () => {
+  assert.equal(isNewerVersion("v3.5.0", "3.4.4"), true);
+  assert.equal(isNewerVersion("3.4.4", "3.4.4"), false);
+  assert.equal(isNewerVersion("3.4.3", "3.4.4"), false);
+  assert.equal(isNewerVersion("3.5.0", "3.5.0-rc.1"), true);
+  assert.equal(isNewerVersion("3.5.0-rc.1", "3.5.0"), false);
+
+  const assets = [
+    { name: "Eisenhower_3.5.0_x64-setup.exe", browser_download_url: "https://example.test/win.exe" },
+    { name: "Eisenhower_3.5.0_aarch64.dmg", browser_download_url: "https://example.test/mac-arm.dmg" },
+    { name: "Eisenhower_3.5.0_amd64.AppImage", browser_download_url: "https://example.test/linux.AppImage" },
+    { name: "eisenhower-3.5.0-release.apk", browser_download_url: "https://example.test/app.apk" },
+  ];
+  assert.equal(pickPlatformAsset(assets, "win32", "x64")?.url, "https://example.test/win.exe");
+  assert.equal(pickPlatformAsset(assets, "darwin", "arm64")?.url, "https://example.test/mac-arm.dmg");
+  assert.equal(pickPlatformAsset(assets, "linux", "x64")?.url, "https://example.test/linux.AppImage");
+  assert.equal(pickPlatformAsset(assets, "android", "arm64")?.url, "https://example.test/app.apk");
+
+  const info = await fetchLatestRelease({
+    currentVersion: "3.4.4",
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          tag_name: "v3.5.0",
+          html_url: "https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.5.0",
+          body: "新增自动更新与 MCP/Skill 绑定",
+          published_at: "2026-12-21T00:00:00Z",
+          assets,
+        };
+      },
+    }),
+  });
+  assert.equal(info.has_update, true);
+  assert.equal(info.latest_version, "3.5.0");
+  assert.match(info.notes, /MCP\/Skill/);
+
+  // Rate-limited API (403) falls back to releases/latest redirect URL.
+  const fallbackInfo = await fetchLatestRelease({
+    currentVersion: "3.4.4",
+    fetchImpl: async (url) => {
+      if (url.includes("api.github.com")) {
+        return { ok: false, status: 403 };
+      }
+      return {
+        ok: false,
+        status: 302,
+        headers: new Headers({
+          location: "https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.6.0",
+        }),
+      };
+    },
+  });
+  assert.equal(fallbackInfo.has_update, true);
+  assert.equal(fallbackInfo.latest_version, "3.6.0");
+  assert.equal(
+    fallbackInfo.release_url,
+    "https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.6.0",
+  );
+});
+
+test("bindAgentTargets and unbindAgentTargets preserve unrelated MCP entries and manage SKILL.md", () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "eisenhower-bind-test-"));
+  try {
+    const claudeJson = path.join(homeDir, ".claude.json");
+    fs.writeFileSync(
+      claudeJson,
+      JSON.stringify({ theme: "dark", mcpServers: { existing: { command: "echo" } } }),
+      "utf8",
+    );
+
+    const bound = bindAgentTargets("all", {
+      homeDir,
+      platform: "linux",
+      appBin: "/opt/eisenhower/eisenhower-matrix",
+    });
+    assert.equal(bound.ok, true);
+    assert.equal(bound.count, 5);
+
+    const status = getBindingStatus({ homeDir, platform: "linux" });
+    assert.equal(status.targets.every((t) => t.bound), true);
+
+    const merged = JSON.parse(fs.readFileSync(claudeJson, "utf8"));
+    assert.equal(merged.theme, "dark");
+    assert.equal(merged.mcpServers.existing.command, "echo");
+    assert.equal(merged.mcpServers["eisenhower-matrix"].command, "node");
+    assert.equal(
+      merged.mcpServers["eisenhower-matrix"].env.EISENHOWER_APP_BIN,
+      "/opt/eisenhower/eisenhower-matrix",
+    );
+
+    const skillFile = path.join(homeDir, ".claude", "skills", "eisenhower-matrix", "SKILL.md");
+    assert.match(fs.readFileSync(skillFile, "utf8"), /name: eisenhower-matrix/);
+
+    const unbound = unbindAgentTargets("all", { homeDir, platform: "linux" });
+    assert.equal(unbound.ok, true);
+
+    const after = JSON.parse(fs.readFileSync(claudeJson, "utf8"));
+    assert.equal(after.mcpServers.existing.command, "echo");
+    assert.equal(after.mcpServers["eisenhower-matrix"], undefined);
+    assert.equal(fs.existsSync(skillFile), false);
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });

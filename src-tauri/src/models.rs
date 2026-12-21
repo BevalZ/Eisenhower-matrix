@@ -501,6 +501,57 @@ pub struct AgentContextSnapshot {
     pub recent_events: Vec<AgentEvent>,
 }
 
+// ---- Auto-update ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub download_url: String,
+    #[serde(default)]
+    pub asset_name: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub published_at: String,
+    pub checked_at: i64,
+    #[serde(default)]
+    pub source_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateStatus {
+    pub current_version: String,
+    pub release_page_url: String,
+    pub release_api_url: String,
+    pub auto_check: bool,
+    pub dismissed_version: String,
+    pub pending: Option<UpdateInfo>,
+}
+
+// ---- MCP & Skill binding ----
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentBindingItem {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub path: String,
+    pub detected: bool,
+    pub bound: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentBindingsOverview {
+    pub mcp_script: String,
+    pub skill_source: String,
+    pub app_bin: String,
+    pub targets: Vec<AgentBindingItem>,
+}
+
 pub const IMPORTANCE_LABELS: [&str; 5] = [
     "无关紧要，没有实际影响",
     "影响较小，锦上添花",

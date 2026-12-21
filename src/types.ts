@@ -208,6 +208,49 @@ export interface AgentPopupSubmission {
   submitted_at: number;
 }
 
+// ---- Auto-update ----
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  download_url: string;
+  asset_name: string;
+  notes: string;
+  published_at: string;
+  checked_at: number;
+  source_url: string;
+}
+
+export interface UpdateStatus {
+  current_version: string;
+  release_page_url: string;
+  release_api_url: string;
+  auto_check: boolean;
+  dismissed_version: string;
+  pending: UpdateInfo | null;
+}
+
+// ---- MCP & Skill binding ----
+
+export interface AgentBindingItem {
+  id: string;
+  kind: "mcp" | "skill" | string;
+  label: string;
+  path: string;
+  detected: boolean;
+  bound: boolean;
+  detail: string;
+}
+
+export interface AgentBindingsOverview {
+  mcp_script: string;
+  skill_source: string;
+  app_bin: string;
+  targets: AgentBindingItem[];
+}
+
 /** Colors are CSS variables so the dark theme in style.css applies. */
 export const QUADRANT_META: Record<
   Quadrant,

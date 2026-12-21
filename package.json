@@ -15,6 +15,9 @@
     "agent:mcp": "node agent/mcp-server.mjs",
     "agent:cli": "node agent/cli.mjs",
     "agent:serve": "node agent/cli.mjs serve",
+    "agent:bind": "node agent/cli.mjs bind --target all",
+    "agent:unbind": "node agent/cli.mjs unbind --target all",
+    "agent:check-update": "node agent/cli.mjs check-update",
     "tauri": "tauri"
   },
   "dependencies": {
