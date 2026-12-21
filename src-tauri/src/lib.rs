@@ -344,14 +344,22 @@ fn close_agent_popup(state: tauri::State<AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn expand_from_agent_popup(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(popup) = app.get_webview_window("agent-popup") {
-        let _ = popup.hide();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        Err("移动端没有独立的 Agent 迷你窗口".into())
     }
-    let main = app.get_webview_window("main").ok_or("no main")?;
-    let _ = main.unminimize();
-    main.show().map_err(|e| e.to_string())?;
-    main.set_focus().map_err(|e| e.to_string())?;
-    Ok(())
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(popup) = app.get_webview_window("agent-popup") {
+            let _ = popup.hide();
+        }
+        let main = app.get_webview_window("main").ok_or("no main")?;
+        let _ = main.unminimize();
+        main.show().map_err(|e| e.to_string())?;
+        main.set_focus().map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -373,10 +381,18 @@ async fn submit_agent_popup_result(
 
 #[tauri::command]
 fn set_agent_popup_always_on_top(enabled: bool, app: tauri::AppHandle) -> Result<(), String> {
-    let win = app
-        .get_webview_window("agent-popup")
-        .ok_or("未找到 agent-popup 窗口")?;
-    win.set_always_on_top(enabled).map_err(|e| e.to_string())
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (enabled, app);
+        Err("移动端不支持窗口置顶".into())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let win = app
+            .get_webview_window("agent-popup")
+            .ok_or("未找到 agent-popup 窗口")?;
+        win.set_always_on_top(enabled).map_err(|e| e.to_string())
+    }
 }
 
 // ---- Import / Export ----
@@ -791,13 +807,18 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 if window.label() == "agent-popup" {
-                    // Keep the mini popup WebView alive for instant re-opening by Agents;
-                    // cancel any pending blocking session so the Agent never hangs.
-                    api.prevent_close();
-                    if let Some(state) = app.try_state::<AppState>() {
-                        state.agent.cancel_active_if_waiting();
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    {
+                        // Keep the mini popup WebView alive for instant re-opening by Agents;
+                        // cancel any pending blocking session so the Agent never hangs.
+                        api.prevent_close();
+                        if let Some(state) = app.try_state::<AppState>() {
+                            state.agent.cancel_active_if_waiting();
+                        }
+                        let _ = window.hide();
                     }
-                    let _ = window.hide();
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    let _ = api;
                 } else if window.label() == "main" {
                     if let Some(state) = app.try_state::<AppState>() {
                         state.agent.remove_discovery_file();

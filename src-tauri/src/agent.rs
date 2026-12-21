@@ -11,7 +11,9 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tauri::Manager;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -579,14 +581,12 @@ impl AgentControl {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn show_popup_window(
     always_on_top: Option<bool>,
     width: Option<f64>,
     height: Option<f64>,
 ) -> Result<(), String> {
-    if cfg!(any(target_os = "android", target_os = "ios")) {
-        return Err("移动端没有独立的 Agent 迷你窗口".into());
-    }
     let app = APP.get().ok_or("应用尚未就绪")?;
     let win = app
         .get_webview_window("agent-popup")
@@ -605,6 +605,16 @@ pub fn show_popup_window(
     Ok(())
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn show_popup_window(
+    _always_on_top: Option<bool>,
+    _width: Option<f64>,
+    _height: Option<f64>,
+) -> Result<(), String> {
+    Err("移动端没有独立的 Agent 迷你窗口".into())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn hide_popup_window() {
     if let Some(app) = APP.get() {
         if let Some(win) = app.get_webview_window("agent-popup") {
@@ -612,6 +622,9 @@ pub fn hide_popup_window() {
         }
     }
 }
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn hide_popup_window() {}
 
 fn apply_proposal(db: &Db, proposal: &AgentProposal) -> Result<Option<Task>, String> {
     match proposal.action.as_str() {
@@ -899,11 +912,14 @@ async fn dispatch_bridge(
 
     match (method, path) {
         ("GET", "/v1/health") => {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let popup_visible = APP
                 .get()
                 .and_then(|app| app.get_webview_window("agent-popup"))
                 .and_then(|w| w.is_visible().ok())
                 .unwrap_or(false);
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let popup_visible = false;
             Ok(json!({
                 "ok": true,
                 "service": "eisenhower-matrix",
