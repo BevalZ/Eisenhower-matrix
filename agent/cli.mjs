@@ -71,7 +71,7 @@ function printHelp() {
 
 命令:
   context                     输出给 Agent 消费的结构化四象限上下文（JSON）
-  list                        查询任务（--quadrant 1..4 --done true|false --overdue --q 关键词 --limit N）
+  list                        查询任务（默认仅输出未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --q 关键词 --limit N）
   add <title>                 创建任务（--quadrant 1..4 --priority 0..100 --desc "..." --due today|tomorrow|ISO|ms）
   update <id>                 更新任务（--title --desc --quadrant --priority --due --done true|false）
   toggle <id>                 切换任务完成状态
@@ -245,6 +245,12 @@ async function main() {
         const qs = new URLSearchParams();
         for (const key of ["quadrant", "done", "overdue", "q", "ids", "limit"]) {
           if (flags[key] !== undefined) qs.set(key, String(flags[key]));
+        }
+        const includeDone = Boolean(flags["include-done"] || flags.includeDone || flags.all);
+        if (includeDone && flags.done === undefined) {
+          qs.set("include_done", "true");
+        } else if (flags.done === undefined) {
+          qs.set("done", "false");
         }
         const suffix = qs.toString() ? `?${qs}` : "";
         result = await client.call(`/v1/tasks${suffix}`);

@@ -95,7 +95,7 @@ describe("agentBridge pure helpers", () => {
       const list = await transport.getTasks();
       expect(list).toHaveLength(1);
       expect(fetchMock).toHaveBeenCalledWith(
-        "http://127.0.0.1:47322/v1/tasks",
+        "http://127.0.0.1:47322/v1/tasks?include_done=true",
         expect.objectContaining({
           headers: expect.objectContaining({
             Authorization: "Bearer secret-token",

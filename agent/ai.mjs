@@ -137,7 +137,12 @@ export function readAiConfig(db) {
   const jevai_key_configured = isSecretSet(db, "api_key");
   const provider =
     normalizeProviderName(rawProvider) ||
-    (!base_url.trim() && !model.trim() && jevai_key_configured ? "jevai" : "openai");
+    inferProvider(base_url, model) ||
+    (jevai_key_configured && !openai_key_configured && !anthropic_key_configured
+      ? "jevai"
+      : anthropic_key_configured && !openai_key_configured
+        ? "anthropic"
+        : "openai");
   const api_key_configured =
     provider === "openai"
       ? openai_key_configured

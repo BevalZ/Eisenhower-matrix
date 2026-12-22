@@ -9,7 +9,7 @@
 
 use crate::db::Db;
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 const SERVICE: &str = "com.eisenhower.app";
 pub const API_KEY: &str = "api_key";
 pub const WEBDAV_PASSWORD: &str = "webdav_password";
@@ -23,17 +23,26 @@ const ALL: [&str; 4] = [API_KEY, WEBDAV_PASSWORD, OPENAI_API_KEY, ANTHROPIC_API_
 
 /// Android and iOS builds ship without a credential-store backend, so `keyring` is only a
 /// dependency on desktop and these two helpers are the only place that knows about it.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// Tests also bypass the host OS keyring so unit tests never touch real user credentials.
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 fn entry(name: &str) -> keyring::Result<keyring::Entry> {
     keyring::Entry::new(SERVICE, name)
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 fn keyring_store(name: &str, value: &str) -> bool {
-    entry(name).and_then(|e| e.set_password(value)).is_ok()
+    let Ok(e) = entry(name) else {
+        return false;
+    };
+    if e.set_password(value).is_err() {
+        return false;
+    }
+    // 写入后立刻回读校验，确认系统凭据库真正持久化并可读回，
+    // 防止升级/无持久化 Secret Service/签名变化场景下误删 SQLite 中已保存的 key。
+    matches!(e.get_password(), Ok(read_back) if read_back == value)
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 fn keyring_load(name: &str) -> Result<Option<String>, String> {
     match entry(name).and_then(|e| e.get_password()) {
         Ok(value) => Ok(Some(value)),
@@ -42,26 +51,25 @@ fn keyring_load(name: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// Mobile has no OS credential store in this app: the value stays in the app's private
-/// database and `PLAINTEXT_FLAG` makes the settings page say it is not encrypted.
-#[cfg(any(target_os = "android", target_os = "ios"))]
+/// Mobile (and unit tests) store secrets in SQLite directly.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn keyring_store(_name: &str, _value: &str) -> bool {
     false
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn keyring_load(_name: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 fn keyring_delete(name: &str) {
     if let Ok(e) = entry(name) {
         let _ = e.delete_credential();
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn keyring_delete(_name: &str) {}
 
 fn flag(name: &str) -> String {
@@ -143,18 +151,25 @@ pub fn ai_sync_snapshot(db: &Db) -> Result<crate::models::SyncAiSettings, String
 }
 
 /// 应用对端同步过来的 AI 配置，密钥写进凭据存储（移动端退化为应用数据库里的明文存储）。
-/// 返回是否更新了本机配置。
+/// 返回是否更新了本机配置或补齐了缺失密钥。
 pub fn apply_remote_ai(db: &Db, remote: &crate::models::SyncAiSettings) -> Result<bool, String> {
     let changed = db.adopt_remote_ai(remote)?;
+    let mut key_updated = false;
     if let Some(key) = remote.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
         let provider = if remote.provider.trim().is_empty() {
             db.ai_config_snapshot()?.0
         } else {
             remote.provider.trim().to_string()
         };
-        set(db, provider_key(&provider), key)?;
+        let slot = provider_key(&provider);
+        // 仅当对端配置确实更新并被采纳，或本机对应槽位尚未保存 key 时才写入，
+        // 绝不让旧设备或未更新的同步数据冲掉本机已有的 key。
+        if changed || !is_set(db, slot)? {
+            set(db, slot, key)?;
+            key_updated = true;
+        }
     }
-    Ok(changed)
+    Ok(changed || key_updated)
 }
 
 /// Recompute the flag from what is actually in the settings table.
@@ -183,4 +198,73 @@ pub fn migrate(db: &Db) {
     }
     // Whatever is still in the settings table could not be moved: say so.
     refresh_plaintext_flag(db);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::SyncAiSettings;
+
+    #[test]
+    fn apply_remote_ai_never_overwrites_newer_or_legacy_local_key() {
+        let db = Db::open_in_memory().unwrap();
+        // 本机已配置较新的 OpenAI 配置和 Key
+        db.set_setting("ai_provider", "openai").unwrap();
+        db.set_setting("ai_base_url", "http://127.0.0.1:11434/v1").unwrap();
+        db.set_setting("ai_model", "qwen3:8b").unwrap();
+        db.set_setting("ai_saved_at", "2000").unwrap();
+        set(&db, OPENAI_API_KEY, "sk-local-fresh-key").unwrap();
+
+        // 1. 较旧的对端同步数据携带旧 Key：绝不能冲掉本机 Key
+        let stale_remote = SyncAiSettings {
+            provider: "openai".into(),
+            base_url: "https://old.example/v1".into(),
+            model: "old-model".into(),
+            capabilities: String::new(),
+            api_key: Some("sk-stale-remote-key".into()),
+            saved_at: 1000,
+        };
+        let changed = apply_remote_ai(&db, &stale_remote).unwrap();
+        assert!(!changed);
+        assert_eq!(
+            get(&db, OPENAI_API_KEY).unwrap().as_deref(),
+            Some("sk-local-fresh-key")
+        );
+
+        // 2. 更新的对端配置未携带 Key（api_key: None）：更新模型但绝不能清空本机已有 Key
+        let newer_without_key = SyncAiSettings {
+            provider: "openai".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3:14b".into(),
+            capabilities: "偏向研发".into(),
+            api_key: None,
+            saved_at: 3000,
+        };
+        let changed = apply_remote_ai(&db, &newer_without_key).unwrap();
+        assert!(changed);
+        assert_eq!(db.get_setting("ai_model").unwrap().as_deref(), Some("qwen3:14b"));
+        assert_eq!(
+            get(&db, OPENAI_API_KEY).unwrap().as_deref(),
+            Some("sk-local-fresh-key")
+        );
+
+        // 3. 老版本升级后无 ai_saved_at (saved_at == 0) 但已有 Key：对端 saved_at == 0 不能冲掉
+        let legacy_db = Db::open_in_memory().unwrap();
+        set(&legacy_db, API_KEY, "sk-legacy-jevai-key").unwrap();
+        let blank_peer = SyncAiSettings {
+            provider: "jevai".into(),
+            base_url: String::new(),
+            model: String::new(),
+            capabilities: String::new(),
+            api_key: Some("sk-peer-zero-ts".into()),
+            saved_at: 0,
+        };
+        assert!(!apply_remote_ai(&legacy_db, &blank_peer).unwrap());
+        assert_eq!(
+            get(&legacy_db, API_KEY).unwrap().as_deref(),
+            Some("sk-legacy-jevai-key")
+        );
+        // 老版本仅有 api_key 时，快照也应识别为 jevai
+        assert_eq!(legacy_db.ai_config_snapshot().unwrap().0, "jevai");
+    }
 }

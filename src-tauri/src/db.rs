@@ -872,11 +872,42 @@ impl Db {
         self.set_setting("sync_ai_key", if enabled { "1" } else { "0" })
     }
 
+    fn has_secret_setting(&self, name: &str) -> Result<bool, String> {
+        Ok(self.get_setting(&format!("{name}_set"))?.as_deref() == Some("1")
+            || self
+                .get_setting(name)?
+                .is_some_and(|v| !v.trim().is_empty()))
+    }
+
     /// (provider, base_url, model, saved_at) —— 本机当前的 AI 配置。
     pub fn ai_config_snapshot(&self) -> Result<(String, String, String, i64), String> {
-        let provider = self.get_setting("ai_provider")?.unwrap_or_else(|| "jevai".into());
+        let raw_provider = self.get_setting("ai_provider")?;
         let base_url = self.get_setting("ai_base_url")?.unwrap_or_default();
         let model = self.get_setting("ai_model")?.unwrap_or_default();
+        let provider = match raw_provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => p.to_string(),
+            None => {
+                let jevai_set = self.has_secret_setting("api_key")?;
+                let openai_set = self.has_secret_setting("openai_api_key")?;
+                let anthropic_set = self.has_secret_setting("anthropic_api_key")?;
+                let url_l = base_url.to_lowercase();
+                let model_l = model.to_lowercase();
+                if url_l.contains("anthropic.com") || model_l.starts_with("claude-") {
+                    "anthropic".into()
+                } else if url_l.contains("typesafe.ai")
+                    || url_l.contains("/systemone")
+                    || model_l.starts_with("jev-")
+                {
+                    "jevai".into()
+                } else if jevai_set && !openai_set && !anthropic_set && base_url.trim().is_empty() {
+                    "jevai".into()
+                } else if anthropic_set && !openai_set && base_url.trim().is_empty() {
+                    "anthropic".into()
+                } else {
+                    "openai".into()
+                }
+            }
+        };
         let saved_at = self
             .get_setting("ai_saved_at")?
             .and_then(|value| value.parse::<i64>().ok())
@@ -890,32 +921,38 @@ impl Db {
     }
 
     /// 用同步过来的 AI 配置覆盖本机：只有对端更新（`saved_at` 更大）才生效。
+    /// 本机已保存任意 key 或有效配置且 `remote.saved_at <= local_saved` 时绝不覆盖。
     /// 返回是否真的改了本机配置。
     pub fn adopt_remote_ai(&self, remote: &SyncAiSettings) -> Result<bool, String> {
-        let (local_provider, local_base, local_model, local_saved) = self.ai_config_snapshot()?;
-        let has_local = !local_provider.is_empty() && local_saved > 0;
+        let (_local_provider, local_base, local_model, local_saved) = self.ai_config_snapshot()?;
+        let local_has_any_key = self.has_secret_setting("api_key")?
+            || self.has_secret_setting("openai_api_key")?
+            || self.has_secret_setting("anthropic_api_key")?;
+        let has_local = local_saved > 0
+            || local_has_any_key
+            || !local_base.trim().is_empty()
+            || !local_model.trim().is_empty();
         if has_local && remote.saved_at <= local_saved {
             return Ok(false);
         }
-        if remote.provider.is_empty() && remote.api_key.is_none() {
+        if remote.provider.trim().is_empty() && remote.api_key.is_none() {
             return Ok(false);
         }
-        if !remote.provider.is_empty() {
+        if !remote.provider.trim().is_empty() {
             self.set_setting("ai_provider", remote.provider.trim())?;
         }
-        if !remote.base_url.is_empty() || !remote.provider.is_empty() {
+        if !remote.base_url.trim().is_empty() || !remote.provider.trim().is_empty() {
             self.set_setting("ai_base_url", remote.base_url.trim())?;
         }
-        if !remote.model.is_empty() || !remote.provider.is_empty() {
+        if !remote.model.trim().is_empty() || !remote.provider.trim().is_empty() {
             self.set_setting("ai_model", remote.model.trim())?;
         }
-        if !remote.capabilities.is_empty() || !remote.provider.is_empty() {
+        if !remote.capabilities.trim().is_empty() || !remote.provider.trim().is_empty() {
             self.set_setting("ai_capabilities", remote.capabilities.trim())?;
         }
         if remote.saved_at > 0 {
             self.set_setting("ai_saved_at", &remote.saved_at.to_string())?;
         }
-        let _ = (local_base, local_model);
         Ok(true)
     }
 

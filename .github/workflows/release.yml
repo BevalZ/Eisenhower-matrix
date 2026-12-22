@@ -72,13 +72,15 @@ jobs:
           tagName: ${{ github.event.inputs.tag || github.ref_name }}
           releaseName: "Eisenhower Matrix ${{ github.event.inputs.tag || github.ref_name }}"
           releaseBody: |
-            ## 本次更新（v3.5.2）
+            ## 本次更新（v3.5.3）
 
-            - **修复启动时序竞态报错（`state not managed for field 'state' on command 'get_tasks_delta'`）**：
-              - 将 `tauri.conf.json` / `tauri.android.conf.json` 中所有窗口设为 `"create": false`，改为在 `AppState` 与 SQLite 数据库完全初始化并注册（`manage`）之后再按配置逐个创建窗口；桌面端同时在 `tauri::Builder` 阶段预注册 `AppState`，彻底消除前端先于后端状态就绪发起 IPC 调用的问题
-              - 打开 SQLite 时设置 5 秒 `busy_timeout`，避免桌面端与 Agent 独立服务并发访问 `tasks.db` 时偶发锁库
-              - 前端首屏加载补充针对状态初始化中的轻量重试兜底
-            - **包含 v3.5.1 全部特性**：多协议动态决策模型（OpenAI 兼容 / 本地端口 / Anthropic / SystemOne）、Agent 自然语言配置模型与能力偏好、终端一键原地升级（`node agent/cli.mjs upgrade`）
+            - **更新 / 升级 / 同步绝不冲掉已有 Key**：
+              - `agent/bind.mjs` 与桌面端 `binding.rs` 改为非破坏性合并 `mcpServers["eisenhower-matrix"]`，在终端一键升级或重新绑定时完整保留用户已配置的 `env` 密钥、Token、自定义路径及既有 `EISENHOWER_APP_BIN`
+              - WebDAV / Tailscale 多端同步（`apply_remote_ai` / `adopt_remote_ai`）不再用旧时间戳或未更新载荷覆盖本机已有 API Key；同时统一跨版本升级后的默认 provider 推断规则
+              - 系统凭据库（Keyring）迁移写入后增加回读校验，确认持久化成功才清理 SQLite 中的副本，避免升级或无持久化 Secret Service 环境丢 Key
+            - **Agent 查询项目默认仅输出未完成项目**：
+              - 桌面端 Bridge 与 Node Standalone `/v1/tasks`、MCP 工具 `eisenhower_list_tasks` / `eisenhower_get_context`、资源 `eisenhower://tasks` 及 CLI `list` 默认仅返回未完成任务（`done=false`），除非用户明确提及或暗示（hint）已完成项目（支持 `done=true` / `include_done=true` / `done=all`）
+              - 同步强化 `SKILL.md` 与 MCP 工具描述的 Agent 输出规范，同时保持迷你交互小窗「显示已完成」开关正常工作
 
             任务数据结构与同步协议保持向后兼容，可从 3.4.x / 3.5.x 平滑升级。
 

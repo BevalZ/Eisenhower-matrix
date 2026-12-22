@@ -252,6 +252,34 @@ mod desktop {
         })
     }
 
+    /// 将新的 MCP 条目非破坏性地合并到已有条目中，保留用户已有的自定义字段与所有 env key。
+    fn merge_mcp_entry(existing: Option<&Value>, mcp_script: &Path, app_bin: &str) -> Value {
+        let mut entry = existing
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("command".to_string(), json!("node"));
+        entry.insert(
+            "args".to_string(),
+            json!([mcp_script.display().to_string()]),
+        );
+
+        let mut env_map = entry
+            .get("env")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if !app_bin.trim().is_empty() {
+            env_map.insert("EISENHOWER_APP_BIN".to_string(), json!(app_bin.trim()));
+        }
+        if env_map.is_empty() {
+            entry.remove("env");
+        } else {
+            entry.insert("env".to_string(), Value::Object(env_map));
+        }
+        Value::Object(entry)
+    }
+
     pub fn bind_in(
         data_dir: &Path,
         home: &Path,
@@ -261,20 +289,6 @@ mod desktop {
         let skill_content = std::fs::read_to_string(&skill_source)
             .map_err(|e| format!("读取内置 Skill 失败：{e}"))?;
         let app_bin = current_app_bin();
-        let mcp_entry = if app_bin.is_empty() {
-            json!({
-                "command": "node",
-                "args": [mcp_script.display().to_string()]
-            })
-        } else {
-            json!({
-                "command": "node",
-                "args": [mcp_script.display().to_string()],
-                "env": {
-                    "EISENHOWER_APP_BIN": app_bin
-                }
-            })
-        };
 
         let specs = build_targets(home);
         let mut matched = 0usize;
@@ -292,7 +306,9 @@ mod desktop {
                     *servers = Value::Object(Map::new());
                 }
                 if let Some(map) = servers.as_object_mut() {
-                    map.insert(MCP_SERVER_NAME.to_string(), mcp_entry.clone());
+                    let merged =
+                        merge_mcp_entry(map.get(MCP_SERVER_NAME), &mcp_script, &app_bin);
+                    map.insert(MCP_SERVER_NAME.to_string(), merged);
                 }
                 write_json_object(&spec.config_path, &root)?;
             } else {
@@ -419,6 +435,50 @@ mod desktop {
                 serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
             assert_eq!(after_unbind["mcpServers"]["other"]["command"], "echo");
             assert!(after_unbind["mcpServers"].get("eisenhower-matrix").is_none());
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn rebind_preserves_existing_env_keys_and_custom_fields() {
+            let root = std::env::temp_dir().join(format!(
+                "eisenhower-binding-preserve-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let data_dir = root.join("data");
+            let home = root.join("home");
+            std::fs::create_dir_all(&home).unwrap();
+
+            let claude_json = home.join(".claude.json");
+            std::fs::write(
+                &claude_json,
+                r#"{
+                    "mcpServers": {
+                        "eisenhower-matrix": {
+                            "command": "node",
+                            "args": ["/old/path/mcp-server.mjs"],
+                            "disabled": false,
+                            "env": {
+                                "OPENAI_API_KEY": "sk-keep-me",
+                                "EISENHOWER_AGENT_TOKEN": "tok-keep-me",
+                                "CUSTOM_FLAG": "1"
+                            }
+                        }
+                    }
+                }"#,
+            )
+            .unwrap();
+
+            bind_in(&data_dir, &home, "claude-code-mcp").unwrap();
+
+            let after: Value =
+                serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
+            let entry = &after["mcpServers"]["eisenhower-matrix"];
+            assert_eq!(entry["command"], "node");
+            assert_eq!(entry["disabled"], false);
+            assert_eq!(entry["env"]["OPENAI_API_KEY"], "sk-keep-me");
+            assert_eq!(entry["env"]["EISENHOWER_AGENT_TOKEN"], "tok-keep-me");
+            assert_eq!(entry["env"]["CUSTOM_FLAG"], "1");
 
             let _ = std::fs::remove_dir_all(&root);
         }

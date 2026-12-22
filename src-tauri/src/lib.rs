@@ -136,11 +136,17 @@ fn ai_settings(db: &Db) -> Result<(String, String, String, String), String> {
     let provider = match raw_provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => normalize_provider_name(p).unwrap_or_else(|| "openai".into()),
         None => {
-            if base_url.trim().is_empty()
-                && model.trim().is_empty()
-                && secrets::is_set(db, secrets::API_KEY).unwrap_or(false)
+            if let Some(inferred) = infer_provider(&base_url, &model) {
+                inferred
+            } else if secrets::is_set(db, secrets::API_KEY).unwrap_or(false)
+                && !secrets::is_set(db, secrets::OPENAI_API_KEY).unwrap_or(false)
+                && !secrets::is_set(db, secrets::ANTHROPIC_API_KEY).unwrap_or(false)
             {
                 "jevai".into()
+            } else if secrets::is_set(db, secrets::ANTHROPIC_API_KEY).unwrap_or(false)
+                && !secrets::is_set(db, secrets::OPENAI_API_KEY).unwrap_or(false)
+            {
+                "anthropic".into()
             } else {
                 "openai".into()
             }

@@ -653,3 +653,242 @@ test("dynamic decision model configuration via MCP supports port, custom protoco
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("re-binding and upgradeInstallation never overwrite existing MCP env keys or saved AI keys", async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "eisenhower-preserve-keys-"));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "eisenhower-preserve-work-"));
+  const dbPath = path.join(workDir, "tasks.db");
+
+  try {
+    // 1. Pre-populate ~/.claude.json with custom API keys, tokens, custom fields, and prior EISENHOWER_APP_BIN.
+    const claudeJson = path.join(homeDir, ".claude.json");
+    fs.writeFileSync(
+      claudeJson,
+      JSON.stringify({
+        mcpServers: {
+          "eisenhower-matrix": {
+            command: "node",
+            args: ["/old/mcp-server.mjs"],
+            timeout: 60000,
+            env: {
+              OPENAI_API_KEY: "sk-user-openai-key",
+              ANTHROPIC_API_KEY: "sk-user-anthropic-key",
+              EISENHOWER_AGENT_TOKEN: "tok-keep-123",
+              EISENHOWER_APP_BIN: "/custom/bin/eisenhower-matrix",
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    // 2. Re-bind without passing appBin: must preserve existing env keys AND existing EISENHOWER_APP_BIN.
+    bindAgentTargets("claude-code-mcp", { homeDir, platform: "linux" });
+    let cfg = JSON.parse(fs.readFileSync(claudeJson, "utf8"));
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].timeout, 60000);
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.OPENAI_API_KEY, "sk-user-openai-key");
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.ANTHROPIC_API_KEY, "sk-user-anthropic-key");
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_AGENT_TOKEN, "tok-keep-123");
+    assert.equal(
+      cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_APP_BIN,
+      "/custom/bin/eisenhower-matrix",
+    );
+
+    // 3. upgradeInstallation with skipApp=true still preserves all env keys and existing EISENHOWER_APP_BIN.
+    const upgradeSkipApp = await upgradeInstallation({
+      repoRoot: workDir,
+      skipGit: true,
+      skipBuild: true,
+      skipApp: true,
+      homeDir,
+      platform: "linux",
+      arch: "x64",
+    });
+    assert.equal(upgradeSkipApp.bindings.status, "synced");
+    cfg = JSON.parse(fs.readFileSync(claudeJson, "utf8"));
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.OPENAI_API_KEY, "sk-user-openai-key");
+    assert.equal(
+      cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_APP_BIN,
+      "/custom/bin/eisenhower-matrix",
+    );
+
+    // 4. upgradeInstallation with new app binary updates EISENHOWER_APP_BIN while keeping all other env keys.
+    const fakeFetch = async (url) => {
+      if (url.includes("api.github.com")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              tag_name: "v3.5.3",
+              html_url: "https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.5.3",
+              assets: [
+                {
+                  name: "Eisenhower_3.5.3_amd64.AppImage",
+                  browser_download_url: "https://dl.test/linux.AppImage",
+                },
+              ],
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async arrayBuffer() {
+          return new TextEncoder().encode("appimage-binary").buffer;
+        },
+      };
+    };
+    const upgradeWithApp = await upgradeInstallation({
+      repoRoot: workDir,
+      destDir: path.join(workDir, "dl"),
+      installDir: path.join(homeDir, ".local", "bin"),
+      skipGit: true,
+      skipBuild: true,
+      homeDir,
+      platform: "linux",
+      arch: "x64",
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(upgradeWithApp.app.status, "installed");
+    cfg = JSON.parse(fs.readFileSync(claudeJson, "utf8"));
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.OPENAI_API_KEY, "sk-user-openai-key");
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.ANTHROPIC_API_KEY, "sk-user-anthropic-key");
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_AGENT_TOKEN, "tok-keep-123");
+    assert.equal(
+      cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_APP_BIN,
+      upgradeWithApp.installed_bin,
+    );
+
+    // 5. Updating AI model settings without providing api_key preserves saved DB key.
+    const db = new AgentTaskDb(dbPath);
+    try {
+      applyAiConfigPatch(db, {
+        provider: "openai",
+        port: 11434,
+        model: "qwen3:8b",
+        api_key: "sk-db-saved-key",
+      });
+      applyAiConfigPatch(db, {
+        model: "qwen3:14b",
+        api_key: "",
+      });
+      const row = db.conn.prepare("SELECT value FROM settings WHERE key = ?").get("openai_api_key");
+      assert.equal(row?.value, "sk-db-saved-key");
+      assert.equal(readAiConfig(db).openai_key_configured, true);
+    } finally {
+      db.close();
+    }
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("Agent task queries default to pending tasks and only return completed tasks when explicitly hinted", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+
+  try {
+    const ep = await client.ensureConnected();
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ep.token}`,
+    };
+
+    // Create 1 pending task and 1 completed task.
+    const created = await executeTool(client, "eisenhower_create_tasks", {
+      tasks: [
+        { title: "未完成核心任务", quadrant: 1 },
+        { title: "已完成历史任务", quadrant: 1 },
+      ],
+    });
+    const pendingTask = created.created[0];
+    const doneTask = created.created[1];
+    await executeTool(client, "eisenhower_update_task", { id: doneTask.id, done: true });
+
+    // 1. Default HTTP /v1/tasks returns only pending tasks.
+    const defaultHttp = await (await fetch(`${ep.url}/v1/tasks`, { headers })).json();
+    assert.equal(defaultHttp.count, 1);
+    assert.equal(defaultHttp.tasks[0].id, pendingTask.id);
+    assert.equal(defaultHttp.tasks[0].done, false);
+
+    // 2. HTTP /v1/tasks?include_done=true and ?done=all return both.
+    const incHttp = await (await fetch(`${ep.url}/v1/tasks?include_done=true`, { headers })).json();
+    assert.equal(incHttp.count, 2);
+    const allHttp = await (await fetch(`${ep.url}/v1/tasks?done=all`, { headers })).json();
+    assert.equal(allHttp.count, 2);
+
+    // 3. HTTP /v1/tasks?done=true returns only completed tasks.
+    const doneHttp = await (await fetch(`${ep.url}/v1/tasks?done=true`, { headers })).json();
+    assert.equal(doneHttp.count, 1);
+    assert.equal(doneHttp.tasks[0].id, doneTask.id);
+
+    // 4. MCP eisenhower_list_tasks defaults to pending only.
+    const mcpDefault = await executeTool(client, "eisenhower_list_tasks", {});
+    assert.equal(mcpDefault.count, 1);
+    assert.equal(mcpDefault.tasks[0].id, pendingTask.id);
+
+    // 5. MCP eisenhower_list_tasks with done=true or include_done=true honors explicit completed hints.
+    const mcpDone = await executeTool(client, "eisenhower_list_tasks", { done: true });
+    assert.equal(mcpDone.count, 1);
+    assert.equal(mcpDone.tasks[0].id, doneTask.id);
+
+    const mcpIncludeDone = await executeTool(client, "eisenhower_list_tasks", { include_done: true });
+    assert.equal(mcpIncludeDone.count, 2);
+
+    // 6. MCP eisenhower_get_context defaults to pending only, include_done=true includes completed.
+    const ctxDefault = await executeTool(client, "eisenhower_get_context", {});
+    assert.equal(ctxDefault.quadrants[0].tasks.length, 1);
+    assert.equal(ctxDefault.quadrants[0].tasks[0].id, pendingTask.id);
+
+    const ctxIncludeDone = await executeTool(client, "eisenhower_get_context", { include_done: true });
+    assert.equal(ctxIncludeDone.quadrants[0].tasks.length, 2);
+
+    // 7. MCP resource eisenhower://tasks defaults to pending only.
+    const resTasks = await handleRpcMessage(client, {
+      jsonrpc: "2.0",
+      id: 99,
+      method: "resources/read",
+      params: { uri: "eisenhower://tasks" },
+    });
+    const resParsed = JSON.parse(resTasks.result.contents[0].text);
+    assert.equal(resParsed.count, 1);
+    assert.equal(resParsed.tasks[0].id, pendingTask.id);
+  } finally {
+    await client.close();
+  }
+
+  // 8. CLI `list` defaults to pending only; `--done true` and `--include-done` honor explicit hints.
+  const runCli = (args) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [path.join(REPO_ROOT, "agent/cli.mjs"), ...args], {
+        env: { ...process.env, EISENHOWER_DB_PATH: dbPath, EISENHOWER_DATA_DIR: dir },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (c) => (out += c));
+      child.stderr.on("data", (c) => (err += c));
+      child.once("exit", (code) => {
+        if (code !== 0) reject(new Error(`CLI failed (${code}): ${err}`));
+        else resolve(JSON.parse(out));
+      });
+    });
+
+  try {
+    const cliDefault = await runCli(["list", "--db", dbPath]);
+    assert.equal(cliDefault.count, 1);
+    assert.equal(cliDefault.tasks[0].done, false);
+
+    const cliDone = await runCli(["list", "--db", dbPath, "--done", "true"]);
+    assert.equal(cliDone.count, 1);
+    assert.equal(cliDone.tasks[0].done, true);
+
+    const cliIncludeDone = await runCli(["list", "--db", dbPath, "--include-done"]);
+    assert.equal(cliIncludeDone.count, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -251,12 +251,32 @@ export class AgentTaskDb {
   filterTasks(query = {}) {
     const all = this.getTasks();
     const qVal = query.quadrant !== undefined && query.quadrant !== "" ? Number(query.quadrant) : null;
-    const doneVal =
-      query.done === undefined || query.done === ""
+    const rawDone =
+      query.done === undefined || query.done === null || query.done === ""
         ? null
-        : ["1", "true", "yes", true].includes(
-            typeof query.done === "string" ? query.done.toLowerCase() : query.done,
-          );
+        : typeof query.done === "string"
+          ? query.done.trim().toLowerCase()
+          : query.done;
+    const includeDone =
+      rawDone === "all" ||
+      ["1", "true", "yes", true].includes(
+        typeof query.include_done === "string"
+          ? query.include_done.trim().toLowerCase()
+          : query.include_done,
+      );
+    let doneVal;
+    if (rawDone === "all") {
+      doneVal = null;
+    } else if (rawDone === null) {
+      // 默认仅返回未完成项目，除非显式传 include_done=true 或 done=true / done=all。
+      doneVal = includeDone ? null : false;
+    } else if (["1", "true", "yes", true].includes(rawDone)) {
+      doneVal = true;
+    } else if (["0", "false", "no", false].includes(rawDone)) {
+      doneVal = false;
+    } else {
+      doneVal = includeDone ? null : false;
+    }
     const overdueOnly = ["1", "true", "yes", true].includes(
       typeof query.overdue === "string" ? query.overdue.toLowerCase() : query.overdue,
     );

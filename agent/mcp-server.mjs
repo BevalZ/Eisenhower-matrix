@@ -6,20 +6,20 @@ import { fetchLatestRelease } from "./updater.mjs";
 const PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = {
   name: "eisenhower-matrix",
-  version: "3.5.0",
+  version: "3.5.3",
 };
 
 const TOOLS = [
   {
     name: "eisenhower_get_context",
     description:
-      "获取四象限任务管理器的实时结构化上下文：包括统计摘要、已逾期任务、四个象限的待办任务列表以及用户最近在小窗口发给 Agent 的消息/事件。适合对话开始时先调用以了解用户当前待办。",
+      "获取四象限任务管理器的实时结构化上下文：包括统计摘要、已逾期任务、四个象限的待办任务列表以及用户最近在小窗口发给 Agent 的消息/事件。默认仅返回未完成任务（include_done=false），回答用户任务询问时不要输出已完成项目，除非用户明确提及或暗示（hint）需要查看已完成任务。",
     inputSchema: {
       type: "object",
       properties: {
         include_done: {
           type: "boolean",
-          description: "是否包含已完成任务，默认 false",
+          description: "是否包含已完成任务，默认 false。仅在用户明确提到或暗示需要查看已完成项目时才设为 true。",
         },
         max_per_quadrant: {
           type: "integer",
@@ -30,12 +30,20 @@ const TOOLS = [
   },
   {
     name: "eisenhower_list_tasks",
-    description: "按象限、完成状态、逾期状态、关键词或任务 ID 筛选任务列表。",
+    description:
+      "按象限、完成状态、逾期状态、关键词或任务 ID 筛选任务列表。默认仅返回未完成项目（done=false）；除非用户明确提及或暗示（hint）需要查看已完成项目，否则不要传 include_done=true 或 done=true。",
     inputSchema: {
       type: "object",
       properties: {
         quadrant: { type: "integer", enum: [1, 2, 3, 4], description: "象限：1重要紧急 2重要不紧急 3紧急不重要 4不重要不紧急" },
-        done: { type: "boolean", description: "过滤完成状态" },
+        done: {
+          type: "boolean",
+          description: "过滤完成状态：未传时默认仅返回未完成任务（false）；仅在用户明确要求只看已完成项目时设为 true。",
+        },
+        include_done: {
+          type: "boolean",
+          description: "是否同时包含已完成任务，默认 false。仅在用户明确提到或暗示需要查看已完成/全部项目时才设为 true。",
+        },
         overdue: { type: "boolean", description: "是否仅返回已逾期未完成任务" },
         q: { type: "string", description: "标题/描述关键词搜索" },
         ids: { type: "array", items: { type: "integer" }, description: "按任务 ID 过滤" },
@@ -306,8 +314,8 @@ const RESOURCES = [
   },
   {
     uri: "eisenhower://tasks",
-    name: "全部任务列表",
-    description: "四象限当前所有未删除任务",
+    name: "未完成任务列表",
+    description: "四象限当前所有未完成（未删除）任务",
     mimeType: "application/json",
   },
   {
@@ -361,7 +369,12 @@ export async function executeTool(client, name, args = {}) {
       return await client.call(`/v1/context${qs}`);
     }
     case "eisenhower_list_tasks": {
-      const qs = buildQuery(args);
+      const query = { ...args };
+      if (query.done === undefined && !query.include_done) {
+        // 显式附加 done=false，同时兼容旧版未升级的桌面端 Bridge
+        query.done = false;
+      }
+      const qs = buildQuery(query);
       return await client.call(`/v1/tasks${qs}`);
     }
     case "eisenhower_create_tasks": {
@@ -508,7 +521,7 @@ export async function handleRpcMessage(client, msg) {
         const uri = msg.params?.uri;
         let data;
         if (uri === "eisenhower://context") data = await client.call("/v1/context");
-        else if (uri === "eisenhower://tasks") data = await client.call("/v1/tasks");
+        else if (uri === "eisenhower://tasks") data = await client.call("/v1/tasks?done=false");
         else if (uri === "eisenhower://stats") data = await client.call("/v1/stats");
         else return fail(-32602, `未知资源 URI: ${uri}`);
         return ok({
@@ -533,7 +546,7 @@ export async function handleRpcMessage(client, msg) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: "请先调用 eisenhower_get_context 查看我当前的四象限任务与逾期项，帮我梳理今天最优先的 3 件事，然后调用 eisenhower_open_popup(mode='pick', wait=true) 弹出迷你小窗口让我勾选确认今日重点。",
+                  text: "请先调用 eisenhower_get_context 查看我当前的四象限未完成任务与逾期项（不要输出已完成项目），帮我梳理今天最优先的 3 件事，然后调用 eisenhower_open_popup(mode='pick', wait=true) 弹出迷你小窗口让我勾选确认今日重点。",
                 },
               },
             ],

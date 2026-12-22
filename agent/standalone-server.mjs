@@ -205,7 +205,7 @@ function render() {
 }
 async function init() {
   state = await api("/v1/popup/state");
-  const res = await api("/v1/tasks");
+  const res = await api(state.include_done ? "/v1/tasks?include_done=true" : "/v1/tasks");
   tasks = res.tasks || [];
   render();
 }

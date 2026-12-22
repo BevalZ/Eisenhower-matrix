@@ -1258,7 +1258,19 @@ async fn dispatch_dynamic_route(
 
 fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> {
     let quadrant = query.get("quadrant").and_then(|v| v.parse::<i64>().ok());
+    let done_raw = query
+        .get("done")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let done_all = matches!(done_raw.as_deref(), Some("all"));
     let done = parse_bool_query(query, "done");
+    let include_done = done_all || parse_bool_query(query, "include_done").unwrap_or(false);
+    // 默认仅返回未完成项目，除非调用方显式指定 done 或 include_done=true（或 done=all）。
+    let effective_done = match done {
+        Some(d) => Some(d),
+        None if include_done => None,
+        None => Some(false),
+    };
     let overdue_only = parse_bool_query(query, "overdue").unwrap_or(false);
     let keyword = query
         .get("q")
@@ -1283,7 +1295,7 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
                     return false;
                 }
             }
-            if let Some(d) = done {
+            if let Some(d) = effective_done {
                 if t.done != d {
                     return false;
                 }
@@ -1591,5 +1603,62 @@ mod tests {
         assert_eq!(ctx.overdue.len(), 1);
         assert_eq!(ctx.quadrants[0].pending_count, 1);
         assert_eq!(ctx.quadrants[0].tasks.len(), 1);
+    }
+
+    #[test]
+    fn filter_tasks_defaults_to_pending_unless_done_or_include_done_hinted() {
+        let tasks = vec![
+            Task {
+                id: 1,
+                title: "未完成项目".into(),
+                description: String::new(),
+                quadrant: 1,
+                priority: 90.0,
+                importance_score: 3.5,
+                urgency_score: 3.5,
+                done: false,
+                created_at: 1,
+                completed_at: None,
+                due_at: None,
+            },
+            Task {
+                id: 2,
+                title: "已完成项目".into(),
+                description: String::new(),
+                quadrant: 1,
+                priority: 80.0,
+                importance_score: 3.5,
+                urgency_score: 3.5,
+                done: true,
+                created_at: 2,
+                completed_at: Some(3),
+                due_at: None,
+            },
+        ];
+
+        // 默认不传 done / include_done：只返回未完成项目
+        let default_res = filter_tasks(tasks.clone(), &HashMap::new());
+        assert_eq!(default_res.len(), 1);
+        assert_eq!(default_res[0].id, 1);
+        assert!(!default_res[0].done);
+
+        // 明确传 done=true：只返回已完成项目
+        let mut q_done = HashMap::new();
+        q_done.insert("done".into(), "true".into());
+        let done_res = filter_tasks(tasks.clone(), &q_done);
+        assert_eq!(done_res.len(), 1);
+        assert_eq!(done_res[0].id, 2);
+
+        // 明确传 include_done=true：包含未完成与已完成
+        let mut q_inc = HashMap::new();
+        q_inc.insert("include_done".into(), "true".into());
+        let inc_res = filter_tasks(tasks.clone(), &q_inc);
+        assert_eq!(inc_res.len(), 2);
+
+        // 明确传 done=all：包含全部
+        let mut q_all = HashMap::new();
+        q_all.insert("done".into(), "all".into());
+        let all_res = filter_tasks(tasks, &q_all);
+        assert_eq!(all_res.len(), 2);
     }
 }

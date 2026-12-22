@@ -172,7 +172,7 @@ export function createHttpTransport(baseUrl: string, token: string): AgentPopupT
   return {
     isTauri: false,
     async getTasks() {
-      const res = await request<{ tasks: Task[] }>("/v1/tasks");
+      const res = await request<{ tasks: Task[] }>("/v1/tasks?include_done=true");
       return res.tasks ?? [];
     },
     async getPopupState() {

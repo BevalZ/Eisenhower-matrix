@@ -95,6 +95,43 @@ export function buildMcpEntry({
   return entry;
 }
 
+/**
+ * 将新的 MCP 条目非破坏性地合并到已有条目中：
+ * 保留用户在 mcpServers["eisenhower-matrix"] 中已配置的自定义字段与所有 env key
+ * （如 API Key、Token、自定义路径、既有 EISENHOWER_APP_BIN），更新时绝不冲掉。
+ */
+export function mergeMcpEntry(existingEntry, nextEntry) {
+  const prev =
+    existingEntry && typeof existingEntry === "object" && !Array.isArray(existingEntry)
+      ? existingEntry
+      : {};
+  const prevEnv =
+    prev.env && typeof prev.env === "object" && !Array.isArray(prev.env) ? prev.env : {};
+  const nextEnv =
+    nextEntry.env && typeof nextEntry.env === "object" && !Array.isArray(nextEntry.env)
+      ? nextEntry.env
+      : {};
+
+  const mergedEnv = { ...prevEnv };
+  for (const [k, v] of Object.entries(nextEnv)) {
+    if (v !== undefined && v !== null && String(v).trim() !== "") {
+      mergedEnv[k] = v;
+    }
+  }
+
+  const merged = {
+    ...prev,
+    command: nextEntry.command,
+    args: nextEntry.args,
+  };
+  if (Object.keys(mergedEnv).length > 0) {
+    merged.env = mergedEnv;
+  } else {
+    delete merged.env;
+  }
+  return merged;
+}
+
 export function resolveTargets(target = "all", options = {}) {
   const homeDir = options.homeDir || os.homedir();
   const all = defaultPaths(homeDir, options.platform, options.env);
@@ -185,7 +222,10 @@ export function bindAgentTargets(target = "all", options = {}) {
       if (!json.mcpServers || typeof json.mcpServers !== "object" || Array.isArray(json.mcpServers)) {
         json.mcpServers = {};
       }
-      json.mcpServers[MCP_SERVER_NAME] = mcpEntry;
+      json.mcpServers[MCP_SERVER_NAME] = mergeMcpEntry(
+        json.mcpServers[MCP_SERVER_NAME],
+        mcpEntry,
+      );
       writeJsonAtomic(t.configPath, json);
       results.push({ id: t.id, label: t.label, kind: t.kind, path: t.configPath, bound: true });
     } else {

@@ -29,8 +29,8 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 
 | 工具名 | 作用 |
 |---|---|
-| `eisenhower_get_context` | 获取面向 LLM 优化的实时四象限上下文（统计、逾期、各象限待办、最近用户消息） |
-| `eisenhower_list_tasks` | 按 `quadrant`、`done`、`overdue`、`q`、`ids`、`limit` 筛选任务 |
+| `eisenhower_get_context` | 获取面向 LLM 优化的实时四象限上下文（统计、逾期、各象限未完成待办、最近用户消息；默认不含已完成项） |
+| `eisenhower_list_tasks` | 按 `quadrant`、`done`、`include_done`、`overdue`、`q`、`ids`、`limit` 筛选任务（默认仅返回未完成任务，除非用户明确提及/暗示查看已完成项） |
 | `eisenhower_create_tasks` | 批量创建任务（可给 `quadrant` 或 `importance_score` + `urgency_score` 自动计算象限与优先级） |
 | `eisenhower_update_task` | 局部更新标题、描述、象限、优先级、截止时间（`null` 清除）或完成状态 |
 | `eisenhower_delete_task` | 删除任务（软删除，可在桌面端撤销） |
@@ -94,8 +94,8 @@ node agent/cli.mjs unbind --target claude-code
 # 查看结构化上下文（统计 + 逾期 + 四象限待办 + 最近事件）
 node agent/cli.mjs context
 
-# 查询与新增任务
-node agent/cli.mjs list --quadrant 1 --done false
+# 查询与新增任务（list 默认仅返回未完成任务；需要查看已完成时传 --done true 或 --include-done）
+node agent/cli.mjs list --quadrant 1
 node agent/cli.mjs add "准备产品评审材料" --quadrant 1 --priority 85 --due tomorrow
 node agent/cli.mjs toggle 1
 
