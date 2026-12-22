@@ -1169,6 +1169,286 @@ impl Db {
         })
     }
 
+    /// Return soft-deleted tasks (most recently deleted first) so Agent can inspect trash and restore.
+    pub fn get_deleted_tasks(&self) -> Result<Vec<Task>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC"
+            ))
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map(params![], read_task)
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Return both active and soft-deleted tasks for Agent queries with `include_deleted=true`.
+    pub fn get_tasks_including_deleted(&self) -> Result<Vec<Task>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare_cached(&format!("SELECT {TASK_COLUMNS} FROM tasks {TASK_ORDER}"))
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map(params![], read_task)
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Deep multi-dimensional analytics over a configurable window for Agent reporting and diagnosis.
+    pub fn get_analytics(&self, window_days: i64, stale_days: i64) -> Result<AnalyticsSummary, String> {
+        let window_days = window_days.clamp(1, 365);
+        let stale_days = stale_days.clamp(1, 365);
+        let now_local = Local::now();
+        let now = now_local.timestamp_millis();
+        let today = now_local.date_naive();
+        let first_day = today - Duration::days(window_days - 1);
+        let window_start = local_midnight_ms(first_day)?;
+        let prev_first_day = first_day - Duration::days(window_days);
+        let prev_start = local_midnight_ms(prev_first_day)?;
+        let stale_cutoff = now - stale_days * 86_400_000;
+
+        let mut daily_created = vec![0i64; window_days as usize];
+        let mut daily_completed = vec![0i64; window_days as usize];
+        let mut weekday_completed = [0i64; 7];
+
+        let mut created_in_window = 0i64;
+        let mut completed_in_window = 0i64;
+        let mut prev_created_in_window = 0i64;
+        let mut prev_completed_in_window = 0i64;
+        let mut on_time_total = 0i64;
+        let mut on_time_count = 0i64;
+        let mut recurring_active_count = 0i64;
+        let mut recurring_completed_in_window = 0i64;
+        let mut deleted_count = 0i64;
+
+        let mut all_cycles: Vec<f64> = Vec::new();
+        let mut q_pending = [0i64; 5];
+        let mut q_overdue = [0i64; 5];
+        let mut q_created = [0i64; 5];
+        let mut q_completed = [0i64; 5];
+        let mut q_cycle_sum = [0.0f64; 5];
+        let mut q_cycle_cnt = [0i64; 5];
+        let mut stale_tasks: Vec<StaleTaskInfo> = Vec::new();
+
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {TASK_COLUMNS}, deleted_at FROM tasks"
+                ))
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![], |row| {
+                    let task = read_task(row)?;
+                    let deleted_at: Option<i64> = row.get(12)?;
+                    Ok((task, deleted_at))
+                })
+                .map_err(|e| e.to_string())?;
+
+            for item in rows {
+                let (task, deleted_at) = item.map_err(|e| e.to_string())?;
+                let is_deleted = deleted_at.is_some();
+                if is_deleted {
+                    deleted_count += 1;
+                }
+                // Unfinished deleted tasks are abandoned trash; keep finished tombstones in history stats.
+                if is_deleted && !task.done {
+                    continue;
+                }
+
+                let qi = usize::try_from(task.quadrant).ok().filter(|&q| (1..=4).contains(&q));
+
+                if !task.done && !is_deleted {
+                    if let Some(q) = qi {
+                        q_pending[q] += 1;
+                        if task.due_at.is_some_and(|d| d < now) {
+                            q_overdue[q] += 1;
+                        }
+                    }
+                    if task.recurrence.as_deref().is_some_and(|r| !r.is_empty()) {
+                        recurring_active_count += 1;
+                    }
+                    if task.created_at <= stale_cutoff {
+                        let age_days = ((now - task.created_at) / 86_400_000).max(0);
+                        stale_tasks.push(StaleTaskInfo {
+                            task: task.clone(),
+                            age_days,
+                        });
+                    }
+                }
+
+                if task.created_at >= window_start {
+                    created_in_window += 1;
+                    if let Some(q) = qi {
+                        q_created[q] += 1;
+                    }
+                    if let Some(dt) = Local.timestamp_millis_opt(task.created_at).single() {
+                        let offset = (dt.date_naive() - first_day).num_days();
+                        if offset >= 0 && offset < window_days {
+                            daily_created[offset as usize] += 1;
+                        }
+                    }
+                } else if task.created_at >= prev_start {
+                    prev_created_in_window += 1;
+                }
+
+                if task.done {
+                    if let Some(done_at) = task.completed_at {
+                        if done_at >= window_start {
+                            completed_in_window += 1;
+                            if let Some(q) = qi {
+                                q_completed[q] += 1;
+                            }
+                            if task.recurrence.as_deref().is_some_and(|r| !r.is_empty()) {
+                                recurring_completed_in_window += 1;
+                            }
+                            if let Some(dt) = Local.timestamp_millis_opt(done_at).single() {
+                                let offset = (dt.date_naive() - first_day).num_days();
+                                if offset >= 0 && offset < window_days {
+                                    daily_completed[offset as usize] += 1;
+                                }
+                                let wd = dt.weekday().num_days_from_monday() as usize;
+                                if wd < 7 {
+                                    weekday_completed[wd] += 1;
+                                }
+                            }
+                            if done_at >= task.created_at {
+                                let hrs = (done_at - task.created_at) as f64 / 3_600_000.0;
+                                all_cycles.push(hrs);
+                                if let Some(q) = qi {
+                                    q_cycle_sum[q] += hrs;
+                                    q_cycle_cnt[q] += 1;
+                                }
+                            }
+                            if let Some(due_at) = task.due_at {
+                                on_time_total += 1;
+                                if done_at <= due_at {
+                                    on_time_count += 1;
+                                }
+                            }
+                        } else if done_at >= prev_start {
+                            prev_completed_in_window += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let avg_cycle_hours = if all_cycles.is_empty() {
+            None
+        } else {
+            let avg = all_cycles.iter().sum::<f64>() / all_cycles.len() as f64;
+            Some((avg * 10.0).round() / 10.0)
+        };
+        let median_cycle_hours = if all_cycles.is_empty() {
+            None
+        } else {
+            all_cycles.sort_by(|a, b| a.total_cmp(b));
+            let mid = all_cycles.len() / 2;
+            let med = if all_cycles.len() % 2 == 1 {
+                all_cycles[mid]
+            } else {
+                (all_cycles[mid - 1] + all_cycles[mid]) / 2.0
+            };
+            Some((med * 10.0).round() / 10.0)
+        };
+        let on_time_rate = if on_time_total > 0 {
+            Some(((on_time_count as f64 / on_time_total as f64) * 1000.0).round() / 1000.0)
+        } else {
+            None
+        };
+
+        let mut best_streak_days = 0i64;
+        let mut run = 0i64;
+        for &c in &daily_completed {
+            if c > 0 {
+                run += 1;
+                if run > best_streak_days {
+                    best_streak_days = run;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        let mut current_streak_days = 0i64;
+        let mut idx = daily_completed.len();
+        if idx > 0 && daily_completed[idx - 1] == 0 {
+            idx -= 1;
+        }
+        while idx > 0 && daily_completed[idx - 1] > 0 {
+            current_streak_days += 1;
+            idx -= 1;
+        }
+
+        let mut by_quadrant = HashMap::new();
+        for q in 1..=4usize {
+            let avg_q = if q_cycle_cnt[q] > 0 {
+                Some(((q_cycle_sum[q] / q_cycle_cnt[q] as f64) * 10.0).round() / 10.0)
+            } else {
+                None
+            };
+            by_quadrant.insert(
+                q as i64,
+                QuadrantAnalytics {
+                    pending: q_pending[q],
+                    overdue: q_overdue[q],
+                    created_in_window: q_created[q],
+                    completed_in_window: q_completed[q],
+                    avg_cycle_hours: avg_q,
+                },
+            );
+        }
+
+        let daily_series: Vec<DailyTrend> = (0..window_days)
+            .map(|offset| {
+                let d = first_day + Duration::days(offset);
+                DailyTrend {
+                    date: d.format("%Y-%m-%d").to_string(),
+                    created: daily_created[offset as usize],
+                    completed: daily_completed[offset as usize],
+                }
+            })
+            .collect();
+
+        stale_tasks.sort_by(|a, b| {
+            b.age_days
+                .cmp(&a.age_days)
+                .then_with(|| a.task.quadrant.cmp(&b.task.quadrant))
+                .then_with(|| a.task.id.cmp(&b.task.id))
+        });
+        stale_tasks.truncate(20);
+
+        Ok(AnalyticsSummary {
+            generated_at: now,
+            window_days,
+            stale_days,
+            created_in_window,
+            completed_in_window,
+            net_backlog_delta: created_in_window - completed_in_window,
+            prev_created_in_window,
+            prev_completed_in_window,
+            avg_cycle_hours,
+            median_cycle_hours,
+            on_time_total,
+            on_time_count,
+            on_time_rate,
+            current_streak_days,
+            best_streak_days,
+            weekday_completed,
+            recurring_active_count,
+            recurring_completed_in_window,
+            deleted_count,
+            by_quadrant,
+            daily_series,
+            stale_tasks,
+        })
+    }
+
     pub fn device_id(&self) -> Result<String, String> {
         if let Some(id) = self.device_id_cache.get() {
             return Ok(id.clone());
@@ -3211,6 +3491,56 @@ mod tests {
         assert_eq!(db.get_learning_stats().unwrap().total_corrections, 1);
         assert_eq!(db.clear_feedback().unwrap(), 1);
         assert_eq!(db.get_learning_stats().unwrap().total_corrections, 0);
+    }
+
+    #[test]
+    fn analytics_and_deleted_tasks_compute_rich_metrics() {
+        let db = Db::open_in_memory().unwrap();
+        let now = Utc::now().timestamp_millis();
+
+        // Completed on-time task in Q1.
+        let mut on_time = input("on-time-q1", 1, 90.0);
+        on_time.due_at = Some(now + 2 * 3_600_000);
+        let t_done = db.create_task(&on_time).unwrap();
+        db.set_done(t_done.id, true).unwrap();
+
+        // Active recurring task in Q2.
+        let mut rec = input("weekly-q2", 2, 70.0);
+        rec.recurrence = Some("weekly".into());
+        let _t_rec = db.create_task(&rec).unwrap();
+
+        // Soft-deleted trash task.
+        let t_del = db.create_task(&input("trash-q4", 4, 20.0)).unwrap();
+        db.delete_task(t_del.id).unwrap();
+
+        // Make one Q2 task stale (10 days old).
+        let t_stale = db.create_task(&input("stale-q2", 2, 50.0)).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE tasks SET created_at = ?1 WHERE id = ?2",
+                params![now - 10 * 86_400_000, t_stale.id],
+            )
+            .unwrap();
+        }
+
+        let deleted = db.get_deleted_tasks().unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, t_del.id);
+
+        let a = db.get_analytics(14, 7).unwrap();
+        assert_eq!(a.window_days, 14);
+        assert_eq!(a.daily_series.len(), 14);
+        assert_eq!(a.completed_in_window, 1);
+        assert_eq!(a.on_time_total, 1);
+        assert_eq!(a.on_time_count, 1);
+        assert_eq!(a.on_time_rate, Some(1.0));
+        assert_eq!(a.current_streak_days, 1);
+        assert_eq!(a.recurring_active_count, 1);
+        assert_eq!(a.deleted_count, 1);
+        assert_eq!(a.stale_tasks.len(), 1);
+        assert_eq!(a.stale_tasks[0].task.id, t_stale.id);
+        assert!(a.stale_tasks[0].age_days >= 9);
     }
 
 }

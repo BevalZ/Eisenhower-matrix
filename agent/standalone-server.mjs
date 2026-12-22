@@ -530,6 +530,16 @@ export class StandaloneAgentServer {
       return this.db.getStats();
     }
 
+    if (method === "GET" && pathname === "/v1/analytics") {
+      const days = query.days ? Number(query.days) : 30;
+      const staleDays = query.stale_days ? Number(query.stale_days) : 7;
+      return this.db.getAnalytics({ days, staleDays });
+    }
+
+    if (method === "GET" && pathname === "/v1/learning") {
+      return this.db.getLearningStats();
+    }
+
     if (method === "GET" && pathname === "/v1/triage") {
       return this.db.buildTriage();
     }
@@ -590,6 +600,15 @@ export class StandaloneAgentServer {
       const body = await readJsonBody(req);
       this.db.reorderTasks(body.moves || []);
       return { ok: true, moved: (body.moves || []).length };
+    }
+
+    if (method === "POST" && pathname === "/v1/tasks/restore") {
+      const body = await readJsonBody(req);
+      const ids = Array.isArray(body.ids) ? body.ids : [];
+      if (!ids.length) throw new Error("ids 不能为空");
+      const restored = this.db.restoreTasks(ids);
+      const tasks = this.db.getTasksByIds(ids);
+      return { ok: true, restored, tasks };
     }
 
     if (method === "GET" && pathname === "/v1/popup/state") {

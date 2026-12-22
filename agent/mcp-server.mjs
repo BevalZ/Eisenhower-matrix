@@ -39,20 +39,36 @@ const TOOLS = [
   {
     name: "eisenhower_list_tasks",
     description:
-      "按象限、完成状态、逾期状态、关键词或任务 ID 筛选任务列表。默认仅返回未完成项目（done=false）；除非用户明确提及或暗示（hint）需要查看已完成项目，否则不要传 include_done=true 或 done=true。",
+      "按象限、完成状态、逾期/临期、截止时间区间、创建/完成时间区间、重复周期、回收站状态、关键词或任务 ID 筛选并排序任务列表。默认仅返回未完成项目（done=false）；除非用户明确提及或暗示（hint）需要查看已完成项目，否则不要传 include_done=true 或 done=true。",
     inputSchema: {
       type: "object",
       properties: {
         quadrant: { type: "integer", enum: [1, 2, 3, 4], description: "象限：1重要紧急 2重要不紧急 3紧急不重要 4不重要不紧急" },
         done: {
           type: "boolean",
-          description: "过滤完成状态：未传时默认仅返回未完成任务（false）；仅在用户明确要求只看已完成项目时设为 true。",
+          description: "过滤完成状态：未传时默认仅返回未完成任务（false）；按 completed_after/completed_before 查询时若省略则自动查已完成项。",
         },
         include_done: {
           type: "boolean",
           description: "是否同时包含已完成任务，默认 false。仅在用户明确提到或暗示需要查看已完成/全部项目时才设为 true。",
         },
         overdue: { type: "boolean", description: "是否仅返回已逾期未完成任务" },
+        has_due: { type: "boolean", description: "是否仅返回有/无截止时间的任务" },
+        recurring: { type: "boolean", description: "是否仅返回周期性重复任务（true）或一次性任务（false）" },
+        due_after: { type: "integer", description: "截止时间下界（Unix 毫秒时间戳，含）" },
+        due_before: { type: "integer", description: "截止时间上界（Unix 毫秒时间戳，含）" },
+        due_within_hours: { type: "number", description: "仅返回未来 N 小时内（含已逾期）到期的未完成任务" },
+        created_after: { type: "integer", description: "创建时间下界（Unix 毫秒时间戳，含）" },
+        created_before: { type: "integer", description: "创建时间上界（Unix 毫秒时间戳，含）" },
+        completed_after: { type: "integer", description: "完成时间下界（Unix 毫秒时间戳，含）" },
+        completed_before: { type: "integer", description: "完成时间上界（Unix 毫秒时间戳，含）" },
+        deleted_only: { type: "boolean", description: "设为 true 仅查看软删除回收站中的任务" },
+        include_deleted: { type: "boolean", description: "设为 true 同时包含已软删除的任务" },
+        sort: {
+          type: "string",
+          enum: ["priority", "due_asc", "created_desc", "created_asc", "completed_desc"],
+          description: "排序方式：priority(默认)/due_asc(按截止时间升序)/created_desc(最新创建)/created_asc(最早创建)/completed_desc(最近完成)",
+        },
         q: { type: "string", description: "标题/描述关键词搜索" },
         ids: { type: "array", items: { type: "integer" }, description: "按任务 ID 过滤" },
         limit: { type: "integer", description: "最多返回条数" },
@@ -149,6 +165,50 @@ const TOOLS = [
     name: "eisenhower_get_stats",
     description: "获取四象限完成率、各象限分布、近 7 天完成趋势和逾期任务数。",
     inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "eisenhower_get_analytics",
+    description:
+      "获取深度多维度统计分析：支持自定义时间窗口（默认 30 天）的新增/完成/净积压变化与上一周期环比、逐日新增与完成时间序列、总周期耗时均值/中位数及各象限平均耗时、按时完成率、当前与历史最长连续完成天数（streak）、按星期分布（周一到周日）、周期性任务活跃/完成数、长期积压（stale）任务 Top 20 及回收站数量。做周报、月报、效率诊断或清理积压时优先调用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        days: {
+          type: "integer",
+          minimum: 1,
+          maximum: 365,
+          description: "统计窗口天数，默认 30（如周报可传 7，季度复盘传 90）",
+        },
+        stale_days: {
+          type: "integer",
+          minimum: 1,
+          maximum: 365,
+          description: "判定为长期积压未动任务的天数阈值，默认 7",
+        },
+      },
+    },
+  },
+  {
+    name: "eisenhower_get_learning_stats",
+    description:
+      "获取用户对四象限分类的纠偏学习画像：总纠偏次数、AI 分类命中率、重要性/紧急性偏差值及最近 10 条纠偏明细，帮助 Agent 更贴合用户的个人重要性/紧急性标准。",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "eisenhower_restore_tasks",
+    description: "从软删除回收站恢复一个或多个任务（可先用 eisenhower_list_tasks(deleted_only=true) 查询可恢复的任务 ID）。",
+    inputSchema: {
+      type: "object",
+      required: ["ids"],
+      properties: {
+        ids: {
+          type: "array",
+          minItems: 1,
+          items: { type: "integer" },
+          description: "要恢复的任务 ID 列表",
+        },
+      },
+    },
   },
   {
     name: "eisenhower_open_popup",
@@ -329,7 +389,7 @@ const RESOURCES = [
   {
     uri: "eisenhower://context",
     name: "四象限任务实时上下文",
-    description: "包含四象限待办、逾期任务、统计和最近用户事件的结构化 JSON",
+    description: "包含四象限待办、逾期任务、统计、学习画像摘要和最近用户事件的结构化 JSON",
     mimeType: "application/json",
   },
   {
@@ -342,6 +402,24 @@ const RESOURCES = [
     uri: "eisenhower://stats",
     name: "任务统计摘要",
     description: "完成率、各象限数量、近 7 天完成趋势与逾期数",
+    mimeType: "application/json",
+  },
+  {
+    uri: "eisenhower://analytics",
+    name: "近 30 天深度效率分析",
+    description: "新增/完成环比、周期耗时、按时率、连续完成天数、星期分布、象限效能与积压任务",
+    mimeType: "application/json",
+  },
+  {
+    uri: "eisenhower://triage",
+    name: "今日聚焦清单",
+    description: "已逾期、今日截止、建议升级象限与 Q1 Top 5 焦点",
+    mimeType: "application/json",
+  },
+  {
+    uri: "eisenhower://learning",
+    name: "用户分类偏好学习画像",
+    description: "用户历史纠偏统计、重要性/紧急性偏差与近期纠偏记录",
     mimeType: "application/json",
   },
 ];
@@ -359,6 +437,28 @@ const PROMPTS = [
       {
         name: "topic",
         description: "本次对话的主题或背景（可选）",
+        required: false,
+      },
+    ],
+  },
+  {
+    name: "analytics-review",
+    description: "基于深度统计与学习画像生成个人效率复盘（周期环比、按时率、象限均衡度、积压与可执行改进建议）。",
+    arguments: [
+      {
+        name: "days",
+        description: "复盘窗口天数（默认 30，如周报填 7）",
+        required: false,
+      },
+    ],
+  },
+  {
+    name: "stale-cleanup",
+    description: "扫描长期未动的积压任务，建议拆解、调整象限或清理，并弹出审核小窗让用户一键处理。",
+    arguments: [
+      {
+        name: "stale_days",
+        description: "积压天数阈值（默认 7）",
         required: false,
       },
     ],
@@ -393,7 +493,10 @@ export async function executeTool(client, name, args = {}) {
     }
     case "eisenhower_list_tasks": {
       const query = { ...args };
-      if (query.done === undefined && !query.include_done) {
+      const hasCompletedRange =
+        query.completed_after !== undefined || query.completed_before !== undefined;
+      const wantsDeleted = Boolean(query.deleted_only);
+      if (query.done === undefined && !query.include_done && !hasCompletedRange && !wantsDeleted) {
         // 显式附加 done=false，同时兼容旧版未升级的桌面端 Bridge
         query.done = false;
       }
@@ -426,6 +529,22 @@ export async function executeTool(client, name, args = {}) {
     }
     case "eisenhower_get_stats": {
       return await client.call("/v1/stats");
+    }
+    case "eisenhower_get_analytics": {
+      const qs = buildQuery({
+        days: args.days,
+        stale_days: args.stale_days,
+      });
+      return await client.call(`/v1/analytics${qs}`);
+    }
+    case "eisenhower_get_learning_stats": {
+      return await client.call("/v1/learning");
+    }
+    case "eisenhower_restore_tasks": {
+      return await client.call("/v1/tasks/restore", {
+        method: "POST",
+        body: { ids: args.ids },
+      });
     }
     case "eisenhower_open_popup": {
       const wait = Boolean(args.wait);
@@ -546,6 +665,9 @@ export async function handleRpcMessage(client, msg) {
         if (uri === "eisenhower://context") data = await client.call("/v1/context");
         else if (uri === "eisenhower://tasks") data = await client.call("/v1/tasks?done=false");
         else if (uri === "eisenhower://stats") data = await client.call("/v1/stats");
+        else if (uri === "eisenhower://analytics") data = await client.call("/v1/analytics");
+        else if (uri === "eisenhower://triage") data = await client.call("/v1/triage");
+        else if (uri === "eisenhower://learning") data = await client.call("/v1/learning");
         else return fail(-32602, `未知资源 URI: ${uri}`);
         return ok({
           contents: [
@@ -569,7 +691,7 @@ export async function handleRpcMessage(client, msg) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: "请先调用 eisenhower_get_context 查看我当前的四象限未完成任务与逾期项（不要输出已完成项目），帮我梳理今天最优先的 3 件事，然后调用 eisenhower_open_popup(mode='pick', wait=true) 弹出迷你小窗口让我勾选确认今日重点。",
+                  text: "请先调用 eisenhower_get_triage 与 eisenhower_get_context 查看我当前的逾期项、今日截止项、建议升级象限与四象限未完成任务（不要输出已完成项目），帮我梳理今天最优先的 3 件事，然后调用 eisenhower_open_popup(mode='pick', wait=true) 弹出迷你小窗口让我勾选确认今日重点。",
                 },
               },
             ],
@@ -585,6 +707,36 @@ export async function handleRpcMessage(client, msg) {
                 content: {
                   type: "text",
                   text: `请把我们刚刚讨论的内容${topic}整理成具体的待办事项，按艾森豪威尔四象限（Q1 重要紧急 / Q2 重要不紧急 / Q3 紧急不重要 / Q4 不重要不紧急）给出建议与理由，然后调用 eisenhower_propose_changes 弹出审核小窗口让我微调并一键入库。`,
+                },
+              },
+            ],
+          });
+        }
+        if (name === "analytics-review") {
+          const days = Number(msg.params?.arguments?.days) || 30;
+          return ok({
+            description: "个人效率与四象限深度复盘",
+            messages: [
+              {
+                role: "user",
+                content: {
+                  type: "text",
+                  text: `请调用 eisenhower_get_analytics(days=${days}) 与 eisenhower_get_learning_stats，结合近 ${days} 天的新增/完成环比、净积压变化、周期耗时（均值与中位数）、按时完成率、连续完成 streak、周一到周日高产分布、四象限投入结构以及长期积压任务，给我一份清晰、有数据依据的复盘报告和 3 条具体可执行的改进建议。`,
+                },
+              },
+            ],
+          });
+        }
+        if (name === "stale-cleanup") {
+          const staleDays = Number(msg.params?.arguments?.stale_days) || 7;
+          return ok({
+            description: "长期积压任务断舍离",
+            messages: [
+              {
+                role: "user",
+                content: {
+                  type: "text",
+                  text: `请调用 eisenhower_get_analytics(stale_days=${staleDays}) 获取超过 ${staleDays} 天未完成的积压任务列表，逐条判断是否应该：降级象限、设定明确截止时间、拆解成小步骤或直接删除；然后调用 eisenhower_propose_changes 弹出审核小窗让我一键确认清理。`,
                 },
               },
             ],

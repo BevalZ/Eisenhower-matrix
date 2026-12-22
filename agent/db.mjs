@@ -426,30 +426,54 @@ export class AgentTaskDb {
         : typeof query.done === "string"
           ? query.done.trim().toLowerCase()
           : query.done;
+    const parseBool = (val) => {
+      if (val === undefined || val === null || val === "") return null;
+      const norm = typeof val === "string" ? val.trim().toLowerCase() : val;
+      if (["1", "true", "yes", true].includes(norm)) return true;
+      if (["0", "false", "no", false].includes(norm)) return false;
+      return null;
+    };
+    const parseIntOpt = (val) => {
+      if (val === undefined || val === null || val === "") return null;
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.trunc(n) : null;
+    };
+
+    const deletedOnly = parseBool(query.deleted_only) === true;
+    const includeDeleted = parseBool(query.include_deleted) === true;
+    const hasCompletedRange =
+      parseIntOpt(query.completed_after) !== null || parseIntOpt(query.completed_before) !== null;
     const includeDone =
-      rawDone === "all" ||
-      ["1", "true", "yes", true].includes(
-        typeof query.include_done === "string"
-          ? query.include_done.trim().toLowerCase()
-          : query.include_done,
-      );
+      rawDone === "all" || deletedOnly || parseBool(query.include_done) === true;
     let doneVal;
     if (rawDone === "all") {
       doneVal = null;
     } else if (rawDone === null) {
-      // 默认仅返回未完成项目，除非显式传 include_done=true 或 done=true / done=all。
-      doneVal = includeDone ? null : false;
-    } else if (["1", "true", "yes", true].includes(rawDone)) {
-      doneVal = true;
-    } else if (["0", "false", "no", false].includes(rawDone)) {
-      doneVal = false;
+      // 默认仅返回未完成项目；若按完成时间区间查询且未显式指定 done，则默认查已完成项。
+      doneVal = hasCompletedRange ? true : includeDone ? null : false;
     } else {
-      doneVal = includeDone ? null : false;
+      const parsed = parseBool(rawDone);
+      doneVal = parsed !== null ? parsed : includeDone ? null : false;
     }
-    const overdueOnly = ["1", "true", "yes", true].includes(
-      typeof query.overdue === "string" ? query.overdue.toLowerCase() : query.overdue,
-    );
+    const overdueOnly = parseBool(query.overdue) === true;
     if (overdueOnly && doneVal === true) return [];
+
+    const hasDue = parseBool(query.has_due);
+    const recurring = parseBool(query.recurring);
+    const dueAfter = parseIntOpt(query.due_after);
+    const dueBefore = parseIntOpt(query.due_before);
+    const rawWithinHours = query.due_within_hours !== undefined && query.due_within_hours !== ""
+      ? Number(query.due_within_hours)
+      : null;
+    const dueWithinHours =
+      rawWithinHours !== null && Number.isFinite(rawWithinHours) && rawWithinHours > 0
+        ? rawWithinHours
+        : null;
+    const createdAfter = parseIntOpt(query.created_after);
+    const createdBefore = parseIntOpt(query.created_before);
+    const completedAfter = parseIntOpt(query.completed_after);
+    const completedBefore = parseIntOpt(query.completed_before);
+    const sort = String(query.sort ?? "").trim().toLowerCase();
 
     const kw = String(query.q ?? "").trim().toLowerCase();
     const ids =
@@ -471,7 +495,11 @@ export class AgentTaskDb {
     if (hasPositiveLimit && limitInt === 0) return [];
 
     const now = Date.now();
-    const conditions = ["deleted_at IS NULL"];
+    const conditions = deletedOnly
+      ? ["deleted_at IS NOT NULL"]
+      : includeDeleted
+        ? ["1 = 1"]
+        : ["deleted_at IS NULL"];
     const params = [];
     let jsIdFilter = null;
     let useDynamicSql = false;
@@ -489,6 +517,45 @@ export class AgentTaskDb {
       conditions.push(doneVal ? "done = 1" : "done = 0");
     }
 
+    if (hasDue === true) {
+      conditions.push("due_at IS NOT NULL");
+    } else if (hasDue === false) {
+      conditions.push("due_at IS NULL");
+    }
+    if (recurring === true) {
+      conditions.push("recurrence IS NOT NULL AND recurrence != ''");
+    } else if (recurring === false) {
+      conditions.push("(recurrence IS NULL OR recurrence = '')");
+    }
+    if (dueAfter !== null) {
+      conditions.push("due_at IS NOT NULL AND due_at >= ?");
+      params.push(dueAfter);
+    }
+    if (dueBefore !== null) {
+      conditions.push("due_at IS NOT NULL AND due_at <= ?");
+      params.push(dueBefore);
+    }
+    if (dueWithinHours !== null) {
+      conditions.push("done = 0 AND due_at IS NOT NULL AND due_at <= ?");
+      params.push(now + Math.round(dueWithinHours * 3600 * 1000));
+    }
+    if (createdAfter !== null) {
+      conditions.push("created_at >= ?");
+      params.push(createdAfter);
+    }
+    if (createdBefore !== null) {
+      conditions.push("created_at <= ?");
+      params.push(createdBefore);
+    }
+    if (completedAfter !== null) {
+      conditions.push("completed_at IS NOT NULL AND completed_at >= ?");
+      params.push(completedAfter);
+    }
+    if (completedBefore !== null) {
+      conditions.push("completed_at IS NOT NULL AND completed_at <= ?");
+      params.push(completedBefore);
+    }
+
     if (ids) {
       const idList = [...ids];
       if (idList.length <= 500) {
@@ -500,12 +567,25 @@ export class AgentTaskDb {
       }
     }
 
+    let orderClause = deletedOnly
+      ? "ORDER BY deleted_at DESC, id DESC"
+      : "ORDER BY done ASC, priority DESC, id ASC";
+    if (sort === "due_asc") {
+      orderClause = "ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END ASC, due_at ASC, priority DESC, id ASC";
+    } else if (sort === "created_desc") {
+      orderClause = "ORDER BY created_at DESC, id DESC";
+    } else if (sort === "created_asc" || sort === "oldest") {
+      orderClause = "ORDER BY created_at ASC, id ASC";
+    } else if (sort === "completed_desc") {
+      orderClause = "ORDER BY COALESCE(completed_at, 0) DESC, id DESC";
+    }
+
     let sql = `SELECT id, title, description, quadrant, priority,
                       importance_score, urgency_score, done,
                       created_at, completed_at, due_at, recurrence
                FROM tasks
                WHERE ${conditions.join(" AND ")}
-               ORDER BY done ASC, priority DESC, id ASC`;
+               ${orderClause}`;
 
     const pushLimitToSql = limitInt !== null && !kw && !jsIdFilter;
     if (pushLimitToSql) {
@@ -816,6 +896,32 @@ export class AgentTaskDb {
     ).run(now, now, device, Number(id));
   }
 
+  restoreTasks(ids) {
+    if (!Array.isArray(ids) || ids.length === 0) return 0;
+    const now = this.nextStamp();
+    const device = this.deviceId();
+    const stmt = this.stmt(
+      `UPDATE tasks
+       SET deleted_at = NULL, updated_at = ?, updated_by = ?
+       WHERE id = ? AND deleted_at IS NOT NULL`,
+    );
+    let restored = 0;
+    this.conn.exec("BEGIN");
+    try {
+      for (const raw of ids) {
+        const id = Number(raw);
+        if (!Number.isFinite(id)) continue;
+        const info = stmt.run(now, device, id);
+        restored += Number(info.changes ?? 0);
+      }
+      this.conn.exec("COMMIT");
+      return restored;
+    } catch (err) {
+      this.conn.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
   reorderTasks(moves) {
     if (!Array.isArray(moves) || moves.length === 0) return;
     const now = this.nextStamp();
@@ -1005,6 +1111,229 @@ export class AgentTaskDb {
     };
   }
 
+  getLearningStats() {
+    const agg = this.stmt(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN ai_quadrant = user_quadrant THEN 1 ELSE 0 END), 0) AS correct,
+              COALESCE(AVG(user_importance - ai_importance), 0) AS imp_bias,
+              COALESCE(AVG(user_urgency - ai_urgency), 0) AS urg_bias
+       FROM feedback`,
+    ).get();
+    const total = Number(agg?.total ?? 0);
+    const correct = Number(agg?.correct ?? 0);
+    const recentRows = this.stmt(
+      `SELECT id, task_title, ai_importance, ai_urgency, ai_quadrant,
+              user_importance, user_urgency, user_quadrant, created_at
+       FROM feedback
+       ORDER BY created_at DESC
+       LIMIT 10`,
+    ).all();
+    return {
+      total_corrections: total,
+      importance_bias: total > 0 ? Number(agg.imp_bias) : 0,
+      urgency_bias: total > 0 ? Number(agg.urg_bias) : 0,
+      accuracy_rate: total > 0 ? correct / total : 1,
+      recent_corrections: recentRows.map((r) => ({
+        id: Number(r.id),
+        task_title: String(r.task_title ?? ""),
+        ai_importance: Number(r.ai_importance),
+        ai_urgency: Number(r.ai_urgency),
+        ai_quadrant: Number(r.ai_quadrant),
+        user_importance: Number(r.user_importance),
+        user_urgency: Number(r.user_urgency),
+        user_quadrant: Number(r.user_quadrant),
+        created_at: Number(r.created_at),
+      })),
+    };
+  }
+
+  getAnalytics({ days = 30, staleDays = 7 } = {}) {
+    const windowDays = clamp(Math.trunc(Number(days) || 30), 1, 365);
+    const staleThreshold = clamp(Math.trunc(Number(staleDays) || 7), 1, 365);
+    const now = Date.now();
+    const today = new Date(now);
+    today.setHours(0, 0, 0, 0);
+    const dayMs = 24 * 3600 * 1000;
+    const firstDayDate = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (windowDays - 1));
+    const windowStart = firstDayDate.getTime();
+    const prevFirstDate = new Date(
+      firstDayDate.getFullYear(),
+      firstDayDate.getMonth(),
+      firstDayDate.getDate() - windowDays,
+    );
+    const prevStart = prevFirstDate.getTime();
+    const staleCutoff = now - staleThreshold * dayMs;
+
+    const dateIndex = new Map();
+    const dailySeries = [];
+    for (let i = 0; i < windowDays; i++) {
+      const d = new Date(firstDayDate.getFullYear(), firstDayDate.getMonth(), firstDayDate.getDate() + i);
+      const key = localDateKey(d.getTime());
+      dateIndex.set(key, i);
+      dailySeries.push({ date: key, created: 0, completed: 0 });
+    }
+
+    const weekdayCompleted = [0, 0, 0, 0, 0, 0, 0];
+    let createdInWindow = 0;
+    let completedInWindow = 0;
+    let prevCreated = 0;
+    let prevCompleted = 0;
+    let onTimeTotal = 0;
+    let onTimeCount = 0;
+    let recurringActive = 0;
+    let recurringCompleted = 0;
+    let deletedCount = 0;
+
+    const allCycles = [];
+    const byQuad = {
+      1: { pending: 0, overdue: 0, created_in_window: 0, completed_in_window: 0, _sum: 0, _cnt: 0 },
+      2: { pending: 0, overdue: 0, created_in_window: 0, completed_in_window: 0, _sum: 0, _cnt: 0 },
+      3: { pending: 0, overdue: 0, created_in_window: 0, completed_in_window: 0, _sum: 0, _cnt: 0 },
+      4: { pending: 0, overdue: 0, created_in_window: 0, completed_in_window: 0, _sum: 0, _cnt: 0 },
+    };
+    const staleTasks = [];
+
+    const rows = this.stmt(
+      `SELECT id, title, description, quadrant, priority,
+              importance_score, urgency_score, done,
+              created_at, completed_at, due_at, recurrence, deleted_at
+       FROM tasks`,
+    ).all();
+
+    for (const row of rows) {
+      const isDeleted = row.deleted_at !== null && row.deleted_at !== undefined;
+      if (isDeleted) deletedCount++;
+      const isDone = Number(row.done) !== 0;
+      if (isDeleted && !isDone) continue;
+
+      const task = rowToTask(row);
+      const qBucket = byQuad[task.quadrant];
+      const hasRec = Boolean(task.recurrence);
+
+      if (!isDone && !isDeleted) {
+        if (qBucket) {
+          qBucket.pending++;
+          if (task.due_at !== null && task.due_at < now) qBucket.overdue++;
+        }
+        if (hasRec) recurringActive++;
+        if (task.created_at <= staleCutoff) {
+          staleTasks.push({
+            task,
+            age_days: Math.max(0, Math.floor((now - task.created_at) / dayMs)),
+          });
+        }
+      }
+
+      if (task.created_at >= windowStart) {
+        createdInWindow++;
+        if (qBucket) qBucket.created_in_window++;
+        const idx = dateIndex.get(localDateKey(task.created_at));
+        if (idx !== undefined) dailySeries[idx].created++;
+      } else if (task.created_at >= prevStart) {
+        prevCreated++;
+      }
+
+      if (isDone && task.completed_at !== null) {
+        const doneAt = task.completed_at;
+        if (doneAt >= windowStart) {
+          completedInWindow++;
+          if (qBucket) qBucket.completed_in_window++;
+          if (hasRec) recurringCompleted++;
+          const idx = dateIndex.get(localDateKey(doneAt));
+          if (idx !== undefined) dailySeries[idx].completed++;
+          const dow = (new Date(doneAt).getDay() + 6) % 7; // Monday = 0 .. Sunday = 6
+          weekdayCompleted[dow]++;
+          if (doneAt >= task.created_at) {
+            const hrs = (doneAt - task.created_at) / 3600000;
+            allCycles.push(hrs);
+            if (qBucket) {
+              qBucket._sum += hrs;
+              qBucket._cnt++;
+            }
+          }
+          if (task.due_at !== null) {
+            onTimeTotal++;
+            if (doneAt <= task.due_at) onTimeCount++;
+          }
+        } else if (doneAt >= prevStart) {
+          prevCompleted++;
+        }
+      }
+    }
+
+    let avgCycleHours = null;
+    let medianCycleHours = null;
+    if (allCycles.length > 0) {
+      avgCycleHours = Math.round((allCycles.reduce((a, b) => a + b, 0) / allCycles.length) * 10) / 10;
+      allCycles.sort((a, b) => a - b);
+      const mid = Math.floor(allCycles.length / 2);
+      const med = allCycles.length % 2 === 1 ? allCycles[mid] : (allCycles[mid - 1] + allCycles[mid]) / 2;
+      medianCycleHours = Math.round(med * 10) / 10;
+    }
+
+    const onTimeRate =
+      onTimeTotal > 0 ? Math.round((onTimeCount / onTimeTotal) * 1000) / 1000 : null;
+
+    let bestStreak = 0;
+    let run = 0;
+    for (const day of dailySeries) {
+      if (day.completed > 0) {
+        run++;
+        if (run > bestStreak) bestStreak = run;
+      } else {
+        run = 0;
+      }
+    }
+    let currentStreak = 0;
+    let curIdx = dailySeries.length;
+    if (curIdx > 0 && dailySeries[curIdx - 1].completed === 0) curIdx--;
+    while (curIdx > 0 && dailySeries[curIdx - 1].completed > 0) {
+      currentStreak++;
+      curIdx--;
+    }
+
+    const byQuadrantOut = {};
+    for (const q of [1, 2, 3, 4]) {
+      const b = byQuad[q];
+      byQuadrantOut[q] = {
+        pending: b.pending,
+        overdue: b.overdue,
+        created_in_window: b.created_in_window,
+        completed_in_window: b.completed_in_window,
+        avg_cycle_hours: b._cnt > 0 ? Math.round((b._sum / b._cnt) * 10) / 10 : null,
+      };
+    }
+
+    staleTasks.sort(
+      (a, b) => b.age_days - a.age_days || a.task.quadrant - b.task.quadrant || a.task.id - b.task.id,
+    );
+
+    return {
+      generated_at: now,
+      window_days: windowDays,
+      stale_days: staleThreshold,
+      created_in_window: createdInWindow,
+      completed_in_window: completedInWindow,
+      net_backlog_delta: createdInWindow - completedInWindow,
+      prev_created_in_window: prevCreated,
+      prev_completed_in_window: prevCompleted,
+      avg_cycle_hours: avgCycleHours,
+      median_cycle_hours: medianCycleHours,
+      on_time_total: onTimeTotal,
+      on_time_count: onTimeCount,
+      on_time_rate: onTimeRate,
+      current_streak_days: currentStreak,
+      best_streak_days: bestStreak,
+      weekday_completed: weekdayCompleted,
+      recurring_active_count: recurringActive,
+      recurring_completed_in_window: recurringCompleted,
+      deleted_count: deletedCount,
+      by_quadrant: byQuadrantOut,
+      daily_series: dailySeries,
+      stale_tasks: staleTasks.slice(0, 20),
+    };
+  }
+
   buildContext({ includeDone = false, maxPerQuadrant = 30, recentEvents = [] } = {}) {
     const stats = this.getStats();
     const now = Date.now();
@@ -1080,12 +1409,19 @@ export class AgentTaskDb {
       tasks: buckets[q].tasks,
     }));
 
+    const learningFull = this.getLearningStats();
     return {
       generated_at: now,
       stats,
       overdue,
       quadrants,
       recent_events: recentEvents,
+      learning: {
+        total_corrections: learningFull.total_corrections,
+        accuracy_rate: learningFull.accuracy_rate,
+        importance_bias: learningFull.importance_bias,
+        urgency_bias: learningFull.urgency_bias,
+      },
     };
   }
 }

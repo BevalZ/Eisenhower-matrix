@@ -133,6 +133,62 @@ pub struct TriageSummary {
     pub total_actionable: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DailyTrend {
+    pub date: String,
+    pub created: i64,
+    pub completed: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuadrantAnalytics {
+    pub pending: i64,
+    pub overdue: i64,
+    pub created_in_window: i64,
+    pub completed_in_window: i64,
+    pub avg_cycle_hours: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StaleTaskInfo {
+    pub task: Task,
+    pub age_days: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnalyticsSummary {
+    pub generated_at: i64,
+    pub window_days: i64,
+    pub stale_days: i64,
+    pub created_in_window: i64,
+    pub completed_in_window: i64,
+    pub net_backlog_delta: i64,
+    pub prev_created_in_window: i64,
+    pub prev_completed_in_window: i64,
+    pub avg_cycle_hours: Option<f64>,
+    pub median_cycle_hours: Option<f64>,
+    pub on_time_total: i64,
+    pub on_time_count: i64,
+    pub on_time_rate: Option<f64>,
+    pub current_streak_days: i64,
+    pub best_streak_days: i64,
+    pub weekday_completed: [i64; 7],
+    pub recurring_active_count: i64,
+    pub recurring_completed_in_window: i64,
+    pub deleted_count: i64,
+    pub by_quadrant: std::collections::HashMap<i64, QuadrantAnalytics>,
+    pub daily_series: Vec<DailyTrend>,
+    pub stale_tasks: Vec<StaleTaskInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentLearningSummary {
+    pub total_corrections: i64,
+    pub accuracy_rate: f64,
+    pub importance_bias: f64,
+    pub urgency_bias: f64,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -660,6 +716,7 @@ pub struct AgentContextSnapshot {
     pub overdue: Vec<Task>,
     pub quadrants: Vec<AgentQuadrantBucket>,
     pub recent_events: Vec<AgentEvent>,
+    pub learning: AgentLearningSummary,
 }
 
 // ---- Auto-update ----

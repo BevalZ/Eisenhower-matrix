@@ -284,7 +284,7 @@ test("handleRpcMessage handles prompts/list and prompts/get", async () => {
   const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
   try {
     const list = await handleRpcMessage(client, { jsonrpc: "2.0", id: 10, method: "prompts/list" });
-    assert.equal(list.result.prompts.length, 2);
+    assert.equal(list.result.prompts.length, 4);
     const prompt = await handleRpcMessage(client, {
       jsonrpc: "2.0",
       id: 11,
@@ -1484,6 +1484,220 @@ test("AgentTaskDb filterTasks SQL pushdown, getStats SQL aggregation, buildConte
     assert.equal(aiCfg2.provider, aiCfg.provider);
   } finally {
     db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Agent v3.9 deep analytics, learning stats, rich task filters/sorting, trash restore, MCP resources & prompts", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const db = new AgentTaskDb(dbPath);
+  const now = Date.now();
+  const hourMs = 3600 * 1000;
+  const dayMs = 24 * hourMs;
+
+  let tOnTime;
+  let tLate;
+  let tStale;
+  let tSoonRec;
+  let tDeleted;
+
+  try {
+    const created = db.createTasksBatch([
+      { title: "按时上线", quadrant: 1, priority: 90, due_at: now + 2 * hourMs },
+      { title: "延迟交付", quadrant: 2, priority: 70, due_at: now - 5 * hourMs },
+      { title: "长期积压调研", quadrant: 2, priority: 50 },
+      { title: "每周例会同步", quadrant: 1, priority: 60, due_at: now + 6 * hourMs, recurrence: "weekly" },
+      { title: "误删任务", quadrant: 4, priority: 20 },
+    ]);
+    [tOnTime, tLate, tStale, tSoonRec, tDeleted] = created;
+
+    // Backdate timestamps for deterministic cycle time, streak, stale age, and period-over-period checks.
+    // tOnTime: created 4h ago, completed now (cycle=4h, on-time)
+    db.setDone(tOnTime.id, true);
+    db.conn
+      .prepare("UPDATE tasks SET created_at = ?, completed_at = ? WHERE id = ?")
+      .run(now - 4 * hourMs, now, tOnTime.id);
+
+    // tLate: created 2 days ago, completed 1 day ago (cycle=24h, late vs due_at 5h ago -> make due_at 30h ago)
+    db.setDone(tLate.id, true);
+    db.conn
+      .prepare("UPDATE tasks SET created_at = ?, completed_at = ?, due_at = ? WHERE id = ?")
+      .run(now - 2 * dayMs, now - 1 * dayMs, now - 30 * hourMs, tLate.id);
+
+    // tStale: created 10 days ago, still pending
+    db.conn
+      .prepare("UPDATE tasks SET created_at = ? WHERE id = ?")
+      .run(now - 10 * dayMs, tStale.id);
+
+    // tDeleted: soft-deleted
+    db.deleteTask(tDeleted.id);
+
+    // Insert 2 learning feedback rows: 1 exact quadrant match, 1 correction (+1 importance, -1 urgency)
+    db.conn
+      .prepare(
+        `INSERT INTO feedback (task_title, ai_importance, ai_urgency, ai_quadrant, user_importance, user_urgency, user_quadrant, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "核心架构重构", 2.0, 3.0, 3, 3.5, 2.0, 2, now - 2000,
+        "生产故障修复", 3.5, 3.5, 1, 4.0, 3.5, 1, now - 1000,
+      );
+  } finally {
+    db.close();
+  }
+
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  try {
+    // 1. MCP eisenhower_get_analytics
+    const analytics = await executeTool(client, "eisenhower_get_analytics", {
+      days: 14,
+      stale_days: 7,
+    });
+    assert.equal(analytics.window_days, 14);
+    assert.equal(analytics.stale_days, 7);
+    assert.equal(analytics.daily_series.length, 14);
+    assert.equal(analytics.completed_in_window, 2);
+    assert.equal(analytics.created_in_window, 4); // tDeleted pending excluded from created_in_window
+    assert.equal(analytics.net_backlog_delta, 2);
+    assert.equal(analytics.on_time_total, 2);
+    assert.equal(analytics.on_time_count, 1);
+    assert.equal(analytics.on_time_rate, 0.5);
+    assert.equal(analytics.avg_cycle_hours, 14); // (4 + 24) / 2 = 14.0
+    assert.equal(analytics.median_cycle_hours, 14);
+    assert.equal(analytics.current_streak_days, 2);
+    assert.equal(analytics.best_streak_days, 2);
+    assert.equal(analytics.weekday_completed.reduce((a, b) => a + b, 0), 2);
+    assert.equal(analytics.recurring_active_count, 1);
+    assert.equal(analytics.deleted_count, 1);
+    assert.equal(analytics.stale_tasks.length, 1);
+    assert.equal(analytics.stale_tasks[0].task.id, tStale.id);
+    assert.ok(analytics.stale_tasks[0].age_days >= 10);
+    assert.equal(analytics.by_quadrant[1].completed_in_window, 1);
+    assert.equal(analytics.by_quadrant[2].pending, 1);
+
+    // 2. MCP eisenhower_get_learning_stats & context.learning
+    const learning = await executeTool(client, "eisenhower_get_learning_stats", {});
+    assert.equal(learning.total_corrections, 2);
+    assert.equal(learning.accuracy_rate, 0.5);
+    assert.equal(learning.importance_bias, 1); // ((3.5-2.0)+(4.0-3.5))/2 = 1.0
+    assert.equal(learning.urgency_bias, -0.5); // ((2.0-3.0)+(3.5-3.5))/2 = -0.5
+    assert.equal(learning.recent_corrections.length, 2);
+    assert.equal(learning.recent_corrections[0].task_title, "生产故障修复");
+
+    const ctx = await executeTool(client, "eisenhower_get_context", {});
+    assert.equal(ctx.learning.total_corrections, 2);
+    assert.equal(ctx.learning.accuracy_rate, 0.5);
+    assert.equal(ctx.learning.importance_bias, 1);
+
+    // 3. Enhanced eisenhower_list_tasks filters & sorting
+    const onlyRecurring = await executeTool(client, "eisenhower_list_tasks", { recurring: true });
+    assert.deepEqual(onlyRecurring.tasks.map((t) => t.id), [tSoonRec.id]);
+
+    const dueSoon = await executeTool(client, "eisenhower_list_tasks", { due_within_hours: 12 });
+    assert.deepEqual(dueSoon.tasks.map((t) => t.id), [tSoonRec.id]);
+
+    const noDue = await executeTool(client, "eisenhower_list_tasks", { has_due: false });
+    assert.deepEqual(noDue.tasks.map((t) => t.id), [tStale.id]);
+
+    // completed_after without explicit `done` auto-queries completed tasks & sorts by completed_desc
+    const recentDone = await executeTool(client, "eisenhower_list_tasks", {
+      completed_after: now - 3 * dayMs,
+      sort: "completed_desc",
+    });
+    assert.deepEqual(recentDone.tasks.map((t) => t.id), [tOnTime.id, tLate.id]);
+
+    // sort=created_asc puts oldest stale task first
+    const oldestFirst = await executeTool(client, "eisenhower_list_tasks", { sort: "created_asc" });
+    assert.equal(oldestFirst.tasks[0].id, tStale.id);
+
+    // 4. Trash view (`deleted_only`) and `eisenhower_restore_tasks`
+    const trash = await executeTool(client, "eisenhower_list_tasks", { deleted_only: true });
+    assert.deepEqual(trash.tasks.map((t) => t.id), [tDeleted.id]);
+
+    const restored = await executeTool(client, "eisenhower_restore_tasks", { ids: [tDeleted.id] });
+    assert.equal(restored.ok, true);
+    assert.equal(restored.restored, 1);
+
+    const trashAfter = await executeTool(client, "eisenhower_list_tasks", { deleted_only: true });
+    assert.equal(trashAfter.count, 0);
+
+    // 5. MCP resources & prompts
+    const resList = await handleRpcMessage(client, { jsonrpc: "2.0", id: 201, method: "resources/list" });
+    const uris = resList.result.resources.map((r) => r.uri);
+    assert.ok(uris.includes("eisenhower://analytics"));
+    assert.ok(uris.includes("eisenhower://triage"));
+    assert.ok(uris.includes("eisenhower://learning"));
+
+    const readAnalytics = await handleRpcMessage(client, {
+      jsonrpc: "2.0",
+      id: 202,
+      method: "resources/read",
+      params: { uri: "eisenhower://analytics" },
+    });
+    assert.equal(JSON.parse(readAnalytics.result.contents[0].text).completed_in_window, 2);
+
+    const readLearning = await handleRpcMessage(client, {
+      jsonrpc: "2.0",
+      id: 203,
+      method: "resources/read",
+      params: { uri: "eisenhower://learning" },
+    });
+    assert.equal(JSON.parse(readLearning.result.contents[0].text).total_corrections, 2);
+
+    const promptAnalytics = await handleRpcMessage(client, {
+      jsonrpc: "2.0",
+      id: 204,
+      method: "prompts/get",
+      params: { name: "analytics-review", arguments: { days: "7" } },
+    });
+    assert.match(promptAnalytics.result.messages[0].content.text, /eisenhower_get_analytics\(days=7\)/);
+
+    const promptStale = await handleRpcMessage(client, {
+      jsonrpc: "2.0",
+      id: 205,
+      method: "prompts/get",
+      params: { name: "stale-cleanup", arguments: { stale_days: "14" } },
+    });
+    assert.match(promptStale.result.messages[0].content.text, /stale_days=14/);
+  } finally {
+    await client.close();
+  }
+
+  // 6. CLI parity checks: analytics, learning, list --recurring, delete + restore
+  const runCli = (args) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [path.join(REPO_ROOT, "agent/cli.mjs"), ...args], {
+        env: { ...process.env, EISENHOWER_DB_PATH: dbPath, EISENHOWER_DATA_DIR: dir },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (c) => (out += c));
+      child.stderr.on("data", (c) => (err += c));
+      child.once("exit", (code) => {
+        if (code !== 0) reject(new Error(`CLI failed (${code}): ${err}`));
+        else resolve(JSON.parse(out));
+      });
+    });
+
+  try {
+    const cliAnalytics = await runCli(["analytics", "--db", dbPath, "--days", "14", "--stale-days", "7"]);
+    assert.equal(cliAnalytics.completed_in_window, 2);
+    assert.equal(cliAnalytics.stale_tasks.length, 1);
+
+    const cliLearning = await runCli(["learning", "--db", dbPath]);
+    assert.equal(cliLearning.total_corrections, 2);
+
+    const cliRec = await runCli(["list", "--db", dbPath, "--recurring", "true"]);
+    assert.deepEqual(cliRec.tasks.map((t) => t.id), [tSoonRec.id]);
+
+    await runCli(["delete", String(tDeleted.id), "--db", dbPath]);
+    const cliTrash = await runCli(["list", "--db", dbPath, "--deleted"]);
+    assert.deepEqual(cliTrash.tasks.map((t) => t.id), [tDeleted.id]);
+
+    const cliRestore = await runCli(["restore", String(tDeleted.id), "--db", dbPath]);
+    assert.equal(cliRestore.restored, 1);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

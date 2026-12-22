@@ -486,12 +486,27 @@ impl AgentControl {
             });
         }
 
+        let learning_full = db.get_learning_stats().unwrap_or(LearningStats {
+            total_corrections: 0,
+            importance_bias: 0.0,
+            urgency_bias: 0.0,
+            accuracy_rate: 1.0,
+            recent_corrections: Vec::new(),
+        });
+        let learning = AgentLearningSummary {
+            total_corrections: learning_full.total_corrections,
+            accuracy_rate: learning_full.accuracy_rate,
+            importance_bias: learning_full.importance_bias,
+            urgency_bias: learning_full.urgency_bias,
+        };
+
         Ok(AgentContextSnapshot {
             generated_at: now,
             stats,
             overdue,
             quadrants,
             recent_events: self.recent_events(20),
+            learning,
         })
     }
 
@@ -848,6 +863,11 @@ struct ReorderApiInput {
     moves: Vec<TaskMove>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RestoreApiInput {
+    ids: Vec<i64>,
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn handle_connection(
     mut socket: tokio::net::TcpStream,
@@ -973,6 +993,26 @@ async fn dispatch_bridge(
             serde_json::to_value(triage).map_err(err_500)
         }
 
+        ("GET", "/v1/analytics") => {
+            let days = req
+                .query
+                .get("days")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(30);
+            let stale_days = req
+                .query
+                .get("stale_days")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(7);
+            let analytics = db.get_analytics(days, stale_days).map_err(err_500)?;
+            serde_json::to_value(analytics).map_err(err_500)
+        }
+
+        ("GET", "/v1/learning") => {
+            let stats = db.get_learning_stats().map_err(err_500)?;
+            serde_json::to_value(stats).map_err(err_500)
+        }
+
         ("GET", "/v1/update/check") => {
             let info = crate::updater::check_latest_and_cache(db)
                 .await
@@ -1023,7 +1063,13 @@ async fn dispatch_bridge(
         }
 
         ("GET", "/v1/tasks") => {
-            let raw_tasks = if effective_done_filter(&req.query) == Some(false) {
+            let deleted_only = parse_bool_query(&req.query, "deleted_only").unwrap_or(false);
+            let include_deleted = parse_bool_query(&req.query, "include_deleted").unwrap_or(false);
+            let raw_tasks = if deleted_only {
+                db.get_deleted_tasks().map_err(err_500)?
+            } else if include_deleted {
+                db.get_tasks_including_deleted().map_err(err_500)?
+            } else if effective_done_filter(&req.query) == Some(false) {
                 db.get_pending_tasks().map_err(err_500)?
             } else {
                 db.get_tasks().map_err(err_500)?
@@ -1061,6 +1107,20 @@ async fn dispatch_bridge(
             db.reorder_tasks(&body.moves).map_err(err_400)?;
             notify_tasks_changed();
             Ok(json!({ "ok": true, "moved": body.moves.len() }))
+        }
+
+        ("POST", "/v1/tasks/restore") => {
+            let body: RestoreApiInput =
+                serde_json::from_slice(&req.body).map_err(|e| err_400(format!("JSON 解析失败: {e}")))?;
+            if body.ids.is_empty() {
+                return Err(err_400("ids 不能为空"));
+            }
+            let restored = db.restore_tasks(&body.ids).map_err(err_400)?;
+            if restored > 0 {
+                notify_tasks_changed();
+            }
+            let tasks = db.get_tasks_by_ids(&body.ids).unwrap_or_default();
+            Ok(json!({ "ok": true, "restored": restored, "tasks": tasks }))
         }
 
         ("POST", "/v1/tasks/classify") => {
@@ -1295,10 +1355,14 @@ fn effective_done_filter(query: &HashMap<String, String>) -> Option<bool> {
         .filter(|s| !s.is_empty());
     let done_all = matches!(done_raw.as_deref(), Some("all"));
     let done = parse_bool_query(query, "done");
-    let include_done = done_all || parse_bool_query(query, "include_done").unwrap_or(false);
-    // 默认仅返回未完成项目，除非调用方显式指定 done 或 include_done=true（或 done=all）。
+    let include_done = done_all
+        || parse_bool_query(query, "include_done").unwrap_or(false)
+        || parse_bool_query(query, "deleted_only").unwrap_or(false);
+    let has_completed_range = query.contains_key("completed_after") || query.contains_key("completed_before");
+    // 默认仅返回未完成项目；若按完成时间区间查询且未显式指定 done，则默认查已完成项。
     match done {
         Some(d) => Some(d),
+        None if has_completed_range => Some(true),
         None if include_done => None,
         None => Some(false),
     }
@@ -1308,6 +1372,22 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
     let quadrant = query.get("quadrant").and_then(|v| v.parse::<i64>().ok());
     let effective_done = effective_done_filter(query);
     let overdue_only = parse_bool_query(query, "overdue").unwrap_or(false);
+    let has_due = parse_bool_query(query, "has_due");
+    let recurring = parse_bool_query(query, "recurring");
+    let due_after = query.get("due_after").and_then(|v| v.parse::<i64>().ok());
+    let due_before = query.get("due_before").and_then(|v| v.parse::<i64>().ok());
+    let due_within_hours = query
+        .get("due_within_hours")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let created_after = query.get("created_after").and_then(|v| v.parse::<i64>().ok());
+    let created_before = query.get("created_before").and_then(|v| v.parse::<i64>().ok());
+    let completed_after = query.get("completed_after").and_then(|v| v.parse::<i64>().ok());
+    let completed_before = query.get("completed_before").and_then(|v| v.parse::<i64>().ok());
+    let sort = query
+        .get("sort")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
     let keyword = query
         .get("q")
         .map(|s| s.trim().to_lowercase())
@@ -1322,6 +1402,7 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0);
     let now = Utc::now().timestamp_millis();
+    let due_within_cutoff = due_within_hours.map(|h| now + (h * 3_600_000.0) as i64);
 
     let mut out: Vec<Task> = tasks
         .into_iter()
@@ -1339,6 +1420,52 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
             if overdue_only && (t.done || !t.due_at.is_some_and(|due| due < now)) {
                 return false;
             }
+            if let Some(want_due) = has_due {
+                if t.due_at.is_some() != want_due {
+                    return false;
+                }
+            }
+            if let Some(want_rec) = recurring {
+                let is_rec = t.recurrence.as_deref().is_some_and(|r| !r.is_empty());
+                if is_rec != want_rec {
+                    return false;
+                }
+            }
+            if let Some(after) = due_after {
+                if !t.due_at.is_some_and(|due| due >= after) {
+                    return false;
+                }
+            }
+            if let Some(before) = due_before {
+                if !t.due_at.is_some_and(|due| due <= before) {
+                    return false;
+                }
+            }
+            if let Some(cutoff) = due_within_cutoff {
+                if t.done || !t.due_at.is_some_and(|due| due <= cutoff) {
+                    return false;
+                }
+            }
+            if let Some(after) = created_after {
+                if t.created_at < after {
+                    return false;
+                }
+            }
+            if let Some(before) = created_before {
+                if t.created_at > before {
+                    return false;
+                }
+            }
+            if let Some(after) = completed_after {
+                if !t.completed_at.is_some_and(|c| c >= after) {
+                    return false;
+                }
+            }
+            if let Some(before) = completed_before {
+                if !t.completed_at.is_some_and(|c| c <= before) {
+                    return false;
+                }
+            }
             if let Some(ref list) = ids {
                 if !list.contains(&t.id) {
                     return false;
@@ -1353,6 +1480,23 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
             true
         })
         .collect();
+
+    match sort.as_str() {
+        "due_asc" => out.sort_by(|a, b| {
+            let a_key = a.due_at.unwrap_or(i64::MAX);
+            let b_key = b.due_at.unwrap_or(i64::MAX);
+            a_key.cmp(&b_key).then_with(|| b.priority.total_cmp(&a.priority))
+        }),
+        "created_desc" => out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id))),
+        "created_asc" | "oldest" => out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))),
+        "completed_desc" => out.sort_by(|a, b| {
+            let a_key = a.completed_at.unwrap_or(0);
+            let b_key = b.completed_at.unwrap_or(0);
+            b_key.cmp(&a_key).then_with(|| b.id.cmp(&a.id))
+        }),
+        _ => {}
+    }
+
     if let Some(limit) = limit {
         out.truncate(limit);
     }

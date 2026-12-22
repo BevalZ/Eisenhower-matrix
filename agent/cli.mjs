@@ -78,14 +78,17 @@ function printHelp() {
   node agent/cli.mjs <command> [options]
 
 命令:
-  context                     输出给 Agent 消费的结构化四象限上下文（JSON）
+  context                     输出给 Agent 消费的结构化四象限上下文（JSON，含学习画像摘要）
   triage                      输出「今日聚焦」摘要（逾期、今日截止、建议升级象限与 Q1 Top 5）
-  list                        查询任务（默认仅输出未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --q 关键词 --limit N）
+  list                        查询任务（默认仅未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --has-due true|false --recurring true|false --due-within-hours N --due-after/--due-before/--created-after/--created-before/--completed-after/--completed-before <ISO|ms> --deleted --include-deleted --sort priority|due_asc|created_desc|created_asc|completed_desc --q 关键词 --limit N）
   add <title>                 创建任务（--quadrant 1..4 --priority 0..100 --desc "..." --due today|tomorrow|ISO|ms --recurrence daily|weekly|monthly|every:N）
   update <id>                 更新任务（--title --desc --quadrant --priority --due --recurrence daily|weekly|monthly|every:N|none --done true|false）
   toggle <id>                 切换任务完成状态
-  delete <id>                 删除任务
-  stats                       查看统计摘要
+  delete <id>                 删除任务（软删除）
+  restore <id...>             从回收站恢复一个或多个软删除任务
+  stats                       查看基础统计摘要
+  analytics                   深度多维度效率分析（--days 30 --stale-days 7）
+  learning                    查看用户四象限分类纠偏学习画像
   popup                       弹出迷你交互小窗口（--mode board|focus|pick|review --title --message --quadrant --proposals <json> --wait --timeout <ms> --no-browser）
   events                      拉取用户在小窗口发送给 Agent 的事件（--since <seq>）
   ai-config                   查看或配置决策模型（--provider openai|anthropic|jevai --base-url <url> --host <h> --port <p> --model <m> --capabilities "..." --api-key <k> --clear-key --test）
@@ -256,13 +259,39 @@ async function main() {
       }
       case "list": {
         const qs = new URLSearchParams();
-        for (const key of ["quadrant", "done", "overdue", "q", "ids", "limit"]) {
+        for (const key of ["quadrant", "done", "overdue", "q", "ids", "limit", "recurring", "sort"]) {
           if (flags[key] !== undefined) qs.set(key, String(flags[key]));
         }
+        const flagMap = [
+          ["has-due", "has_due"],
+          ["due-within-hours", "due_within_hours"],
+          ["deleted", "deleted_only"],
+          ["deleted-only", "deleted_only"],
+          ["include-deleted", "include_deleted"],
+        ];
+        for (const [cliKey, apiKey] of flagMap) {
+          if (flags[cliKey] !== undefined) qs.set(apiKey, String(flags[cliKey]));
+        }
+        const timeFlags = [
+          ["due-after", "due_after"],
+          ["due-before", "due_before"],
+          ["created-after", "created_after"],
+          ["created-before", "created_before"],
+          ["completed-after", "completed_after"],
+          ["completed-before", "completed_before"],
+        ];
+        for (const [cliKey, apiKey] of timeFlags) {
+          if (flags[cliKey] !== undefined) {
+            const ts = parseDue(flags[cliKey]);
+            if (ts !== null && ts !== undefined) qs.set(apiKey, String(ts));
+          }
+        }
+        const hasCompletedRange = qs.has("completed_after") || qs.has("completed_before");
+        const wantsDeleted = qs.get("deleted_only") === "true" || qs.get("deleted_only") === "1";
         const includeDone = Boolean(flags["include-done"] || flags.includeDone || flags.all);
         if (includeDone && flags.done === undefined) {
           qs.set("include_done", "true");
-        } else if (flags.done === undefined) {
+        } else if (flags.done === undefined && !hasCompletedRange && !wantsDeleted) {
           qs.set("done", "false");
         }
         const suffix = qs.toString() ? `?${qs}` : "";
@@ -311,8 +340,30 @@ async function main() {
         result = await client.call(`/v1/tasks/${id}`, { method: "DELETE" });
         break;
       }
+      case "restore": {
+        const ids = positionals
+          .slice(1)
+          .flatMap((s) => String(s).split(","))
+          .map((s) => Number(s.trim()))
+          .filter((n) => Number.isInteger(n));
+        if (!ids.length) throw new Error("请提供至少一个有效的任务 ID，例如: restore 12 15");
+        result = await client.call("/v1/tasks/restore", { method: "POST", body: { ids } });
+        break;
+      }
       case "stats": {
         result = await client.call("/v1/stats");
+        break;
+      }
+      case "analytics": {
+        const qs = new URLSearchParams();
+        if (flags.days !== undefined) qs.set("days", String(flags.days));
+        if (flags["stale-days"] !== undefined) qs.set("stale_days", String(flags["stale-days"]));
+        const suffix = qs.toString() ? `?${qs}` : "";
+        result = await client.call(`/v1/analytics${suffix}`);
+        break;
+      }
+      case "learning": {
+        result = await client.call("/v1/learning");
         break;
       }
       case "popup": {

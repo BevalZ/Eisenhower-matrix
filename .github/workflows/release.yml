@@ -24,22 +24,21 @@ on:
 
 env:
   RELEASE_BODY: |
-    ## 本次更新（v3.8.0）
+    ## 本次更新（v3.9.0）
 
-    本次版本聚焦**做减法与日常无感体验**，让四象限看板回归最顺手、零干扰的日常使用状态：
+    本次版本保持前端四象限零增重，专注升级 **Agent 数据供给、深度多维统计分析与 MCP / CLI 协同能力**（桌面端 Rust Bridge 与 Node Standalone 100% 对等）：
 
-    - **象限原地无感写任务**：
-      - 点击任意象限空白处、象限右上角极简 `+`，或在看板直接按 `1`–`4`，即可在象限顶部原地展开单行透明输入框，回车直接落卡并保持焦点连录，按 `Esc` 或失焦为空自动隐退
-      - 静默支持自然语言截止时间（如 `明天 18:00`、`下周五`）与周期重复（`每天`/`每周`/`每月`/`每N天`）；仅在拿不准象限时才按需点开 AI 帮分向导
-    - **任务卡片视觉减法**：
-      - 移除每张卡片底部与所在象限重复的象限大标签和常驻优先级数字，普通卡片仅保留复选框与标题（有截止/重复时才展示紧凑提示），单屏清晰承载更多待办
-    - **已完成任务安静折叠**：
-      - 勾选完成的任务自动退居象限底部极轻的 `已完成 N ▸` 折叠抽屉（悬停/展开可一键反勾选恢复或清除），四象限主视野始终只聚焦当下未完成事项；搜索过滤时仍自动展开匹配项
-    - **顶栏瘦身与按需显隐**：
-      - 移除顶栏常驻的重复速记入口与「清除已完成」按钮；「聚焦」入口改为仅在存在逾期或 48 小时内临期任务时才浮现计数胶囊，平时完全隐身
-      - 新增极简键盘流：看板空白处按 `1`–`4` 直接在对应象限原地写任务，按 `/` 直接搜索
-    - **首屏进一步减重**：
-      - 将原地输入、已完成抽屉、非首屏变更操作与 Toast 容器按需懒加载，首屏 JS / CSS 体积较 `v3.7.0` 进一步下降
+    - **深度多维效率统计（`GET /v1/analytics` / MCP `eisenhower_get_analytics` / CLI `analytics`）**：
+      - 支持自定义统计窗口（`days=1..365`，默认 30 天）与积压判定阈值（`stale_days`，默认 7 天）
+      - 一次返回新增/完成/净积压变化及上一周期环比、完整逐日新增与完成序列（`daily_series`）、周期耗时均值/中位数及各象限平均耗时、按时完成率（`on_time_rate`）、当前与最长连续完成天数（`streak`）、周一至周日高产分布（`weekday_completed`）、周期性任务活跃/完成数、长期积压任务 Top 20（`stale_tasks`）与回收站计数
+    - **用户分类学习画像全面开放（`GET /v1/learning` / MCP `eisenhower_get_learning_stats` / CLI `learning`）**：
+      - 完整暴露历史纠偏次数、AI 命中率、重要性/紧急性偏差及最近 10 条纠偏明细，并在 `GET /v1/context` 中内嵌精简 `learning` 摘要，让 Agent 自动贴合你的个人优先级标准
+    - **多维任务切片查询与排序（`GET /v1/tasks` / MCP `eisenhower_list_tasks` / CLI `list`）**：
+      - 新增 `has_due`、`recurring`、`due_within_hours`、`due_after` / `due_before`、`created_after` / `created_before`、`completed_after` / `completed_before`（按完成区间复盘时自动查已完成项）、`deleted_only` / `include_deleted` 以及排序 `sort`（`priority` / `due_asc` / `created_desc` / `created_asc` / `completed_desc`）
+    - **回收站查询与一键恢复（`POST /v1/tasks/restore` / MCP `eisenhower_restore_tasks` / CLI `restore`）**：
+      - Agent 可查看软删除回收站并在误删时批量恢复任务，桌面端即时同步刷新
+    - **更丰富的 MCP Resources、Prompts 与 Skill 协同**：
+      - 新增 `eisenhower://analytics`、`eisenhower://triage`、`eisenhower://learning` 三个只读资源与 `analytics-review`（效率复盘）、`stale-cleanup`（积压断舍离）两个内置 Prompt，并全面更新 `agent/skill/SKILL.md`
 
     数据结构与同步协议完全向后兼容，可从 3.x 任意版本平滑升级。
 
