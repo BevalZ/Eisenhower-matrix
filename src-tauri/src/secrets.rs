@@ -7,6 +7,10 @@
 //! A non-secret `<name>_set` flag records whether a value exists, so showing the
 //! settings page never touches the credential store (no macOS keychain prompt).
 
+use std::collections::HashMap;
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
+use std::sync::{OnceLock, RwLock};
+
 use crate::db::Db;
 
 #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
@@ -20,6 +24,31 @@ pub const ANTHROPIC_API_KEY: &str = "anthropic_api_key";
 const PLAINTEXT_FLAG: &str = "secrets_plaintext";
 
 const ALL: [&str; 4] = [API_KEY, WEBDAV_PASSWORD, OPENAI_API_KEY, ANTHROPIC_API_KEY];
+
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
+static KEYRING_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
+
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
+fn keyring_cache() -> &'static RwLock<HashMap<String, Option<String>>> {
+    KEYRING_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
+fn cache_set(name: &str, value: Option<String>) {
+    if let Ok(mut guard) = keyring_cache().write() {
+        guard.insert(name.to_string(), value);
+    }
+}
+
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
+fn cache_invalidate(name: &str) {
+    if let Ok(mut guard) = keyring_cache().write() {
+        guard.remove(name);
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn cache_invalidate(_name: &str) {}
 
 /// Android and iOS builds ship without a credential-store backend, so `keyring` is only a
 /// dependency on desktop and these two helpers are the only place that knows about it.
@@ -39,14 +68,30 @@ fn keyring_store(name: &str, value: &str) -> bool {
     }
     // 写入后立刻回读校验，确认系统凭据库真正持久化并可读回，
     // 防止升级/无持久化 Secret Service/签名变化场景下误删 SQLite 中已保存的 key。
-    matches!(e.get_password(), Ok(read_back) if read_back == value)
+    if matches!(e.get_password(), Ok(read_back) if read_back == value) {
+        cache_set(name, Some(value.to_string()));
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 fn keyring_load(name: &str) -> Result<Option<String>, String> {
+    if let Ok(guard) = keyring_cache().read() {
+        if let Some(cached) = guard.get(name) {
+            return Ok(cached.clone());
+        }
+    }
     match entry(name).and_then(|e| e.get_password()) {
-        Ok(value) => Ok(Some(value)),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Ok(value) => {
+            cache_set(name, Some(value.clone()));
+            Ok(Some(value))
+        }
+        Err(keyring::Error::NoEntry) => {
+            cache_set(name, None);
+            Ok(None)
+        }
         Err(err) => Err(format!("读取系统凭据失败：{err}")),
     }
 }
@@ -67,6 +112,7 @@ fn keyring_delete(name: &str) {
     if let Ok(e) = entry(name) {
         let _ = e.delete_credential();
     }
+    cache_invalidate(name);
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
@@ -94,6 +140,7 @@ pub fn set(db: &Db, name: &str, value: &str) -> Result<(), String> {
         db.delete_setting(name)?;
         refresh_plaintext_flag(db);
     } else {
+        cache_invalidate(name);
         // Keep working without a credential store rather than losing the value; the flag
         // below is what tells the user the value is not protected by the OS.
         db.set_setting(name, value)?;
@@ -117,9 +164,14 @@ pub fn is_set(db: &Db, name: &str) -> Result<bool, String> {
         || db.get_setting(name)?.is_some_and(|v| !v.is_empty()))
 }
 
+pub fn is_set_from_map(map: &HashMap<String, String>, name: &str) -> bool {
+    map.get(&flag(name)).map(String::as_str) == Some("1")
+        || map.get(name).is_some_and(|v| !v.is_empty())
+}
+
 /// Whether any secret is currently stored in the database in cleartext.
-pub fn stored_in_plaintext(db: &Db) -> Result<bool, String> {
-    Ok(db.get_setting(PLAINTEXT_FLAG)?.as_deref() == Some("1"))
+pub fn stored_in_plaintext_from_map(map: &HashMap<String, String>) -> bool {
+    map.get(PLAINTEXT_FLAG).map(String::as_str) == Some("1")
 }
 
 /// provider 对应的凭据名。
@@ -266,5 +318,24 @@ mod tests {
         );
         // 老版本仅有 api_key 时，快照也应识别为 jevai
         assert_eq!(legacy_db.ai_config_snapshot().unwrap().0, "jevai");
+    }
+
+    #[test]
+    fn map_helpers_match_db_queries() {
+        let db = Db::open_in_memory().unwrap();
+        let empty = db.get_all_settings().unwrap();
+        assert!(!is_set_from_map(&empty, OPENAI_API_KEY));
+        assert!(!stored_in_plaintext_from_map(&empty));
+
+        set(&db, OPENAI_API_KEY, "sk-test-123").unwrap();
+        let map = db.get_all_settings().unwrap();
+        assert!(is_set_from_map(&map, OPENAI_API_KEY));
+        assert!(!is_set_from_map(&map, ANTHROPIC_API_KEY));
+        assert!(stored_in_plaintext_from_map(&map));
+
+        clear(&db, OPENAI_API_KEY).unwrap();
+        let after = db.get_all_settings().unwrap();
+        assert!(!is_set_from_map(&after, OPENAI_API_KEY));
+        assert!(!stored_in_plaintext_from_map(&after));
     }
 }

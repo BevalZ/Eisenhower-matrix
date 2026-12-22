@@ -71,14 +71,33 @@ it("folds a one-row delta into a 10,000-task board without touching the rest", (
   // A real edit: one object is written, the array changes, and the board keeps its identity
   // for the other 9,999 cards.
   const before = grouped.value[1];
+  const index = new Map(tasks.value.map((t) => [t.id, t]));
   tasks.value = applyTaskDelta(tasks.value, {
     generation: 1, watermark: 200, full: false,
     tasks: [{ ...edited, title: "edited" }], removed: [],
-  });
+  }, index);
   expect(tasks.value).toHaveLength(10_000);
   expect(edited.title).toBe("edited");
   expect(grouped.value[1].filter((t) => t.id !== edited.id).every((t) => before.includes(t))).toBe(true);
   console.info("10,000-task incremental refresh:", { noOpMsFor50Deltas: noOpMs, changedObjects: 1 });
+});
+
+it("retains untouched quadrant array identities when only one quadrant changes", async () => {
+  const store = (await import("./composables/useTasks")).useTasks();
+  store.tasks.value = [
+    ...fixture(100).map((t) => ({ ...t, quadrant: 1 as const })),
+    ...fixture(100).map((t, i) => ({ ...t, id: 1000 + i, quadrant: 2 as const })),
+    ...fixture(100).map((t, i) => ({ ...t, id: 2000 + i, quadrant: 3 as const })),
+    ...fixture(100).map((t, i) => ({ ...t, id: 3000 + i, quadrant: 4 as const })),
+  ];
+  const q2Before = store.tasksByQuadrant(2);
+  const q3Before = store.tasksByQuadrant(3);
+  const q4Before = store.tasksByQuadrant(4);
+  store.tasks.value = [...store.tasks.value, { ...fixture(1)[0], id: 9999, quadrant: 1 }];
+  expect(store.tasksByQuadrant(1)).toHaveLength(101);
+  expect(store.tasksByQuadrant(2)).toBe(q2Before);
+  expect(store.tasksByQuadrant(3)).toBe(q3Before);
+  expect(store.tasksByQuadrant(4)).toBe(q4Before);
 });
 
 it("bounds geometry reads independently of total DOM size", () => {

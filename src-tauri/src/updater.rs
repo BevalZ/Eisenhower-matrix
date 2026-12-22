@@ -134,14 +134,11 @@ pub async fn check_latest_and_cache(db: &Db) -> Result<UpdateInfo, String> {
 }
 
 async fn fallback_via_release_redirect(current: &str) -> Result<UpdateInfo, String> {
-    let no_redirect = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(CHECK_TIMEOUT)
-        .build()
-        .map_err(|e| format!("无法初始化网络客户端：{e}"))?;
+    let no_redirect = crate::http::client_no_redirect()?;
 
     let resp = no_redirect
         .get(RELEASE_PAGE_URL)
+        .timeout(CHECK_TIMEOUT)
         .header("User-Agent", format!("Eisenhower-Matrix/{current}"))
         .send()
         .await

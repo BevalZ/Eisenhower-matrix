@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, TransitionGroup } from "vue";
 import TaskCard from "./TaskCard.vue";
 import { QUADRANT_META, type Quadrant, type Task } from "../types";
 import {
@@ -35,7 +35,7 @@ const emit = defineEmits<{
   nudge: [task: Task, delta: -1 | 1];
   edit: [task: Task];
   "body-click": [e: MouseEvent];
-  ready: [handle: ColumnHandle | null];
+  ready: [quadrant: Quadrant, handle: ColumnHandle | null];
 }>();
 
 const body = ref<HTMLElement | null>(null);
@@ -101,7 +101,7 @@ function onScroll() {
 
 let measureFrame = 0;
 function scheduleMeasure() {
-  if (measureFrame) return;
+  if (!windowed.value || measureFrame) return;
   measureFrame = requestAnimationFrame(() => {
     measureFrame = 0;
     measure();
@@ -111,7 +111,12 @@ function scheduleMeasure() {
 /** Read back the height of every mounted card; the two spacers stand in for the rest. */
 function measure() {
   const el = body.value;
-  if (!el) return;
+  if (!el || !windowed.value) return;
+  const hasDescById = new Map<number, boolean>();
+  for (let i = windowStart.value; i < windowEnd.value; i++) {
+    const task = props.rows[i];
+    if (task) hasDescById.set(task.id, Boolean(task.description));
+  }
   let plain = 0;
   let plainCount = 0;
   let described = 0;
@@ -124,7 +129,7 @@ function measure() {
       heights.set(id, height);
       changed = true;
     }
-    if (node.querySelector(".desc")) {
+    if (hasDescById.get(id)) {
       described += height;
       describedCount++;
     } else {
@@ -201,6 +206,7 @@ onMounted(() => {
     const next = el.clientHeight;
     if (next === viewport.value) return;
     viewport.value = next;
+    if (!windowed.value) return;
     // A width change reflows every card, so the measured heights have to be refreshed.
     heights.clear();
     version.value++;
@@ -208,14 +214,14 @@ onMounted(() => {
   });
   observer.observe(el);
   scheduleMeasure();
-  emit("ready", handle());
+  emit("ready", props.quadrant, handle());
 });
 onUpdated(scheduleMeasure);
 onBeforeUnmount(() => {
   observer?.disconnect();
   if (scrollFrame) cancelAnimationFrame(scrollFrame);
   if (measureFrame) cancelAnimationFrame(measureFrame);
-  emit("ready", null);
+  emit("ready", props.quadrant, null);
 });
 </script>
 
@@ -227,7 +233,12 @@ onBeforeUnmount(() => {
     @click="emit('body-click', $event)"
     @scroll="onScroll"
   >
-    <TransitionGroup tag="div" name="card" :css="false" class="q-list" role="list">
+    <component
+      :is="windowed ? 'div' : TransitionGroup"
+      v-bind="windowed ? undefined : { tag: 'div', name: 'card', css: false }"
+      class="q-list"
+      role="list"
+    >
       <div v-if="topPad" key="top-pad" class="v-pad" :style="{ height: topPad + 'px' }" aria-hidden="true"></div>
       <template v-for="row in items" :key="row.key">
         <div
@@ -256,7 +267,7 @@ onBeforeUnmount(() => {
         :style="{ height: bottomPad + 'px' }"
         aria-hidden="true"
       ></div>
-    </TransitionGroup>
+    </component>
     <div v-if="!rows.length" class="empty">
       <svg width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.2">
         <rect x="4" y="4" width="20" height="20" rx="3" stroke-dasharray="3 3"/>

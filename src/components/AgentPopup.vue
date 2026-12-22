@@ -9,6 +9,8 @@ import {
 } from "../agentBridge";
 import { dueLabel, dueState } from "../due";
 import { compareTasks } from "../ordering";
+import { createRefreshQueue } from "../refreshQueue";
+import { reconcileTasks } from "../taskSnapshot";
 import {
   QUADRANT_META,
   type AgentPopupMode,
@@ -26,6 +28,7 @@ const transport: AgentPopupTransport = resolvePopupTransport();
 
 const tasks = ref<Task[]>([]);
 const loading = ref(true);
+const clockNow = ref(Date.now());
 const payload = ref<AgentPopupPayload>(normalizePopupPayload(null));
 const activeTab = ref<"review" | "board" | "pick">("board");
 const boardLayout = ref<"list" | "grid">("list");
@@ -71,19 +74,17 @@ const filteredTasks = computed(() =>
 
 const groupedByQuadrant = computed<Record<Quadrant, Task[]>>(() => {
   const map: Record<Quadrant, Task[]> = { 1: [], 2: [], 3: [], 4: [] };
+  const kw = searchQuery.value.trim().toLowerCase();
   for (const task of sortedTasks.value) {
     if (!showDone.value && task.done) continue;
-    if (searchQuery.value.trim()) {
-      const kw = searchQuery.value.trim().toLowerCase();
-      if (!`${task.title} ${task.description}`.toLowerCase().includes(kw)) continue;
-    }
+    if (kw && !`${task.title} ${task.description}`.toLowerCase().includes(kw)) continue;
     map[task.quadrant].push(task);
   }
   return map;
 });
 
 const counts = computed(() => {
-  const now = Date.now();
+  const now = clockNow.value;
   let pending = 0;
   let overdue = 0;
   const byQ: Record<Quadrant, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
@@ -128,9 +129,16 @@ function applyPayload(next: AgentPopupPayload) {
   document.title = next.title || "四象限 · Agent 迷你窗";
 }
 
+const taskRefresh = createRefreshQueue(
+  () => transport.getTasks(),
+  (incoming) => {
+    tasks.value = reconcileTasks(tasks.value, incoming);
+  },
+);
+
 async function refreshTasks() {
   try {
-    tasks.value = await transport.getTasks();
+    await taskRefresh.request();
   } catch (err) {
     errorMsg.value = `加载任务失败：${err instanceof Error ? err.message : String(err)}`;
   } finally {
@@ -143,7 +151,6 @@ async function toggleDone(task: Task) {
   task.done = !prev;
   try {
     await transport.toggleTaskDone(task.id);
-    await refreshTasks();
   } catch (err) {
     task.done = prev;
     errorMsg.value = `切换失败：${err instanceof Error ? err.message : String(err)}`;
@@ -156,7 +163,6 @@ async function moveQuadrant(task: Task, target: Quadrant) {
   task.quadrant = target;
   try {
     await transport.moveTaskQuadrant(task, target);
-    await refreshTasks();
   } catch (err) {
     task.quadrant = prev;
     errorMsg.value = `移动失败：${err instanceof Error ? err.message : String(err)}`;
@@ -306,22 +312,51 @@ function onNoteKeydown(e: KeyboardEvent) {
 }
 
 let unsubscribe: (() => void) | null = null;
+let clockTimer: ReturnType<typeof setInterval> | undefined;
+let deferredHiddenRefresh = false;
+
+function onVisibilityChange() {
+  if (document.hidden) {
+    clearInterval(clockTimer);
+    clockTimer = undefined;
+    return;
+  }
+  clockNow.value = Date.now();
+  if (!clockTimer) {
+    clockTimer = setInterval(() => { clockNow.value = Date.now(); }, 60_000);
+  }
+  if (deferredHiddenRefresh) {
+    deferredHiddenRefresh = false;
+    void refreshTasks();
+  }
+}
 
 onMounted(async () => {
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  onVisibilityChange();
   const [stateRes] = await Promise.allSettled([transport.getPopupState(), refreshTasks()]);
   if (stateRes.status === "fulfilled") {
     applyPayload(stateRes.value);
   }
   unsubscribe = transport.subscribe({
-    onTasksChanged: () => void refreshTasks(),
+    onTasksChanged: () => {
+      if (document.hidden) {
+        deferredHiddenRefresh = true;
+        return;
+      }
+      void refreshTasks();
+    },
     onPayload: (next) => {
       applyPayload(next);
+      deferredHiddenRefresh = false;
       void refreshTasks();
     },
   });
 });
 
 onUnmounted(() => {
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+  clearInterval(clockTimer);
   unsubscribe?.();
 });
 </script>
@@ -635,9 +670,9 @@ onUnmounted(() => {
                 <span
                   v-if="task.due_at !== null"
                   class="due-tag"
-                  :class="task.done ? 'later' : dueState(task.due_at, Date.now())"
+                  :class="task.done ? 'later' : dueState(task.due_at, clockNow)"
                 >
-                  {{ dueLabel(task.due_at, Date.now()) }}
+                  {{ dueLabel(task.due_at, clockNow) }}
                 </span>
               </div>
             </div>

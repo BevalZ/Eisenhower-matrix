@@ -4,6 +4,8 @@ import type { Quadrant, Task } from "../types";
 import { QUADRANT_META } from "../types";
 import { dueLabel, dueState, urgentTarget } from "../due";
 
+const dateTimeFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+
 const props = defineProps<{ task: Task; ghost?: boolean; now?: number; enter?: boolean }>();
 const emit = defineEmits<{
   toggle: [id: number];
@@ -19,6 +21,9 @@ function onDblClick(e: MouseEvent) {
 }
 
 const meta = computed(() => QUADRANT_META[props.task.quadrant]);
+const dueTitle = computed(() =>
+  props.task.due_at == null ? "" : dateTimeFmt.format(props.task.due_at),
+);
 const due = computed(() => {
   const at = props.task.due_at;
   if (at == null || props.now == null) return null;
@@ -134,7 +139,7 @@ function onKeyDown(e: KeyboardEvent) {
         <span class="tag">
           <span class="dot"></span>{{ meta.name }}
         </span>
-        <span v-if="due" class="due" :class="due.state" :title="new Date(task.due_at!).toLocaleString()">⏰ {{ due.label }}</span>
+        <span v-if="due" class="due" :class="due.state" :title="dueTitle">⏰ {{ due.label }}</span>
         <button
           v-if="due?.target"
           class="due-move"

@@ -52,14 +52,20 @@ export function useBoardDrag(opts: Options) {
 
   const zones = new Map<Quadrant, HTMLElement>();
   const bodies = new Map<Quadrant, HTMLElement>();
-  // Stable during a drag: do not allocate a filtered task list on every pointer frame.
+  // Stable during a drag: only the dragged card's source quadrant needs filtering.
   const dropLists = computed(() => {
-    const id = dragging.value?.id;
+    const drag = dragging.value;
     return Object.fromEntries(([1, 2, 3, 4] as Quadrant[]).map((q) =>
-      [q, id == null ? opts.list(q) : opts.list(q).filter((task) => task.id !== id)],
+      [q, drag && drag.quadrant === q ? opts.list(q).filter((task) => task.id !== drag.id) : opts.list(q)],
     )) as Record<Quadrant, Task[]>;
   });
   const cardNodes = new Map<Quadrant, NodeListOf<HTMLElement>>();
+  let cachedZoneRects: ZoneRect[] | null = null;
+  const cachedBodyRects = new Map<Quadrant, DOMRect>();
+  function clearRectCache() {
+    cachedZoneRects = null;
+    cachedBodyRects.clear();
+  }
 
   let pointerId = -1;
   let pointerType = "mouse";
@@ -187,8 +193,10 @@ export function useBoardDrag(opts: Options) {
     } catch {
       /* the pointer may already be gone */
     }
+    clearRectCache();
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("resize", clearRectCache);
   }
 
   function schedule() {
@@ -219,10 +227,22 @@ export function useBoardDrag(opts: Options) {
   }
 
   function zoneRects(): ZoneRect[] {
-    return [...zones].map(([q, el]) => {
-      const r = el.getBoundingClientRect();
-      return { q, left: r.left, top: r.top, right: r.right, bottom: r.bottom };
-    });
+    if (!cachedZoneRects) {
+      cachedZoneRects = [...zones].map(([q, el]) => {
+        const r = el.getBoundingClientRect();
+        return { q, left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+      });
+    }
+    return cachedZoneRects;
+  }
+
+  function bodyRect(q: Quadrant, body: HTMLElement): DOMRect {
+    let r = cachedBodyRects.get(q);
+    if (!r) {
+      r = body.getBoundingClientRect();
+      cachedBodyRects.set(q, r);
+    }
+    return r;
   }
 
   function slotIndex(q: Quadrant, task: Task): number {
@@ -234,7 +254,7 @@ export function useBoardDrag(opts: Options) {
     const body = bodies.get(q);
     if (!body) return clampIndex(list, task.done, list.length);
     // offsetTop ignores the FLIP transforms of cards that are still animating.
-    const top = body.getBoundingClientRect().top + body.clientTop - body.scrollTop;
+    const top = bodyRect(q, body).top + body.clientTop - body.scrollTop;
     let cards = cardNodes.get(q);
     if (!cards) {
       cards = body.querySelectorAll<HTMLElement>("[data-task-id]");
@@ -247,7 +267,7 @@ export function useBoardDrag(opts: Options) {
   function autoScroll(q: Quadrant): boolean {
     const body = bodies.get(q);
     if (!body) return false;
-    const r = body.getBoundingClientRect();
+    const r = bodyRect(q, body);
     const speed = edgeScrollSpeed(y, r.top, r.bottom);
     if (!speed) return false;
     const before = body.scrollTop;
@@ -278,7 +298,7 @@ export function useBoardDrag(opts: Options) {
     const target = slot.value;
     const moves =
       target && !sameSlot(target, origin)
-        ? planDrop(task, target.q, opts.list(target.q).filter((t) => t.id !== task.id), target.index)
+        ? planDrop(task, target.q, dropLists.value[target.q], target.index)
         : [];
     if (!moves.length) {
       await cancel();
@@ -329,6 +349,8 @@ export function useBoardDrag(opts: Options) {
     clearHold();
     window.removeEventListener("keydown", onKeyDown, true);
     window.removeEventListener("blur", onBlur);
+    window.removeEventListener("resize", clearRectCache);
+    clearRectCache();
     document.documentElement.classList.remove("board-dragging");
     try {
       if (pointerId >= 0) document.documentElement.releasePointerCapture(pointerId);
@@ -388,8 +410,8 @@ export function useBoardDrag(opts: Options) {
     if (el) placeGhost();
   }, { flush: "post" });
 
-  // DOM order changes only after a list/slot update, not after every pointer movement.
-  watch([dropLists, slot], () => cardNodes.clear(), { flush: "post" });
+  // Card elements change only when dropLists changes; moving the placeholder slot keeps the same cards.
+  watch(dropLists, () => cardNodes.clear(), { flush: "post" });
 
   onBeforeUnmount(() => {
     if (dragging.value) finish(Promise.resolve());

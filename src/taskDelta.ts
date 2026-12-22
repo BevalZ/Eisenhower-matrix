@@ -30,9 +30,27 @@ export interface TaskCursor {
  * really changed re-render, and the current array is handed back untouched when nothing moved
  * at all — the same guarantee the full-snapshot reconciliation gives, without re-sorting.
  */
-export function applyTaskDelta(current: Task[], delta: TaskDelta): Task[] {
+export function applyTaskDelta(
+  current: Task[],
+  delta: TaskDelta,
+  existingIndex?: ReadonlyMap<number, Task>,
+): Task[] {
   if (delta.full) return reconcileTasks(current, delta.tasks);
   if (!delta.tasks.length && !delta.removed.length) return current;
+
+  // Fast path when a caller supplies its ID index and nothing is added or removed:
+  // avoid allocating an O(N) Map just to update a handful of rows in place.
+  if (existingIndex && !delta.removed.length && delta.tasks.every((t) => existingIndex.has(t.id))) {
+    let changed = false;
+    for (const task of delta.tasks) {
+      const existing = existingIndex.get(task.id)!;
+      if (fieldsDiffer(existing, task)) {
+        Object.assign(existing, task);
+        changed = true;
+      }
+    }
+    return changed ? current.slice() : current;
+  }
 
   const byId = new Map(current.map((task) => [task.id, task]));
   let changed = false;

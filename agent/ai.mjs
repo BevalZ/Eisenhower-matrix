@@ -6,7 +6,24 @@ const URGENCY_LABELS = ["不紧急", "较缓", "一般", "较紧急", "非常紧
 
 const KEYRING_SERVICE = "com.eisenhower.app";
 const KEYRING_TIMEOUT_MS = 3000;
+const KEYRING_CACHE_HIT_TTL_MS = 60_000;
+const KEYRING_CACHE_MISS_TTL_MS = 15_000;
 const SUPPORTED_PROVIDERS = ["openai", "anthropic", "jevai"];
+
+const keyringCache = new Map();
+
+export function clearKeyringCache(slot) {
+  if (!slot) {
+    keyringCache.clear();
+    return;
+  }
+  const target = String(slot).trim();
+  for (const [key, entry] of keyringCache.entries()) {
+    if (entry.account === target) {
+      keyringCache.delete(key);
+    }
+  }
+}
 
 const DEFAULT_JEVAI_URL = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_JEVAI_MODEL = "jev-latest";
@@ -23,17 +40,58 @@ function labelFor(score, labels) {
   return labels[idx];
 }
 
+function prepareStmt(db, sql) {
+  return typeof db?.stmt === "function" ? db.stmt(sql) : db.conn.prepare(sql);
+}
+
 function getSetting(db, key) {
-  const row = db.conn.prepare("SELECT value FROM settings WHERE key = ?").get(key);
+  const row = prepareStmt(db, "SELECT value FROM settings WHERE key = ?").get(key);
   return row ? String(row.value) : null;
 }
 
-function setSetting(db, key, value) {
-  db.conn.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(key, String(value));
+function readSettingsSnapshot(db) {
+  if (typeof db?.getAllSettings === "function") {
+    return db.getAllSettings();
+  }
+  const rows = prepareStmt(db, "SELECT key, value FROM settings").all();
+  const out = {};
+  for (const row of rows) {
+    out[String(row.key)] = String(row.value);
+  }
+  return out;
 }
 
-function deleteSetting(db, key) {
-  db.conn.prepare("DELETE FROM settings WHERE key = ?").run(key);
+function snapGet(settings, key) {
+  return Object.prototype.hasOwnProperty.call(settings, key) ? settings[key] : null;
+}
+
+function isSecretSetInSnapshot(settings, name) {
+  if (snapGet(settings, `${name}_set`) === "1") return true;
+  const val = snapGet(settings, name);
+  return Boolean(val && val.trim());
+}
+
+function writeSettingsBatch(db, entries) {
+  if (typeof db?.setSettingsBatch === "function") {
+    db.setSettingsBatch(entries);
+    return;
+  }
+  const upsert = prepareStmt(db, "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)");
+  const del = prepareStmt(db, "DELETE FROM settings WHERE key = ?");
+  db.conn.exec("BEGIN");
+  try {
+    for (const [key, value] of entries) {
+      if (value === null || value === undefined) {
+        del.run(String(key));
+      } else {
+        upsert.run(String(key), String(value));
+      }
+    }
+    db.conn.exec("COMMIT");
+  } catch (err) {
+    db.conn.exec("ROLLBACK");
+    throw err;
+  }
 }
 
 export function normalizeProviderName(raw) {
@@ -59,13 +117,6 @@ function providerKeySlot(provider) {
   if (provider === "openai") return "openai_api_key";
   if (provider === "anthropic") return "anthropic_api_key";
   return "api_key";
-}
-
-function isSecretSet(db, name) {
-  const flag = getSetting(db, `${name}_set`);
-  if (flag === "1") return true;
-  const val = getSetting(db, name);
-  return Boolean(val && val.trim());
 }
 
 function profileBaseUrlKey(provider) {
@@ -188,6 +239,30 @@ function defaultKeyringLookup(service, account, platform = process.platform) {
   }
 }
 
+function lookupKeyringWithCache(
+  service,
+  account,
+  platform = process.platform,
+  loader = defaultKeyringLookup,
+) {
+  const cacheKey = `${platform}:${service}:${account}`;
+  const now = Date.now();
+  const cached = keyringCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
+  let secret = null;
+  try {
+    const raw = loader(service, account, platform);
+    secret = typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  } catch {
+    secret = null;
+  }
+  const ttl = secret ? KEYRING_CACHE_HIT_TTL_MS : KEYRING_CACHE_MISS_TTL_MS;
+  keyringCache.set(cacheKey, { value: secret, expiresAt: now + ttl, account });
+  return secret;
+}
+
 export function resolveApiKey(db, provider, options = {}) {
   const normalized = normalizeProviderName(provider) || "jevai";
   const slot = providerKeySlot(normalized);
@@ -207,18 +282,25 @@ export function resolveApiKey(db, provider, options = {}) {
 
   // 3. OS Keyring fallback when <slot>_set === "1"
   if (getSetting(db, `${slot}_set`) === "1") {
-    const lookup =
-      typeof options.keyringLookup === "function"
+    const hasCustomLookup = typeof options.keyringLookup === "function";
+    const platform = options.platform ?? process.platform;
+    if ((hasCustomLookup && !options.useKeyringCache) || options.bypassKeyringCache === true) {
+      const lookup = hasCustomLookup
         ? options.keyringLookup
-        : (service, account) => defaultKeyringLookup(service, account, options.platform);
-    try {
-      const secret = lookup(KEYRING_SERVICE, slot);
-      if (typeof secret === "string" && secret.trim()) {
-        return secret.trim();
+        : (service, account) => defaultKeyringLookup(service, account, platform);
+      try {
+        const secret = lookup(KEYRING_SERVICE, slot);
+        if (typeof secret === "string" && secret.trim()) {
+          return secret.trim();
+        }
+      } catch {
+        return null;
       }
-    } catch {
       return null;
     }
+
+    const loader = hasCustomLookup ? options.keyringLookup : defaultKeyringLookup;
+    return lookupKeyringWithCache(KEYRING_SERVICE, slot, platform, loader);
   }
 
   return null;
@@ -301,17 +383,19 @@ export function normalizeAnthropicEndpoint(baseUrl) {
   return `${trimmed}/v1/messages`;
 }
 
-function resolveActiveProvider(db, options = {}) {
-  const rawProvider = getSetting(db, "ai_provider");
-  const base_url = getSetting(db, "ai_base_url") || "";
-  const model = getSetting(db, "ai_model") || "";
-  const env = options.env ?? process.env;
+function resolveActiveProviderFromSnapshot(settings, env, keyFlags = null) {
+  const rawProvider = snapGet(settings, "ai_provider");
+  const base_url = snapGet(settings, "ai_base_url") || "";
+  const model = snapGet(settings, "ai_model") || "";
   const openai_key_configured =
-    isSecretSet(db, "openai_api_key") || Boolean(readEnvApiKey("openai", env));
+    keyFlags?.openai ??
+    (isSecretSetInSnapshot(settings, "openai_api_key") || Boolean(readEnvApiKey("openai", env)));
   const anthropic_key_configured =
-    isSecretSet(db, "anthropic_api_key") || Boolean(readEnvApiKey("anthropic", env));
+    keyFlags?.anthropic ??
+    (isSecretSetInSnapshot(settings, "anthropic_api_key") || Boolean(readEnvApiKey("anthropic", env)));
   const jevai_key_configured =
-    isSecretSet(db, "api_key") || Boolean(readEnvApiKey("jevai", env));
+    keyFlags?.jevai ??
+    (isSecretSetInSnapshot(settings, "api_key") || Boolean(readEnvApiKey("jevai", env)));
   return (
     normalizeProviderName(rawProvider) ||
     inferProvider(base_url, model) ||
@@ -323,14 +407,13 @@ function resolveActiveProvider(db, options = {}) {
   );
 }
 
-export function readAiProfiles(db, options = {}) {
-  const activeProvider = resolveActiveProvider(db, options);
-  const legacyBaseUrl = getSetting(db, "ai_base_url") || "";
-  const legacyModel = getSetting(db, "ai_model") || "";
+function buildProfilesFromSnapshot(settings, activeProvider) {
+  const legacyBaseUrl = snapGet(settings, "ai_base_url") || "";
+  const legacyModel = snapGet(settings, "ai_model") || "";
   const profiles = {};
   for (const provider of SUPPORTED_PROVIDERS) {
-    const rawBaseUrl = getSetting(db, profileBaseUrlKey(provider));
-    const rawModel = getSetting(db, profileModelKey(provider));
+    const rawBaseUrl = snapGet(settings, profileBaseUrlKey(provider));
+    const rawModel = snapGet(settings, profileModelKey(provider));
     profiles[provider] = {
       base_url: rawBaseUrl !== null ? rawBaseUrl : provider === activeProvider ? legacyBaseUrl : "",
       model: rawModel !== null ? rawModel : provider === activeProvider ? legacyModel : "",
@@ -339,20 +422,24 @@ export function readAiProfiles(db, options = {}) {
   return profiles;
 }
 
-export function readAiConfig(db, options = {}) {
-  const base_url = getSetting(db, "ai_base_url") || "";
-  const model = getSetting(db, "ai_model") || "";
-  const capabilities = getSetting(db, "ai_capabilities") || "";
-  const saved_at = Number(getSetting(db, "ai_saved_at") || 0) || 0;
+function buildAiConfigFromSnapshot(settings, options = {}) {
+  const base_url = snapGet(settings, "ai_base_url") || "";
+  const model = snapGet(settings, "ai_model") || "";
+  const capabilities = snapGet(settings, "ai_capabilities") || "";
+  const saved_at = Number(snapGet(settings, "ai_saved_at") || 0) || 0;
 
   const env = options.env ?? process.env;
   const openai_key_configured =
-    isSecretSet(db, "openai_api_key") || Boolean(readEnvApiKey("openai", env));
+    isSecretSetInSnapshot(settings, "openai_api_key") || Boolean(readEnvApiKey("openai", env));
   const anthropic_key_configured =
-    isSecretSet(db, "anthropic_api_key") || Boolean(readEnvApiKey("anthropic", env));
+    isSecretSetInSnapshot(settings, "anthropic_api_key") || Boolean(readEnvApiKey("anthropic", env));
   const jevai_key_configured =
-    isSecretSet(db, "api_key") || Boolean(readEnvApiKey("jevai", env));
-  const provider = resolveActiveProvider(db, options);
+    isSecretSetInSnapshot(settings, "api_key") || Boolean(readEnvApiKey("jevai", env));
+  const provider = resolveActiveProviderFromSnapshot(settings, env, {
+    openai: openai_key_configured,
+    anthropic: anthropic_key_configured,
+    jevai: jevai_key_configured,
+  });
   const api_key_configured =
     provider === "openai"
       ? openai_key_configured
@@ -367,7 +454,7 @@ export function readAiConfig(db, options = {}) {
         ? Boolean(model.trim() && (anthropic_key_configured || base_url.trim()))
         : Boolean(jevai_key_configured || base_url.trim());
 
-  const profiles = readAiProfiles(db, options);
+  const profiles = buildProfilesFromSnapshot(settings, provider);
 
   return {
     provider,
@@ -385,8 +472,21 @@ export function readAiConfig(db, options = {}) {
   };
 }
 
+export function readAiProfiles(db, options = {}) {
+  const settings = readSettingsSnapshot(db);
+  const env = options.env ?? process.env;
+  const activeProvider = resolveActiveProviderFromSnapshot(settings, env);
+  return buildProfilesFromSnapshot(settings, activeProvider);
+}
+
+export function readAiConfig(db, options = {}) {
+  const settings = readSettingsSnapshot(db);
+  return buildAiConfigFromSnapshot(settings, options);
+}
+
 export function applyAiConfigPatch(db, patch = {}) {
-  const cur = readAiConfig(db);
+  const settings = readSettingsSnapshot(db);
+  const cur = buildAiConfigFromSnapshot(settings);
   const hasPort =
     patch.port !== undefined && patch.port !== null && String(patch.port).trim() !== "";
   let provider;
@@ -442,36 +542,43 @@ export function applyAiConfigPatch(db, patch = {}) {
     }
   }
 
+  const updates = [];
   if (switchedProvider) {
     const prevBaseKey = profileBaseUrlKey(cur.provider);
     const prevModelKey = profileModelKey(cur.provider);
-    if (getSetting(db, prevBaseKey) === null && cur.base_url) {
-      setSetting(db, prevBaseKey, cur.base_url);
+    if (snapGet(settings, prevBaseKey) === null && cur.base_url) {
+      updates.push([prevBaseKey, cur.base_url]);
     }
-    if (getSetting(db, prevModelKey) === null && cur.model) {
-      setSetting(db, prevModelKey, cur.model);
+    if (snapGet(settings, prevModelKey) === null && cur.model) {
+      updates.push([prevModelKey, cur.model]);
     }
   }
 
-  setSetting(db, "ai_provider", provider);
-  setSetting(db, "ai_base_url", baseUrl);
-  setSetting(db, "ai_model", model);
-  setSetting(db, profileBaseUrlKey(provider), baseUrl);
-  setSetting(db, profileModelKey(provider), model);
-  setSetting(db, "ai_capabilities", capabilities);
+  updates.push(
+    ["ai_provider", provider],
+    ["ai_base_url", baseUrl],
+    ["ai_model", model],
+    [profileBaseUrlKey(provider), baseUrl],
+    [profileModelKey(provider), model],
+    ["ai_capabilities", capabilities],
+  );
 
   const slot = providerKeySlot(provider);
+  let keyModified = false;
   if (patch.clear_api_key) {
-    deleteSetting(db, slot);
-    deleteSetting(db, `${slot}_set`);
+    updates.push([slot, null], [`${slot}_set`, null]);
+    keyModified = true;
   } else if (typeof patch.api_key === "string" && patch.api_key.trim()) {
     // Standalone Node process stores the key in SQLite; desktop startup migrates it into OS keyring.
-    setSetting(db, slot, patch.api_key.trim());
-    setSetting(db, `${slot}_set`, "1");
-    setSetting(db, "secrets_plaintext", "1");
+    updates.push([slot, patch.api_key.trim()], [`${slot}_set`, "1"], ["secrets_plaintext", "1"]);
+    keyModified = true;
   }
 
-  setSetting(db, "ai_saved_at", String(Date.now()));
+  updates.push(["ai_saved_at", String(Date.now())]);
+  writeSettingsBatch(db, updates);
+  if (keyModified) {
+    clearKeyringCache(slot);
+  }
   return readAiConfig(db);
 }
 
@@ -535,11 +642,10 @@ function buildClassification(importance, urgency, impBias = 0, urgBias = 0) {
 
 function getCalibrationBias(db) {
   try {
-    const rows = db.conn
-      .prepare(
-        "SELECT ai_importance, ai_urgency, user_importance, user_urgency FROM feedback ORDER BY id DESC LIMIT 20",
-      )
-      .all();
+    const rows = prepareStmt(
+      db,
+      "SELECT ai_importance, ai_urgency, user_importance, user_urgency FROM feedback ORDER BY id DESC LIMIT 20",
+    ).all();
     if (!rows.length) return { impBias: 0, urgBias: 0 };
     const imp = rows.reduce((s, r) => s + (r.user_importance - r.ai_importance), 0) / rows.length;
     const urg = rows.reduce((s, r) => s + (r.user_urgency - r.ai_urgency), 0) / rows.length;

@@ -13,17 +13,19 @@ on:
 
 env:
   RELEASE_BODY: |
-    ## 本次更新（v3.5.4）
+    ## 本次更新（v3.5.5）
 
-    - **打通 Node 独立模式（Standalone）API Key 读取**：
-      - `agent/ai.mjs` 新增 `resolveApiKey` 三级读取链路（SQLite → 环境变量 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `JEVAI_API_KEY` / `EISENHOWER_API_KEY` → OS Keyring 兜底），修复桌面端将 Key 迁移至系统凭据库后纯终端 Standalone 模式读不到 Key 的割裂问题，并在无法读取时给出明确指引
-    - **按 Provider 独立记忆接口地址与模型名**：
-      - Rust 后端、Node Agent 与前端设置页全链路按协议（`openai` / `anthropic` / `jevai`）独立持久化 `base_url` 与 `model`（兼容旧库自动回退），切换协议不再串用旧地址或模型，切回自动恢复
-    - **安装包 SHA256 完整性校验与版本单源化**：
-      - Release 流水线自动汇总所有平台资产生成并上传 `SHA256SUMS.txt`；`agent/updater.mjs` 终端下载/升级自动校验 SHA256 并使用原子写盘，校验失败立即拒写
-      - `agent/mcp-server.mjs` 动态读取 `package.json` 版本号；新增 `npm run release -- <version>` 一键同步 4 处版本号文件
-    - **CI / Release 流水线提速与防抢占**：
-      - `build.yml` 移除 `main` 重复打包，并将 `build.yml` 与 `release.yml` 中 macOS `arm64`/`x64` 合并到单 Runner 串行构建，避免多任务抢占 macOS Runner 导致频繁取消
+    - **Rust 后端与 SQLite 深度性能优化**：
+      - SQLite 启用 `WAL`、`synchronous=NORMAL`、`temp_store=MEMORY` 与 `16MB` 页缓存；新增 `idx_tasks_updated_at`、`idx_tasks_overdue`、`idx_feedback_created_at` 等查询索引，`EXPLAIN QUERY PLAN` 全链路命中索引
+      - 新增 `prepare_cached` 语句缓存、`device_id` 进程内缓存、`get_all_settings` / `set_settings_batch` 配置批读写、`create_tasks_batch` / `get_tasks_by_ids` / `get_pending_tasks` 批处理与精准查询；`get_learning_stats` 单趟聚合计算
+      - 系统凭据库（OS Keyring）增加进程内只读缓存，避免反复触发系统凭据读取；WebDAV 恢复改为单次 JSON 反序列化；`updater` 复用无重定向 HTTP Client；Agent 弹窗等待队列自动清理超时关闭的 waiter
+      - Release 构建启用 `lto = "thin"`、`codegen-units = 1`、`strip = "symbols"` 缩减产物体积并提升运行效率
+    - **Node Agent / Standalone 服务性能升级**：
+      - `AgentTaskDb` 同步启用 WAL / PRAGMA / 索引与语句缓存；任务过滤下推 SQL、统计聚合直出 SQL，支持批量创建与按 ID 批量读取
+      - `resolveApiKey` 增加 Keyring TTL 缓存与设置快照批读写；`EisenhowerBridgeClient` 跳过冗余 `/v1/health` 探测并在连接断开时自动重连；`StandaloneAgentServer` 静态资源缓存（`stat` 重校验）与批处理 DB 调用
+    - **前端渲染与交互流畅度优化**：
+      - `useTasks` 按象限维持数组引用稳定，无变化象限跳过重渲染；`QuadrantBoard` / `QuadrantColumn` / `TaskCard` 消除冗余计算并复用 `Intl.DateTimeFormat`
+      - `useBoardDrag` 缓存各象限列 `DOMRect`，大幅降低万级任务拖拽时的布局回流读取；`StatsPanel` / `AgentPopup` / `agentBridge` 在页面隐藏时自动暂停轮询并在切回前台时即时恢复
 
     任务数据结构与同步协议保持向后兼容，可从 3.4.x / 3.5.x 平滑升级。
 

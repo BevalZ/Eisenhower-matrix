@@ -137,11 +137,35 @@ export class AgentTaskDb {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.conn = new DatabaseSync(dbPath);
+    this.conn.exec(`
+      PRAGMA busy_timeout = 5000;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA cache_size = -16000;
+    `);
+    if (dbPath !== ":memory:") {
+      this.conn.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+      `);
+    }
     this.lastStamp = 0;
+    this._deviceId = null;
+    this._stmts = new Map();
     this.migrate();
   }
 
+  stmt(sql) {
+    let s = this._stmts.get(sql);
+    if (!s) {
+      s = this.conn.prepare(sql);
+      this._stmts.set(sql, s);
+    }
+    return s;
+  }
+
   close() {
+    this._stmts.clear();
+    this._deviceId = null;
     try {
       this.conn.close();
     } catch {
@@ -212,6 +236,10 @@ export class AgentTaskDb {
       CREATE INDEX IF NOT EXISTS idx_tasks_quadrant ON tasks(quadrant, done);
       CREATE INDEX IF NOT EXISTS idx_tasks_active_order
         ON tasks(done ASC, priority DESC, id ASC) WHERE deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_tasks_updated_at ON tasks(updated_at);
+      CREATE INDEX IF NOT EXISTS idx_tasks_overdue
+        ON tasks(due_at) WHERE done = 0 AND deleted_at IS NULL AND due_at IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_feedback_created_at ON feedback(created_at DESC);
     `);
 
     const wm = this.conn.prepare("SELECT COALESCE(MAX(updated_at), 0) AS wm FROM tasks").get();
@@ -225,32 +253,74 @@ export class AgentTaskDb {
   }
 
   deviceId() {
-    const row = this.conn.prepare("SELECT value FROM settings WHERE key = 'device_id'").get();
-    if (row?.value) return String(row.value);
+    if (this._deviceId) return this._deviceId;
+    const row = this.stmt("SELECT value FROM settings WHERE key = 'device_id'").get();
+    if (row?.value) {
+      this._deviceId = String(row.value);
+      return this._deviceId;
+    }
     const id = crypto.randomUUID();
-    this.conn
-      .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('device_id', ?)")
-      .run(id);
+    this.stmt("INSERT OR REPLACE INTO settings (key, value) VALUES ('device_id', ?)").run(id);
+    this._deviceId = id;
     return id;
   }
 
+  getAllSettings() {
+    const rows = this.stmt("SELECT key, value FROM settings").all();
+    const out = {};
+    for (const row of rows) {
+      out[String(row.key)] = String(row.value);
+    }
+    return out;
+  }
+
+  setSettingsBatch(entries) {
+    if (!entries) return;
+    const list = Array.isArray(entries)
+      ? entries
+      : entries instanceof Map
+        ? [...entries.entries()]
+        : typeof entries === "object"
+          ? Object.entries(entries)
+          : [];
+    if (list.length === 0) return;
+    const upsert = this.stmt("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)");
+    const del = this.stmt("DELETE FROM settings WHERE key = ?");
+    this.conn.exec("BEGIN");
+    try {
+      for (const item of list) {
+        const key = Array.isArray(item) ? item[0] : item?.key;
+        const value = Array.isArray(item) ? item[1] : item?.value;
+        if (key === undefined || key === null) continue;
+        if (value === null || value === undefined) {
+          del.run(String(key));
+        } else {
+          upsert.run(String(key), String(value));
+        }
+      }
+      this.conn.exec("COMMIT");
+    } catch (err) {
+      this.conn.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
   getTasks() {
-    const rows = this.conn
-      .prepare(
-        `SELECT id, title, description, quadrant, priority,
-                importance_score, urgency_score, done,
-                created_at, completed_at, due_at
-         FROM tasks
-         WHERE deleted_at IS NULL
-         ORDER BY done ASC, priority DESC, id ASC`,
-      )
-      .all();
+    const rows = this.stmt(
+      `SELECT id, title, description, quadrant, priority,
+              importance_score, urgency_score, done,
+              created_at, completed_at, due_at
+       FROM tasks
+       WHERE deleted_at IS NULL
+       ORDER BY done ASC, priority DESC, id ASC`,
+    ).all();
     return rows.map(rowToTask);
   }
 
   filterTasks(query = {}) {
-    const all = this.getTasks();
     const qVal = query.quadrant !== undefined && query.quadrant !== "" ? Number(query.quadrant) : null;
+    if (qVal !== null && !Number.isFinite(qVal)) return [];
+
     const rawDone =
       query.done === undefined || query.done === null || query.done === ""
         ? null
@@ -280,6 +350,8 @@ export class AgentTaskDb {
     const overdueOnly = ["1", "true", "yes", true].includes(
       typeof query.overdue === "string" ? query.overdue.toLowerCase() : query.overdue,
     );
+    if (overdueOnly && doneVal === true) return [];
+
     const kw = String(query.q ?? "").trim().toLowerCase();
     const ids =
       typeof query.ids === "string" && query.ids.trim()
@@ -290,34 +362,123 @@ export class AgentTaskDb {
               .filter((n) => Number.isFinite(n)),
           )
         : Array.isArray(query.ids) && query.ids.length
-          ? new Set(query.ids.map(Number))
+          ? new Set(query.ids.map(Number).filter((n) => Number.isFinite(n)))
           : null;
-    const limit = query.limit ? Number(query.limit) : null;
+    if (ids && ids.size === 0) return [];
+
+    const rawLimit = query.limit ? Number(query.limit) : null;
+    const hasPositiveLimit = rawLimit !== null && Number.isFinite(rawLimit) && rawLimit > 0;
+    const limitInt = hasPositiveLimit ? Math.floor(rawLimit) : null;
+    if (hasPositiveLimit && limitInt === 0) return [];
+
     const now = Date.now();
+    const conditions = ["deleted_at IS NULL"];
+    const params = [];
+    let jsIdFilter = null;
+    let useDynamicSql = false;
 
-    let out = all.filter((t) => {
-      if (qVal !== null && t.quadrant !== qVal) return false;
-      if (doneVal !== null && t.done !== doneVal) return false;
-      if (overdueOnly && (t.done || t.due_at === null || t.due_at >= now)) return false;
-      if (ids && !ids.has(t.id)) return false;
-      if (kw && !`${t.title} ${t.description}`.toLowerCase().includes(kw)) return false;
-      return true;
-    });
+    if (qVal !== null) {
+      conditions.push("quadrant = ?");
+      params.push(qVal);
+    }
 
-    if (limit && limit > 0) out = out.slice(0, limit);
+    if (overdueOnly) {
+      // Literal `done = 0` + `due_at IS NOT NULL` enables SQLite partial index `idx_tasks_overdue`.
+      conditions.push("done = 0", "due_at IS NOT NULL", "due_at < ?");
+      params.push(now);
+    } else if (doneVal !== null) {
+      conditions.push(doneVal ? "done = 1" : "done = 0");
+    }
+
+    if (ids) {
+      const idList = [...ids];
+      if (idList.length <= 500) {
+        conditions.push(`id IN (${idList.map(() => "?").join(", ")})`);
+        params.push(...idList);
+        useDynamicSql = true;
+      } else {
+        jsIdFilter = ids;
+      }
+    }
+
+    let sql = `SELECT id, title, description, quadrant, priority,
+                      importance_score, urgency_score, done,
+                      created_at, completed_at, due_at
+               FROM tasks
+               WHERE ${conditions.join(" AND ")}
+               ORDER BY done ASC, priority DESC, id ASC`;
+
+    const pushLimitToSql = limitInt !== null && !kw && !jsIdFilter;
+    if (pushLimitToSql) {
+      sql += " LIMIT ?";
+      params.push(limitInt);
+    }
+
+    const statement = useDynamicSql ? this.conn.prepare(sql) : this.stmt(sql);
+    const rows = statement.all(...params);
+
+    if (!kw && !jsIdFilter) {
+      return rows.map(rowToTask);
+    }
+
+    const out = [];
+    for (const row of rows) {
+      if (jsIdFilter && !jsIdFilter.has(Number(row.id))) continue;
+      if (kw && !`${row.title} ${row.description ?? ""}`.toLowerCase().includes(kw)) continue;
+      out.push(rowToTask(row));
+      if (limitInt !== null && out.length >= limitInt) break;
+    }
     return out;
   }
 
   getTask(id) {
-    const row = this.conn
-      .prepare(
-        `SELECT id, title, description, quadrant, priority,
-                importance_score, urgency_score, done,
-                created_at, completed_at, due_at
-         FROM tasks WHERE id = ? AND deleted_at IS NULL`,
-      )
-      .get(Number(id));
+    const row = this.stmt(
+      `SELECT id, title, description, quadrant, priority,
+              importance_score, urgency_score, done,
+              created_at, completed_at, due_at
+       FROM tasks WHERE id = ? AND deleted_at IS NULL`,
+    ).get(Number(id));
     return row ? rowToTask(row) : null;
+  }
+
+  getTasksByIds(ids) {
+    if (!Array.isArray(ids) || ids.length === 0) return [];
+    const ordered = [];
+    const seen = new Set();
+    for (const raw of ids) {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || seen.has(n)) continue;
+      seen.add(n);
+      ordered.push(n);
+    }
+    if (ordered.length === 0) return [];
+
+    const byId = new Map();
+    const CHUNK = 500;
+    for (let i = 0; i < ordered.length; i += CHUNK) {
+      const slice = ordered.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => "?").join(", ");
+      const rows = this.conn
+        .prepare(
+          `SELECT id, title, description, quadrant, priority,
+                  importance_score, urgency_score, done,
+                  created_at, completed_at, due_at
+           FROM tasks
+           WHERE deleted_at IS NULL AND id IN (${placeholders})`,
+        )
+        .all(...slice);
+      for (const row of rows) {
+        const task = rowToTask(row);
+        byId.set(task.id, task);
+      }
+    }
+
+    const out = [];
+    for (const id of ordered) {
+      const task = byId.get(id);
+      if (task) out.push(task);
+    }
+    return out;
   }
 
   createTask(raw) {
@@ -325,26 +486,24 @@ export class AgentTaskDb {
     const now = this.nextStamp();
     const uid = crypto.randomUUID();
     const device = this.deviceId();
-    const info = this.conn
-      .prepare(
-        `INSERT INTO tasks
-           (title, description, quadrant, priority, importance_score, urgency_score,
-            done, created_at, uid, updated_at, updated_by, due_at)
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.title,
-        input.description,
-        input.quadrant,
-        input.priority,
-        input.importance_score,
-        input.urgency_score,
-        now,
-        uid,
-        now,
-        device,
-        input.due_at,
-      );
+    const info = this.stmt(
+      `INSERT INTO tasks
+         (title, description, quadrant, priority, importance_score, urgency_score,
+          done, created_at, uid, updated_at, updated_by, due_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.title,
+      input.description,
+      input.quadrant,
+      input.priority,
+      input.importance_score,
+      input.urgency_score,
+      now,
+      uid,
+      now,
+      device,
+      input.due_at,
+    );
     return {
       id: Number(info.lastInsertRowid),
       ...input,
@@ -352,6 +511,51 @@ export class AgentTaskDb {
       created_at: now,
       completed_at: null,
     };
+  }
+
+  createTasksBatch(items) {
+    if (!Array.isArray(items) || items.length === 0) return [];
+    const normalized = items.map((raw) => normalizeCreateInput(raw));
+    const device = this.deviceId();
+    const insert = this.stmt(
+      `INSERT INTO tasks
+         (title, description, quadrant, priority, importance_score, urgency_score,
+          done, created_at, uid, updated_at, updated_by, due_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+    );
+    const created = [];
+    this.conn.exec("BEGIN");
+    try {
+      for (const input of normalized) {
+        const now = this.nextStamp();
+        const uid = crypto.randomUUID();
+        const info = insert.run(
+          input.title,
+          input.description,
+          input.quadrant,
+          input.priority,
+          input.importance_score,
+          input.urgency_score,
+          now,
+          uid,
+          now,
+          device,
+          input.due_at,
+        );
+        created.push({
+          id: Number(info.lastInsertRowid),
+          ...input,
+          done: false,
+          created_at: now,
+          completed_at: null,
+        });
+      }
+      this.conn.exec("COMMIT");
+      return created;
+    } catch (err) {
+      this.conn.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   patchTask(id, patch) {
@@ -375,14 +579,12 @@ export class AgentTaskDb {
 
     const now = this.nextStamp();
     const device = this.deviceId();
-    this.conn
-      .prepare(
-        `UPDATE tasks
-         SET title = ?, description = ?, quadrant = ?, priority = ?, due_at = ?,
-             updated_at = ?, updated_by = ?
-         WHERE id = ? AND deleted_at IS NULL`,
-      )
-      .run(title, description, quadrant, priority, dueAt, now, device, Number(id));
+    this.stmt(
+      `UPDATE tasks
+       SET title = ?, description = ?, quadrant = ?, priority = ?, due_at = ?,
+           updated_at = ?, updated_by = ?
+       WHERE id = ? AND deleted_at IS NULL`,
+    ).run(title, description, quadrant, priority, dueAt, now, device, Number(id));
 
     if (typeof patch.done === "boolean") {
       this.setDone(id, patch.done);
@@ -403,33 +605,29 @@ export class AgentTaskDb {
     const now = this.nextStamp();
     const device = this.deviceId();
     const completedAt = done ? now : null;
-    this.conn
-      .prepare(
-        `UPDATE tasks
-         SET done = ?, completed_at = ?, updated_at = ?, updated_by = ?
-         WHERE id = ? AND deleted_at IS NULL`,
-      )
-      .run(done ? 1 : 0, completedAt, now, device, Number(id));
+    this.stmt(
+      `UPDATE tasks
+       SET done = ?, completed_at = ?, updated_at = ?, updated_by = ?
+       WHERE id = ? AND deleted_at IS NULL`,
+    ).run(done ? 1 : 0, completedAt, now, device, Number(id));
     return this.getTask(id);
   }
 
   deleteTask(id) {
     const now = this.nextStamp();
     const device = this.deviceId();
-    this.conn
-      .prepare(
-        `UPDATE tasks
-         SET deleted_at = ?, updated_at = ?, updated_by = ?
-         WHERE id = ? AND deleted_at IS NULL`,
-      )
-      .run(now, now, device, Number(id));
+    this.stmt(
+      `UPDATE tasks
+       SET deleted_at = ?, updated_at = ?, updated_by = ?
+       WHERE id = ? AND deleted_at IS NULL`,
+    ).run(now, now, device, Number(id));
   }
 
   reorderTasks(moves) {
     if (!Array.isArray(moves) || moves.length === 0) return;
     const now = this.nextStamp();
     const device = this.deviceId();
-    const stmt = this.conn.prepare(
+    const stmt = this.stmt(
       `UPDATE tasks
        SET quadrant = ?, priority = ?, updated_at = ?, updated_by = ?
        WHERE id = ? AND deleted_at IS NULL`,
@@ -490,12 +688,6 @@ export class AgentTaskDb {
   }
 
   getStats() {
-    const rows = this.conn
-      .prepare(
-        "SELECT quadrant, done, completed_at, due_at, deleted_at FROM tasks WHERE deleted_at IS NULL OR done = 1",
-      )
-      .all();
-
     const now = Date.now();
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
@@ -503,13 +695,40 @@ export class AgentTaskDb {
 
     let total = 0;
     let done = 0;
-    let overdue = 0;
     const byQuadrant = {
       1: { total: 0, done: 0 },
       2: { total: 0, done: 0 },
       3: { total: 0, done: 0 },
       4: { total: 0, done: 0 },
     };
+
+    const quadRows = this.stmt(
+      `SELECT quadrant,
+              COUNT(*) AS total,
+              SUM(CASE WHEN done = 1 THEN 1 ELSE 0 END) AS done
+       FROM tasks
+       WHERE deleted_at IS NULL OR done = 1
+       GROUP BY quadrant`,
+    ).all();
+    for (const r of quadRows) {
+      const q = Number(r.quadrant);
+      const qTotal = Number(r.total);
+      const qDone = Number(r.done);
+      total += qTotal;
+      done += qDone;
+      if (byQuadrant[q]) {
+        byQuadrant[q].total = qTotal;
+        byQuadrant[q].done = qDone;
+      }
+    }
+
+    const overdueRow = this.stmt(
+      `SELECT COUNT(*) AS cnt
+       FROM tasks
+       WHERE done = 0 AND deleted_at IS NULL AND due_at IS NOT NULL AND due_at < ?`,
+    ).get(now);
+    const overdue = Number(overdueRow?.cnt ?? 0);
+
     const weekByQuadrant = { 1: 0, 2: 0, 3: 0, 4: 0 };
     const daily = new Map();
     for (let i = 6; i >= 0; i--) {
@@ -517,26 +736,17 @@ export class AgentTaskDb {
       daily.set(key, 0);
     }
 
-    for (const r of rows) {
+    const recentRows = this.stmt(
+      `SELECT quadrant, completed_at
+       FROM tasks
+       WHERE done = 1 AND completed_at IS NOT NULL AND completed_at >= ?`,
+    ).all(weekStartMs);
+    for (const r of recentRows) {
       const q = Number(r.quadrant);
-      const isDone = Number(r.done) !== 0;
-      const isVisible = r.deleted_at === null || r.deleted_at === undefined;
-      if (isVisible || isDone) {
-        total++;
-        if (byQuadrant[q]) byQuadrant[q].total++;
-      }
-      if (isDone) {
-        done++;
-        if (byQuadrant[q]) byQuadrant[q].done++;
-        const comp = r.completed_at !== null ? Number(r.completed_at) : null;
-        if (comp !== null && comp >= weekStartMs) {
-          if (weekByQuadrant[q] !== undefined) weekByQuadrant[q]++;
-          const key = localDateKey(comp);
-          if (daily.has(key)) daily.set(key, daily.get(key) + 1);
-        }
-      } else if (isVisible && r.due_at !== null && Number(r.due_at) < now) {
-        overdue++;
-      }
+      const comp = Number(r.completed_at);
+      if (weekByQuadrant[q] !== undefined) weekByQuadrant[q]++;
+      const key = localDateKey(comp);
+      if (daily.has(key)) daily.set(key, daily.get(key) + 1);
     }
 
     const pending = total - done;
@@ -553,23 +763,80 @@ export class AgentTaskDb {
   }
 
   buildContext({ includeDone = false, maxPerQuadrant = 30, recentEvents = [] } = {}) {
-    const all = this.getTasks();
     const stats = this.getStats();
     const now = Date.now();
-    const overdue = all.filter((t) => !t.done && t.due_at !== null && t.due_at < now);
-    const quadrants = [1, 2, 3, 4].map((q) => {
-      const inQ = all.filter((t) => t.quadrant === q);
-      const pendingCount = inQ.filter((t) => !t.done).length;
-      const doneCount = inQ.length - pendingCount;
-      const visible = inQ.filter((t) => includeDone || !t.done).slice(0, maxPerQuadrant);
-      return {
-        quadrant: q,
-        name: QUADRANT_NAMES[q],
-        pending_count: pendingCount,
-        done_count: doneCount,
-        tasks: visible,
-      };
-    });
+    const overdue = [];
+    const buckets = {
+      1: { pendingCount: 0, doneCount: 0, tasks: [] },
+      2: { pendingCount: 0, doneCount: 0, tasks: [] },
+      3: { pendingCount: 0, doneCount: 0, tasks: [] },
+      4: { pendingCount: 0, doneCount: 0, tasks: [] },
+    };
+
+    if (includeDone) {
+      const rows = this.stmt(
+        `SELECT id, title, description, quadrant, priority,
+                importance_score, urgency_score, done,
+                created_at, completed_at, due_at
+         FROM tasks
+         WHERE deleted_at IS NULL
+         ORDER BY done ASC, priority DESC, id ASC`,
+      ).all();
+      for (const row of rows) {
+        const isDone = Number(row.done) !== 0;
+        const isOverdue = !isDone && row.due_at !== null && row.due_at !== undefined && Number(row.due_at) < now;
+        const bucket = buckets[Number(row.quadrant)];
+        if (bucket) {
+          if (isDone) bucket.doneCount++;
+          else bucket.pendingCount++;
+        }
+        const needInBucket = Boolean(bucket && bucket.tasks.length < maxPerQuadrant);
+        if (isOverdue || needInBucket) {
+          const task = rowToTask(row);
+          if (isOverdue) overdue.push(task);
+          if (needInBucket) bucket.tasks.push(task);
+        }
+      }
+    } else {
+      const rows = this.stmt(
+        `SELECT id, title, description, quadrant, priority,
+                importance_score, urgency_score, done,
+                created_at, completed_at, due_at
+         FROM tasks
+         WHERE deleted_at IS NULL AND done = 0
+         ORDER BY done ASC, priority DESC, id ASC`,
+      ).all();
+      for (const row of rows) {
+        const isOverdue = row.due_at !== null && row.due_at !== undefined && Number(row.due_at) < now;
+        const bucket = buckets[Number(row.quadrant)];
+        if (bucket) bucket.pendingCount++;
+        const needInBucket = Boolean(bucket && bucket.tasks.length < maxPerQuadrant);
+        if (isOverdue || needInBucket) {
+          const task = rowToTask(row);
+          if (isOverdue) overdue.push(task);
+          if (needInBucket) bucket.tasks.push(task);
+        }
+      }
+      const doneCounts = this.stmt(
+        `SELECT quadrant, COUNT(*) AS cnt
+         FROM tasks
+         WHERE deleted_at IS NULL AND done = 1
+         GROUP BY quadrant`,
+      ).all();
+      for (const r of doneCounts) {
+        const bucket = buckets[Number(r.quadrant)];
+        if (bucket) bucket.doneCount = Number(r.cnt);
+      }
+    }
+
+    const quadrants = [1, 2, 3, 4].map((q) => ({
+      quadrant: q,
+      name: QUADRANT_NAMES[q],
+      pending_count: buckets[q].pendingCount,
+      done_count: buckets[q].doneCount,
+      tasks: buckets[q].tasks,
+    }));
+
     return {
       generated_at: now,
       stats,

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   applyAiConfigPatch,
   classifyWithDb,
+  clearKeyringCache,
   normalizeAnthropicEndpoint,
   normalizeOpenAiEndpoint,
   parseScoreReply,
@@ -1182,5 +1184,494 @@ test("downloadPlatformPackage verifies SHA256SUMS.txt, rejects tampering, and sc
     assert.match(lockText, /name = "eisenhower-matrix"\nversion = "3\.6\.0"/);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("AgentTaskDb configures WAL/busy_timeout/PRAGMAs, creates performance indexes, and caches deviceId/statements", () => {
+  const { dir, dbPath } = tempDbPath();
+  const db = new AgentTaskDb(dbPath);
+  const memDb = new AgentTaskDb(":memory:");
+
+  try {
+    // 1. File-backed DB enables WAL, synchronous=NORMAL(1), busy_timeout=5000, temp_store=MEMORY(2), cache_size=-16000.
+    assert.equal(String(db.conn.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase(), "wal");
+    assert.equal(Number(db.conn.prepare("PRAGMA synchronous").get().synchronous), 1);
+    assert.equal(Number(db.conn.prepare("PRAGMA busy_timeout").get().timeout), 5000);
+    assert.equal(Number(db.conn.prepare("PRAGMA temp_store").get().temp_store), 2);
+    assert.equal(Number(db.conn.prepare("PRAGMA cache_size").get().cache_size), -16000);
+
+    // 2. In-memory DB still sets busy_timeout/temp_store/cache_size without forcing WAL.
+    assert.equal(Number(memDb.conn.prepare("PRAGMA busy_timeout").get().timeout), 5000);
+    assert.equal(Number(memDb.conn.prepare("PRAGMA temp_store").get().temp_store), 2);
+    assert.equal(Number(memDb.conn.prepare("PRAGMA cache_size").get().cache_size), -16000);
+
+    // 3. New indexes exist on tasks and feedback.
+    const indexes = new Set(
+      db.conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .all()
+        .map((r) => String(r.name)),
+    );
+    assert.ok(indexes.has("idx_tasks_updated_at"));
+    assert.ok(indexes.has("idx_tasks_overdue"));
+    assert.ok(indexes.has("idx_feedback_created_at"));
+    assert.ok(indexes.has("idx_tasks_active_order"));
+
+    // 4. deviceId() is cached in-memory and stmt(sql) reuses compiled StatementSync instances.
+    const d1 = db.deviceId();
+    const d2 = db.deviceId();
+    assert.equal(d1, d2);
+    assert.equal(db._deviceId, d1);
+    const s1 = db.stmt("SELECT 1 AS one");
+    const s2 = db.stmt("SELECT 1 AS one");
+    assert.strictEqual(s1, s2);
+
+    // 5. getAllSettings & setSettingsBatch read/write/delete in a single transaction.
+    db.setSettingsBatch([
+      ["k_a", "v1"],
+      ["k_b", "v2"],
+    ]);
+    let snap = db.getAllSettings();
+    assert.equal(snap.k_a, "v1");
+    assert.equal(snap.k_b, "v2");
+    db.setSettingsBatch([["k_a", null], ["k_c", "v3"]]);
+    snap = db.getAllSettings();
+    assert.equal(snap.k_a, undefined);
+    assert.equal(snap.k_c, "v3");
+  } finally {
+    db.close();
+    assert.equal(db._stmts.size, 0);
+    memDb.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AgentTaskDb filterTasks SQL pushdown, getStats SQL aggregation, buildContext, createTasksBatch, and getTasksByIds", () => {
+  const { dir, dbPath } = tempDbPath();
+  const db = new AgentTaskDb(dbPath);
+
+  try {
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+
+    // 1. createTasksBatch validates atomically before inserting.
+    assert.throws(
+      () =>
+        db.createTasksBatch([
+          { title: "合法任务", quadrant: 1 },
+          { title: "   ", quadrant: 1 },
+        ]),
+      /任务标题不能为空/,
+    );
+    assert.equal(db.getTasks().length, 0);
+
+    // 2. Batch insert mixed tasks across quadrants and due dates.
+    const batch = db.createTasksBatch([
+      { title: "线上故障排查", description: "核心数据库延迟", quadrant: 1, priority: 95, due_at: now - 60_000 },
+      { title: "架构设计评审", description: "Q2 规划文档", quadrant: 2, priority: 80, due_at: now + dayMs },
+      { title: "历史已完成任务", description: "上周已结束", quadrant: 1, priority: 70 },
+      { title: "最近完成任务", description: "今天刚交付", quadrant: 2, priority: 60 },
+      { title: "已删除且已完成任务", description: "墓碑统计测试", quadrant: 3, priority: 50 },
+      { title: "已删除未完成任务", description: "不应进入统计", quadrant: 4, priority: 30, due_at: now - 60_000 },
+      { title: "紧急客服跟进", description: "数据库超时告警", quadrant: 3, priority: 45, due_at: now - 120_000 },
+    ]);
+    assert.equal(batch.length, 7);
+
+    const [tOverdueQ1, tFutureQ2, tOldDoneQ1, tRecentDoneQ2, tDeletedDoneQ3, tDeletedPendingQ4, tOverdueQ3] = batch;
+
+    // Mark done tasks and adjust completed_at for historical vs recent 7-day window.
+    db.setDone(tOldDoneQ1.id, true);
+    db.conn.prepare("UPDATE tasks SET completed_at = ? WHERE id = ?").run(now - 10 * dayMs, tOldDoneQ1.id);
+    db.setDone(tRecentDoneQ2.id, true);
+    db.setDone(tDeletedDoneQ3.id, true);
+    db.deleteTask(tDeletedDoneQ3.id);
+    db.deleteTask(tDeletedPendingQ4.id);
+
+    // 3. getTasksByIds preserves input order, deduplicates, and skips deleted/missing IDs.
+    const byIds = db.getTasksByIds([
+      tOverdueQ3.id,
+      tDeletedDoneQ3.id,
+      999999,
+      tOverdueQ1.id,
+      tOverdueQ3.id,
+      tFutureQ2.id,
+    ]);
+    assert.deepEqual(
+      byIds.map((t) => t.id),
+      [tOverdueQ3.id, tOverdueQ1.id, tFutureQ2.id],
+    );
+
+    // 4. filterTasks SQL pushdown checks.
+    assert.deepEqual(
+      db.filterTasks().map((t) => t.id),
+      [tOverdueQ1.id, tFutureQ2.id, tOverdueQ3.id],
+    );
+    assert.deepEqual(
+      db.filterTasks({ quadrant: 1 }).map((t) => t.id),
+      [tOverdueQ1.id],
+    );
+    assert.deepEqual(
+      db.filterTasks({ quadrant: 1, include_done: true }).map((t) => t.id),
+      [tOverdueQ1.id, tOldDoneQ1.id],
+    );
+    assert.deepEqual(
+      db.filterTasks({ done: true }).map((t) => t.id),
+      [tOldDoneQ1.id, tRecentDoneQ2.id],
+    );
+    assert.deepEqual(
+      db.filterTasks({ done: "all", limit: 2 }).map((t) => t.id),
+      [tOverdueQ1.id, tFutureQ2.id],
+    );
+    assert.deepEqual(
+      db.filterTasks({ overdue: true }).map((t) => t.id),
+      [tOverdueQ1.id, tOverdueQ3.id],
+    );
+    assert.deepEqual(db.filterTasks({ overdue: true, done: true }), []);
+    assert.deepEqual(
+      db.filterTasks({ ids: `${tFutureQ2.id},${tOverdueQ1.id}`, include_done: true }).map((t) => t.id),
+      [tOverdueQ1.id, tFutureQ2.id],
+    );
+    // Text search `q` with `limit` applies text filter before slicing to limit.
+    assert.deepEqual(
+      db.filterTasks({ q: "数据库", limit: 1 }).map((t) => t.id),
+      [tOverdueQ1.id],
+    );
+    assert.deepEqual(
+      db.filterTasks({ q: "数据库" }).map((t) => t.id),
+      [tOverdueQ1.id, tOverdueQ3.id],
+    );
+
+    // 5. getStats SQL aggregation matches exact semantics (includes deleted+done tombstones, excludes deleted+pending).
+    const stats = db.getStats();
+    assert.equal(stats.total, 6); // 3 pending visible + 2 done visible + 1 deleted done
+    assert.equal(stats.done, 3);
+    assert.equal(stats.pending, 3);
+    assert.equal(stats.overdue, 2); // tOverdueQ1 + tOverdueQ3 (tDeletedPendingQ4 excluded)
+    assert.deepEqual(stats.by_quadrant[1], { total: 2, done: 1 });
+    assert.deepEqual(stats.by_quadrant[2], { total: 2, done: 1 });
+    assert.deepEqual(stats.by_quadrant[3], { total: 2, done: 1 });
+    assert.deepEqual(stats.by_quadrant[4], { total: 0, done: 0 });
+    // Only tRecentDoneQ2 and tDeletedDoneQ3 completed within last 7 days (tOldDoneQ1 was 10 days ago).
+    assert.deepEqual(stats.week_by_quadrant, { 1: 0, 2: 1, 3: 1, 4: 0 });
+    assert.equal(
+      stats.recent_completed.reduce((s, d) => s + d.count, 0),
+      2,
+    );
+
+    // 6. buildContext done_count counts visible (non-deleted) done tasks per quadrant for both includeDone=false & true.
+    const ctxPendingOnly = db.buildContext({ includeDone: false, maxPerQuadrant: 10 });
+    assert.equal(ctxPendingOnly.overdue.length, 2);
+    assert.equal(ctxPendingOnly.quadrants[0].pending_count, 1);
+    assert.equal(ctxPendingOnly.quadrants[0].done_count, 1);
+    assert.equal(ctxPendingOnly.quadrants[0].tasks.length, 1);
+    assert.equal(ctxPendingOnly.quadrants[2].pending_count, 1);
+    assert.equal(ctxPendingOnly.quadrants[2].done_count, 0); // tDeletedDoneQ3 is soft-deleted, so visible done_count is 0!
+
+    const ctxWithDone = db.buildContext({ includeDone: true, maxPerQuadrant: 10 });
+    assert.equal(ctxWithDone.quadrants[0].tasks.length, 2);
+    assert.equal(ctxWithDone.quadrants[0].done_count, 1);
+    assert.equal(ctxWithDone.quadrants[2].done_count, 0);
+
+    // 7. readAiConfig executes only 1 SQL query via settings snapshot.
+    let prepareCount = 0;
+    const origGetAll = db.getAllSettings.bind(db);
+    let getAllCalls = 0;
+    db.getAllSettings = () => {
+      getAllCalls++;
+      return origGetAll();
+    };
+    const origPrepare = db.conn.prepare.bind(db.conn);
+    db.conn.prepare = (...args) => {
+      prepareCount++;
+      return origPrepare(...args);
+    };
+    const aiCfg = readAiConfig(db);
+    assert.equal(getAllCalls, 1);
+    assert.equal(prepareCount, 1); // single SQL query compiled once
+    const aiCfg2 = readAiConfig(db);
+    assert.equal(getAllCalls, 2);
+    assert.equal(prepareCount, 1); // prepared statement reused on subsequent calls
+    assert.ok(aiCfg.supported_providers.includes("openai"));
+    assert.equal(aiCfg2.provider, aiCfg.provider);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("EisenhowerBridgeClient skips redundant /v1/health probes and auto-reconnects when cached endpoint drops", async () => {
+  const { dir, dbPath } = tempDbPath();
+
+  // Part A: Standalone mode reuses in-process server with zero /v1/health probes.
+  const standaloneClient = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  try {
+    await standaloneClient.ensureConnected();
+    let healthHits = 0;
+    const origDispatch = standaloneClient.standalone.dispatch.bind(standaloneClient.standalone);
+    standaloneClient.standalone.dispatch = async (method, pathname, parsedUrl, req) => {
+      if (pathname === "/v1/health") healthHits++;
+      return origDispatch(method, pathname, parsedUrl, req);
+    };
+
+    await standaloneClient.call("/v1/stats");
+    await standaloneClient.call("/v1/tasks");
+    await standaloneClient.call("/v1/context");
+    assert.equal(healthHits, 0);
+  } finally {
+    await standaloneClient.close();
+  }
+
+  // Part B: External remote endpoint caches verification within TTL and reconnects on ECONNREFUSED.
+  const makeMockBridge = (label) => {
+    let healthHits = 0;
+    let dataHits = 0;
+    const srv = http.createServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (u.pathname === "/v1/health") {
+        healthHits++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, mode: "remote", label }));
+        return;
+      }
+      dataHits++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, server: label, hits: dataHits }));
+    });
+    return {
+      srv,
+      getHealthHits: () => healthHits,
+      getDataHits: () => dataHits,
+      async start() {
+        await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+        const addr = srv.address();
+        return `http://127.0.0.1:${addr.port}`;
+      },
+      async stop() {
+        await new Promise((resolve) => srv.close(() => resolve()));
+      },
+    };
+  };
+
+  const prevUrl = process.env.EISENHOWER_BRIDGE_URL;
+  const prevToken = process.env.EISENHOWER_AGENT_TOKEN;
+  const prevDbEnv = process.env.EISENHOWER_DB_PATH;
+  delete process.env.EISENHOWER_DB_PATH;
+
+  const srv1 = makeMockBridge("first");
+  const srv2 = makeMockBridge("second");
+  const url1 = await srv1.start();
+  const url2 = await srv2.start();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: false });
+
+  try {
+    process.env.EISENHOWER_BRIDGE_URL = url1;
+    process.env.EISENHOWER_AGENT_TOKEN = "test-token";
+
+    // First call probes /v1/health once; subsequent calls reuse cached endpoint without extra health probes.
+    const r1 = await client.call("/v1/stats");
+    const r2 = await client.call("/v1/stats");
+    const r3 = await client.call("/v1/stats");
+    assert.equal(r1.server, "first");
+    assert.equal(r2.server, "first");
+    assert.equal(r3.server, "first");
+    assert.equal(srv1.getHealthHits(), 1);
+    assert.equal(srv1.getDataHits(), 3);
+
+    // Simulate srv1 dying and environment/service switching to srv2 while still inside 30s TTL.
+    await srv1.stop();
+    process.env.EISENHOWER_BRIDGE_URL = url2;
+
+    // Next call hits dead cached url1 -> ECONNREFUSED -> clears cache -> reconnects to srv2 -> succeeds!
+    const r4 = await client.call("/v1/stats");
+    assert.equal(r4.server, "second");
+    assert.equal(srv2.getHealthHits(), 1);
+    assert.equal(srv2.getDataHits(), 1);
+  } finally {
+    await client.close();
+    await srv1.stop().catch(() => {});
+    await srv2.stop().catch(() => {});
+    if (prevUrl === undefined) delete process.env.EISENHOWER_BRIDGE_URL;
+    else process.env.EISENHOWER_BRIDGE_URL = prevUrl;
+    if (prevToken === undefined) delete process.env.EISENHOWER_AGENT_TOKEN;
+    else process.env.EISENHOWER_AGENT_TOKEN = prevToken;
+    if (prevDbEnv === undefined) delete process.env.EISENHOWER_DB_PATH;
+    else process.env.EISENHOWER_DB_PATH = prevDbEnv;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveApiKey caches keyring lookups with TTL, honors clearKeyringCache/applyAiConfigPatch, and bypasses cache for injected keyringLookup", () => {
+  const { dir, dbPath } = tempDbPath();
+  const db = new AgentTaskDb(dbPath);
+  clearKeyringCache();
+
+  try {
+    db.setSettingsBatch([
+      ["anthropic_api_key_set", "1"],
+      ["openai_api_key_set", "1"],
+    ]);
+
+    // 1. Explicitly injected options.keyringLookup skips cache by default and runs on every call.
+    let injectedCalls = 0;
+    const injected = () => `sk-injected-${++injectedCalls}`;
+    assert.equal(resolveApiKey(db, "anthropic", { env: {}, keyringLookup: injected }), "sk-injected-1");
+    assert.equal(resolveApiKey(db, "anthropic", { env: {}, keyringLookup: injected }), "sk-injected-2");
+    assert.equal(injectedCalls, 2);
+
+    // 2. Cached lookup hits memory cache on repeated calls, and clearKeyringCache(slot) invalidates only that slot.
+    let anthCalls = 0;
+    let openaiCalls = 0;
+    const anthLoader = () => `sk-ant-cached-${++anthCalls}`;
+    const openaiLoader = () => `sk-oai-cached-${++openaiCalls}`;
+
+    assert.equal(
+      resolveApiKey(db, "anthropic", { env: {}, keyringLookup: anthLoader, useKeyringCache: true }),
+      "sk-ant-cached-1",
+    );
+    assert.equal(
+      resolveApiKey(db, "anthropic", { env: {}, keyringLookup: anthLoader, useKeyringCache: true }),
+      "sk-ant-cached-1",
+    );
+    assert.equal(anthCalls, 1);
+
+    assert.equal(
+      resolveApiKey(db, "openai", { env: {}, keyringLookup: openaiLoader, useKeyringCache: true }),
+      "sk-oai-cached-1",
+    );
+    assert.equal(openaiCalls, 1);
+
+    // bypassKeyringCache=true skips the cached value.
+    assert.equal(
+      resolveApiKey(db, "anthropic", {
+        env: {},
+        keyringLookup: anthLoader,
+        useKeyringCache: true,
+        bypassKeyringCache: true,
+      }),
+      "sk-ant-cached-2",
+    );
+    assert.equal(anthCalls, 2);
+
+    // Clearing anthropic_api_key slot leaves openai_api_key cached.
+    clearKeyringCache("anthropic_api_key");
+    assert.equal(
+      resolveApiKey(db, "anthropic", { env: {}, keyringLookup: anthLoader, useKeyringCache: true }),
+      "sk-ant-cached-3",
+    );
+    assert.equal(anthCalls, 3);
+    assert.equal(
+      resolveApiKey(db, "openai", { env: {}, keyringLookup: openaiLoader, useKeyringCache: true }),
+      "sk-oai-cached-1",
+    );
+    assert.equal(openaiCalls, 1);
+
+    // 3. Negative cache caches null results so failed probes are not repeatedly spawned.
+    clearKeyringCache();
+    let missCalls = 0;
+    const missLoader = () => {
+      missCalls++;
+      return null;
+    };
+    assert.equal(
+      resolveApiKey(db, "anthropic", { env: {}, keyringLookup: missLoader, useKeyringCache: true }),
+      null,
+    );
+    assert.equal(
+      resolveApiKey(db, "anthropic", { env: {}, keyringLookup: missLoader, useKeyringCache: true }),
+      null,
+    );
+    assert.equal(missCalls, 1);
+
+    // 4. applyAiConfigPatch clears slot keyring cache when writing or clearing api_key.
+    applyAiConfigPatch(db, {
+      provider: "anthropic",
+      model: "claude-sonnet-5-5",
+      clear_api_key: true,
+    });
+    db.setSettingsBatch([["anthropic_api_key_set", "1"]]);
+    assert.equal(
+      resolveApiKey(db, "anthropic", { env: {}, keyringLookup: missLoader, useKeyringCache: true }),
+      null,
+    );
+    assert.equal(missCalls, 2);
+
+    // 5. Default path without keyringLookup works cleanly on unsupported platform (negative cached).
+    clearKeyringCache();
+    assert.equal(resolveApiKey(db, "anthropic", { env: {}, platform: "unsupported-test-os" }), null);
+  } finally {
+    clearKeyringCache();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("StandaloneAgentServer caches static files with stat revalidation and uses batch DB helpers", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const distDir = path.join(dir, "dist");
+  fs.mkdirSync(path.join(distDir, "assets"), { recursive: true });
+  const indexHtml = path.join(distDir, "index.html");
+  const assetJs = path.join(distDir, "assets", "app-abc123.js");
+  fs.writeFileSync(indexHtml, "<!doctype html><html><body>v1</body></html>", "utf8");
+  fs.writeFileSync(assetJs, "console.log('v1');", "utf8");
+
+  const server = new StandaloneAgentServer({ dbPath, port: 0, token: "static-test-token", distDir });
+  const { url, token } = await server.start();
+
+  try {
+    // 1. Static cache populates and sends Cache-Control headers.
+    const r1 = await fetch(`${url}/`);
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("cache-control"), "no-cache");
+    assert.match(await r1.text(), /v1/);
+    assert.ok(server.staticCache.has(indexHtml));
+
+    const rAsset = await fetch(`${url}/assets/app-abc123.js`);
+    assert.equal(rAsset.status, 200);
+    assert.match(rAsset.headers.get("cache-control") || "", /immutable/);
+    assert.match(await rAsset.text(), /v1/);
+
+    // 2. Updating file on disk invalidates cache via statSync check.
+    fs.writeFileSync(indexHtml, "<!doctype html><html><body>v2-updated</body></html>", "utf8");
+    const r2 = await fetch(`${url}/`);
+    assert.equal(r2.status, 200);
+    assert.match(await r2.text(), /v2-updated/);
+
+    // 3. Batch POST /v1/tasks + POST /v1/popup/submit selected_task_ids work via batch helpers.
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    };
+    const batchRes = await (
+      await fetch(`${url}/v1/tasks`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          tasks: [
+            { title: "批量任务 A", quadrant: 1 },
+            { title: "批量任务 B", quadrant: 2 },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(batchRes.count, 2);
+
+    const submitRes = await (
+      await fetch(`${url}/v1/popup/submit`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          session_id: "sess-batch",
+          action: "submitted",
+          selected_task_ids: [batchRes.created[1].id, batchRes.created[0].id, 999999],
+        }),
+      })
+    ).json();
+    assert.deepEqual(
+      submitRes.selected_tasks.map((t) => t.id),
+      [batchRes.created[1].id, batchRes.created[0].id],
+    );
+  } finally {
+    await server.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

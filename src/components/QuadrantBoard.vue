@@ -38,14 +38,23 @@ const { dragging, slot, outside, settling, ghostSize, ghostEl, setZone, setBody,
     geometry: (q) => columns[q],
   });
 
-// Cards per quadrant; while dragging, the dragged card is replaced by a placeholder at the drop
-// slot. Rebuilt only when the drag starts or ends, not on every pointer frame.
+// Cards per quadrant; while dragging, only the source quadrant filters out the dragged card.
+// Rebuilt only when the drag starts or ends, not on every pointer frame.
 const rows = computed(() => {
-  const id = dragging.value?.id;
+  const drag = dragging.value;
   const out = {} as Record<Quadrant, Task[]>;
   for (const q of quadrants) {
     const list = tasksByQuadrant(q);
-    out[q] = id == null ? list : list.filter((t) => t.id !== id);
+    out[q] = drag && drag.quadrant === q ? list.filter((t) => t.id !== drag.id) : list;
+  }
+  return out;
+});
+
+// Track which quadrants contain tasks with deadlines so minute ticks skip undated columns.
+const hasDueByQuadrant = computed(() => {
+  const out: Record<Quadrant, boolean> = { 1: false, 2: false, 3: false, 4: false };
+  for (const q of quadrants) {
+    out[q] = tasksByQuadrant(q).some((t) => t.due_at != null);
   }
   return out;
 });
@@ -149,8 +158,8 @@ function nudge(task: Task, delta: -1 | 1) {
             :rows="rows[q]"
             :slot-index="dragging && slot?.q === q ? slot.index : null"
             :ghost-height="ghostSize.height"
-            :now="now"
-            @ready="registerColumn(q, $event)"
+            :now="hasDueByQuadrant[q] ? now : undefined"
+            @ready="registerColumn"
             @toggle="toggleTaskDone"
             @remove="deleteTask"
             @pointer-down="onPointerDown"

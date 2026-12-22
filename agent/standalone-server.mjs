@@ -62,10 +62,26 @@ function readJsonBody(req, limitBytes = 4 * 1024 * 1024) {
   });
 }
 
+const commandExistsCache = new Map();
+
 function commandExists(cmd) {
+  const key = `${process.platform}:${cmd}`;
+  if (commandExistsCache.has(key)) {
+    return commandExistsCache.get(key);
+  }
   const probe = process.platform === "win32" ? "where" : "which";
   const res = spawnSync(probe, [cmd], { stdio: "ignore" });
-  return res.status === 0;
+  const exists = res.status === 0;
+  commandExistsCache.set(key, exists);
+  return exists;
+}
+
+function statFileSync(filePath) {
+  try {
+    return fs.statSync(filePath);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -239,6 +255,8 @@ init();
 </html>`;
 }
 
+const FALLBACK_POPUP_BUFFER = Buffer.from(fallbackPopupHtml(), "utf8");
+
 export class StandaloneAgentServer {
   constructor({ dbPath = getDbPath(), port = 0, token = "", distDir = DIST_DIR } = {}) {
     this.db = new AgentTaskDb(dbPath);
@@ -248,6 +266,7 @@ export class StandaloneAgentServer {
     this.server = null;
     this.url = "";
     this.port = 0;
+    this.staticCache = new Map();
 
     this.eventSeq = 0;
     this.events = [];
@@ -354,6 +373,7 @@ export class StandaloneAgentServer {
       await new Promise((resolve) => this.server.close(() => resolve()));
       this.server = null;
     }
+    this.staticCache.clear();
     this.db.close();
   }
 
@@ -386,30 +406,55 @@ export class StandaloneAgentServer {
   }
 
   serveStatic(parsedUrl, res) {
-    const hasDist = fs.existsSync(path.join(this.distDir, "index.html"));
-    if (!hasDist) {
-      const html = fallbackPopupHtml();
+    const indexPath = path.join(this.distDir, "index.html");
+    const indexStat = statFileSync(indexPath);
+    if (!indexStat || !indexStat.isFile()) {
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
-        "Content-Length": Buffer.byteLength(html),
+        "Content-Length": FALLBACK_POPUP_BUFFER.length,
+        "Cache-Control": "no-cache",
       });
-      res.end(html);
+      res.end(FALLBACK_POPUP_BUFFER);
       return;
     }
 
     const reqPath = parsedUrl.pathname === "/" ? "/index.html" : parsedUrl.pathname;
     const safePath = path.normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, "");
     let filePath = path.join(this.distDir, safePath);
-    if (!filePath.startsWith(this.distDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-      filePath = path.join(this.distDir, "index.html");
+    const insideDist =
+      filePath === this.distDir || filePath.startsWith(this.distDir + path.sep);
+    let stat = insideDist ? statFileSync(filePath) : null;
+    if (!stat || !stat.isFile()) {
+      filePath = indexPath;
+      stat = indexStat;
     }
-    const ext = path.extname(filePath).toLowerCase();
-    const content = fs.readFileSync(filePath);
+
+    let entry = this.staticCache.get(filePath);
+    if (!entry || entry.mtimeMs !== stat.mtimeMs || entry.size !== stat.size) {
+      const ext = path.extname(filePath).toLowerCase();
+      const content = fs.readFileSync(filePath);
+      entry = {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        content,
+        contentType: MIME[ext] || "application/octet-stream",
+      };
+      this.staticCache.set(filePath, entry);
+    }
+
+    const isHtml = entry.contentType.startsWith("text/html");
+    const cacheControl = isHtml
+      ? "no-cache"
+      : parsedUrl.pathname.startsWith("/assets/")
+        ? "public, max-age=31536000, immutable"
+        : "public, max-age=300";
+
     res.writeHead(200, {
-      "Content-Type": MIME[ext] || "application/octet-stream",
-      "Content-Length": content.length,
+      "Content-Type": entry.contentType,
+      "Content-Length": entry.content.length,
+      "Cache-Control": cacheControl,
     });
-    res.end(content);
+    res.end(entry.content);
   }
 
   async handleRequest(req, res) {
@@ -530,7 +575,7 @@ export class StandaloneAgentServer {
       const body = await readJsonBody(req);
       if (Array.isArray(body.tasks)) {
         if (!body.tasks.length) throw new Error("tasks 不能为空");
-        const created = body.tasks.map((item) => this.db.createTask(item));
+        const created = this.db.createTasksBatch(body.tasks);
         return { created, count: created.length };
       }
       const task = this.db.createTask(body);
@@ -644,9 +689,7 @@ export class StandaloneAgentServer {
       const selectedIds = Array.isArray(body.selected_task_ids)
         ? body.selected_task_ids.map(Number).filter(Number.isFinite)
         : [];
-      const selectedTasks = selectedIds
-        .map((id) => this.db.getTask(id))
-        .filter(Boolean);
+      const selectedTasks = this.db.getTasksByIds(selectedIds);
 
       const sessionId = body.session_id?.trim() || this.currentPopup.session_id || "";
       const submission = {

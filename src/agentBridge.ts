@@ -226,26 +226,49 @@ export function createHttpTransport(baseUrl: string, token: string): AgentPopupT
     },
     subscribe({ onTasksChanged, onPayload }) {
       let stopped = false;
+      let timer = 0;
       let lastSessionKey = "";
+      const schedule = (delay = 2500) => {
+        if (stopped) return;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => void poll(), delay);
+      };
       const poll = async () => {
         if (stopped) return;
+        if (typeof document !== "undefined" && document.hidden) {
+          schedule(2500);
+          return;
+        }
         try {
           const state = await request<Partial<AgentPopupPayload>>("/v1/popup/state");
+          if (stopped) return;
           const normalized = normalizePopupPayload(state);
           const key = `${normalized.session_id}:${normalized.created_at}:${normalized.waiting}`;
           if (lastSessionKey && key !== lastSessionKey) {
+            lastSessionKey = key;
             onPayload(normalized);
+          } else {
+            lastSessionKey = key;
+            onTasksChanged();
           }
-          lastSessionKey = key;
-          onTasksChanged();
         } catch {
           /* bridge restarting */
         }
+        schedule(2500);
       };
-      const timer = window.setInterval(() => void poll(), 2000);
+      const onVis = () => {
+        if (typeof document !== "undefined" && !document.hidden) schedule(50);
+      };
+      if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", onVis);
+      }
+      schedule(2500);
       return () => {
         stopped = true;
-        window.clearInterval(timer);
+        window.clearTimeout(timer);
+        if (typeof document !== "undefined") {
+          document.removeEventListener("visibilitychange", onVis);
+        }
       };
     },
   };

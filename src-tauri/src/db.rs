@@ -1,7 +1,8 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use chrono::{Local, TimeZone, Utc};
 
 use crate::models::*;
@@ -38,6 +39,8 @@ pub struct Db {
     /// a value above it, so a row written after a reader's watermark always has a larger stamp
     /// and no incremental read can miss it (the wall clock can lag a burst of writes).
     last_stamp: AtomicI64,
+    /// Cached device identifier from `settings` to avoid querying SQLite on every write.
+    device_id_cache: OnceLock<String>,
 }
 
 impl Db {
@@ -50,10 +53,19 @@ impl Db {
         }
         let conn = Connection::open(&path).map_err(|e| e.to_string())?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        for pragma in [
+            "PRAGMA journal_mode = WAL;",
+            "PRAGMA synchronous = NORMAL;",
+            "PRAGMA temp_store = MEMORY;",
+            "PRAGMA cache_size = -16000;",
+        ] {
+            let _ = conn.execute_batch(pragma);
+        }
         let db = Db {
             conn: Mutex::new(conn),
             generation: AtomicU64::new(1),
             last_stamp: AtomicI64::new(0),
+            device_id_cache: OnceLock::new(),
         };
         db.migrate()?;
         Ok(db)
@@ -66,9 +78,18 @@ impl Db {
             conn: Mutex::new(conn),
             generation: AtomicU64::new(1),
             last_stamp: AtomicI64::new(0),
+            device_id_cache: OnceLock::new(),
         };
         db.migrate()?;
         Ok(db)
+    }
+
+    fn device_id_with_conn(&self, conn: &Connection) -> Result<&str, String> {
+        if let Some(id) = self.device_id_cache.get() {
+            return Ok(id.as_str());
+        }
+        let id = device_id_locked(conn)?;
+        Ok(self.device_id_cache.get_or_init(|| id).as_str())
     }
 
     fn generation(&self) -> u64 {
@@ -159,32 +180,67 @@ impl Db {
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare("SELECT value FROM settings WHERE key = ?1")
+            .prepare_cached("SELECT value FROM settings WHERE key = ?1")
             .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query(params![key]).map_err(|e| e.to_string())?;
-        if let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            Ok(Some(row.get(0).map_err(|e| e.to_string())?))
-        } else {
-            Ok(None)
-        }
+        stmt.query_row(params![key], |row| row.get(0))
+            .optional()
+            .map_err(|e| e.to_string())
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )
-        .map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.execute(params![key, value]).map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn delete_setting(&self, key: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])
+        let mut stmt = conn
+            .prepare_cached("DELETE FROM settings WHERE key = ?1")
             .map_err(|e| e.to_string())?;
+        stmt.execute(params![key]).map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn get_all_settings(&self) -> Result<HashMap<String, String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare_cached("SELECT key, value FROM settings")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (k, v) = row.map_err(|e| e.to_string())?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn set_settings_batch(&self, pairs: &[(&str, &str)]) -> Result<(), String> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .map_err(|e| e.to_string())?;
+        for &(key, value) in pairs {
+            stmt.execute(params![key, value]).map_err(|e| e.to_string())?;
+        }
+        drop(stmt);
+        tx.commit().map_err(|e| e.to_string())
     }
 
     // ---- Backup / Restore ----
@@ -207,39 +263,17 @@ impl Db {
         self.import_backup(&backup)
     }
 
-    /// Overwrites local tasks with a WebDAV file in either format (see `parse_webdav_payload`).
+    /// Overwrites local tasks with a WebDAV file in either format (see `parse_webdav_backup`).
     /// Tombstones are kept so a later merge can't resurrect deleted tasks. Returns visible tasks.
+    #[allow(dead_code)]
     pub fn restore_webdav(&self, json: &str) -> Result<usize, String> {
-        let backup = match serde_json::from_str::<SyncEnvelope>(json) {
-            Ok(envelope) => BackupData {
-                version: 2,
-                exported_at: Utc::now().timestamp_millis(),
-                tasks: envelope
-                    .tasks
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, t)| BackupTask {
-                        id: i as i64 + 1,
-                        title: t.title,
-                        description: t.description,
-                        quadrant: t.quadrant,
-                        priority: t.priority,
-                        importance_score: t.importance_score,
-                        urgency_score: t.urgency_score,
-                        done: t.done,
-                        created_at: t.created_at,
-                        completed_at: t.completed_at,
-                        uid: t.uid,
-                        updated_at: t.updated_at,
-                        updated_by: t.updated_by,
-                        deleted_at: t.deleted_at,
-                        due_at: t.due_at,
-                    })
-                    .collect(),
-            },
-            Err(_) => serde_json::from_str(json).map_err(|e| format!("WebDAV 文件解析失败: {}", e))?,
-        };
-        self.import_backup(&backup)?;
+        let (backup, _) = parse_webdav_backup(json)?;
+        self.restore_webdav_parsed(&backup)
+    }
+
+    /// Overwrites local tasks with an already-parsed WebDAV backup to avoid re-deserializing JSON.
+    pub fn restore_webdav_parsed(&self, backup: &BackupData) -> Result<usize, String> {
+        self.import_backup(backup)?;
         Ok(backup.tasks.iter().filter(|t| t.deleted_at.is_none()).count())
     }
 
@@ -266,7 +300,7 @@ impl Db {
         }
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let device = device_id_locked(&tx)?;
+        let device = self.device_id_with_conn(&tx)?;
         let now = Utc::now().timestamp_millis();
         tx.execute("DELETE FROM tasks", params![]).map_err(|e| e.to_string())?;
         let mut insert = tx.prepare_cached(
@@ -282,7 +316,7 @@ impl Db {
                 t.uid.trim().to_string()
             };
             let updated_at = if t.updated_at > 0 { t.updated_at } else { now };
-            let updated_by = if t.updated_by.trim().is_empty() { device.clone() } else { t.updated_by.clone() };
+            let updated_by = if t.updated_by.trim().is_empty() { device } else { t.updated_by.as_str() };
             insert.execute(
                 params![
                     t.id, t.title, t.description, t.quadrant, t.priority,
@@ -310,6 +344,53 @@ impl Db {
     pub fn get_tasks(&self) -> Result<Vec<Task>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         visible_tasks(&conn, None)
+    }
+
+    /// Pending (unfinished, non-deleted) tasks in board order, using the active partial index.
+    pub fn get_pending_tasks(&self) -> Result<Vec<Task>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE deleted_at IS NULL AND done = 0 {TASK_ORDER}"
+            ))
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map(params![], read_task)
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Fetch non-deleted tasks matching `ids`, preserving the caller's ordering under a single lock.
+    pub fn get_tasks_by_ids(&self, ids: &[i64]) -> Result<Vec<Task>, String> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK_SIZE: usize = 500;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut by_id = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(CHUNK_SIZE) {
+            let placeholders = std::iter::repeat("?")
+                .take(chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE deleted_at IS NULL AND id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), read_task)
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let task = row.map_err(|e| e.to_string())?;
+                by_id.insert(task.id, task);
+            }
+        }
+        Ok(ids
+            .iter()
+            .filter_map(|id| by_id.get(id).cloned())
+            .collect())
     }
 
     /// What changed since `watermark`, for the frontend's incremental refresh.
@@ -355,39 +436,31 @@ impl Db {
     }
 
     pub fn create_task(&self, input: &TaskInput) -> Result<Task, String> {
-        let title = input.title.trim();
-        if title.is_empty() {
-            return Err("任务标题不能为空".into());
-        }
-        validate_text(title, &input.description)?;
-        validate_quadrant(input.quadrant)?;
-        validate_priority(input.priority)?;
-        validate_due(input.due_at)?;
-        validate_unit_score("重要性", input.importance_score)?;
-        validate_unit_score("紧急性", input.urgency_score)?;
+        let title = validate_task_input(input)?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
         let uid = uuid::Uuid::new_v4().to_string();
-        let device = device_id_locked(&conn)?;
-        conn.execute(
+        let device = self.device_id_with_conn(&conn)?;
+        conn.prepare_cached(
             "INSERT INTO tasks
                 (title, description, quadrant, priority, importance_score, urgency_score, done, created_at,
                  uid, updated_at, updated_by, due_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                title,
-                input.description,
-                input.quadrant,
-                input.priority,
-                input.importance_score,
-                input.urgency_score,
-                now,
-                uid,
-                now,
-                device,
-                input.due_at
-            ],
         )
+        .map_err(|e| e.to_string())?
+        .execute(params![
+            title,
+            input.description,
+            input.quadrant,
+            input.priority,
+            input.importance_score,
+            input.urgency_score,
+            now,
+            uid,
+            now,
+            device,
+            input.due_at
+        ])
         .map_err(|e| e.to_string())?;
         let id = conn.last_insert_rowid();
         Ok(Task {
@@ -405,6 +478,67 @@ impl Db {
         })
     }
 
+    /// Create multiple tasks atomically in a single transaction.
+    /// Validates every input before acquiring the database lock so an error writes nothing.
+    pub fn create_tasks_batch(&self, inputs: &[TaskInput]) -> Result<Vec<Task>, String> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut trimmed_titles = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            trimmed_titles.push(validate_task_input(input)?);
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let device = self.device_id_with_conn(&tx)?;
+        let base_now = Utc::now().timestamp_millis();
+        let mut insert = tx
+            .prepare_cached(
+                "INSERT INTO tasks
+                    (title, description, quadrant, priority, importance_score, urgency_score, done, created_at,
+                     uid, updated_at, updated_by, due_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11)",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut created = Vec::with_capacity(inputs.len());
+        for (input, title) in inputs.iter().zip(trimmed_titles.into_iter()) {
+            let now = self.next_stamp(base_now);
+            let uid = uuid::Uuid::new_v4().to_string();
+            insert
+                .execute(params![
+                    title,
+                    input.description,
+                    input.quadrant,
+                    input.priority,
+                    input.importance_score,
+                    input.urgency_score,
+                    now,
+                    uid,
+                    now,
+                    device,
+                    input.due_at
+                ])
+                .map_err(|e| e.to_string())?;
+            let id = tx.last_insert_rowid();
+            created.push(Task {
+                id,
+                title: title.to_string(),
+                description: input.description.clone(),
+                quadrant: input.quadrant,
+                priority: input.priority,
+                importance_score: input.importance_score,
+                urgency_score: input.urgency_score,
+                done: false,
+                created_at: now,
+                completed_at: None,
+                due_at: input.due_at,
+            });
+        }
+        drop(insert);
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(created)
+    }
+
     pub fn update_task(&self, input: &TaskUpdate) -> Result<(), String> {
         let title = input.title.trim();
         if title.is_empty() {
@@ -416,7 +550,7 @@ impl Db {
         validate_due(input.due_at)?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
-        let device = device_id_locked(&conn)?;
+        let device = self.device_id_with_conn(&conn)?;
         let changed = conn
             .execute(
                 "UPDATE tasks
@@ -447,7 +581,7 @@ impl Db {
         let new_done = 1 - done;
         let now = self.next_stamp(Utc::now().timestamp_millis());
         let completed_at = if new_done == 1 { Some(now) } else { None };
-        let device = device_id_locked(&conn)?;
+        let device = self.device_id_with_conn(&conn)?;
         conn.execute(
             "UPDATE tasks
              SET done = ?1, completed_at = ?2,
@@ -486,7 +620,7 @@ impl Db {
         }
         let now = self.next_stamp(Utc::now().timestamp_millis());
         let completed_at = if target == 1 { Some(now) } else { None };
-        let device = device_id_locked(&conn)?;
+        let device = self.device_id_with_conn(&conn)?;
         conn.execute(
             "UPDATE tasks
              SET done = ?1, completed_at = ?2,
@@ -501,7 +635,7 @@ impl Db {
     pub fn delete_task(&self, id: i64) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
-        let device = device_id_locked(&conn)?;
+        let device = self.device_id_with_conn(&conn)?;
         conn.execute(
             "UPDATE tasks
              SET deleted_at = ?1,
@@ -529,7 +663,7 @@ impl Db {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
-        let device = device_id_locked(&tx)?;
+        let device = self.device_id_with_conn(&tx)?;
         let mut update = tx.prepare_cached(
             "UPDATE tasks
              SET quadrant = ?1, priority = ?2,
@@ -567,7 +701,7 @@ impl Db {
             return Ok(ids);
         }
         let now = self.next_stamp(Utc::now().timestamp_millis());
-        let device = device_id_locked(&tx)?;
+        let device = self.device_id_with_conn(&tx)?;
         tx.execute(
             "UPDATE tasks
              SET deleted_at = ?1,
@@ -589,7 +723,7 @@ impl Db {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
-        let device = device_id_locked(&tx)?;
+        let device = self.device_id_with_conn(&tx)?;
         let mut restored = 0usize;
         let mut update = tx.prepare_cached(
             "UPDATE tasks
@@ -754,22 +888,14 @@ impl Db {
     /// Returns (importance_bias, urgency_bias) — how much to shift future AI scores.
     pub fn get_calibration_bias(&self) -> Result<(f64, f64), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let (_, imp_bias, urg_bias) = feedback_calibration(&conn)?;
+        let (_, _, imp_bias, urg_bias) = feedback_summary(&conn)?;
         Ok((imp_bias, urg_bias))
     }
 
     pub fn get_learning_stats(&self) -> Result<LearningStats, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        // Count and both averages come from the same pass over the feedback table.
-        let (total, imp_bias, urg_bias) = feedback_calibration(&conn)?;
-
-        let correct: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM feedback WHERE ai_quadrant = user_quadrant",
-                params![],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
+        // Count, accuracy numerator, and both averages come from a single pass over feedback.
+        let (total, correct, imp_bias, urg_bias) = feedback_summary(&conn)?;
         let accuracy = if total > 0 {
             correct as f64 / total as f64
         } else {
@@ -777,7 +903,7 @@ impl Db {
         };
 
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, task_title, ai_importance, ai_urgency, ai_quadrant,
                         user_importance, user_urgency, user_quadrant, created_at
                  FROM feedback ORDER BY created_at DESC LIMIT 10",
@@ -813,8 +939,11 @@ impl Db {
     }
 
     pub fn device_id(&self) -> Result<String, String> {
+        if let Some(id) = self.device_id_cache.get() {
+            return Ok(id.clone());
+        }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        device_id_locked(&conn)
+        self.device_id_with_conn(&conn).map(str::to_string)
     }
 
     pub fn sync_port(&self) -> Result<u16, String> {
@@ -872,47 +1001,10 @@ impl Db {
         self.set_setting("sync_ai_key", if enabled { "1" } else { "0" })
     }
 
-    fn has_secret_setting(&self, name: &str) -> Result<bool, String> {
-        Ok(self.get_setting(&format!("{name}_set"))?.as_deref() == Some("1")
-            || self
-                .get_setting(name)?
-                .is_some_and(|v| !v.trim().is_empty()))
-    }
-
     /// (provider, base_url, model, saved_at) —— 本机当前的 AI 配置。
     pub fn ai_config_snapshot(&self) -> Result<(String, String, String, i64), String> {
-        let raw_provider = self.get_setting("ai_provider")?;
-        let base_url = self.get_setting("ai_base_url")?.unwrap_or_default();
-        let model = self.get_setting("ai_model")?.unwrap_or_default();
-        let provider = match raw_provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(p) => p.to_string(),
-            None => {
-                let jevai_set = self.has_secret_setting("api_key")?;
-                let openai_set = self.has_secret_setting("openai_api_key")?;
-                let anthropic_set = self.has_secret_setting("anthropic_api_key")?;
-                let url_l = base_url.to_lowercase();
-                let model_l = model.to_lowercase();
-                if url_l.contains("anthropic.com") || model_l.starts_with("claude-") {
-                    "anthropic".into()
-                } else if url_l.contains("typesafe.ai")
-                    || url_l.contains("/systemone")
-                    || model_l.starts_with("jev-")
-                {
-                    "jevai".into()
-                } else if jevai_set && !openai_set && !anthropic_set && base_url.trim().is_empty() {
-                    "jevai".into()
-                } else if anthropic_set && !openai_set && base_url.trim().is_empty() {
-                    "anthropic".into()
-                } else {
-                    "openai".into()
-                }
-            }
-        };
-        let saved_at = self
-            .get_setting("ai_saved_at")?
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(0);
-        Ok((provider, base_url, model, saved_at))
+        let settings = self.get_all_settings()?;
+        Ok(ai_config_snapshot_from_map(&settings))
     }
 
     /// 记下「AI 配置是什么时候在这台设备上保存的」，同步时用来比较新旧。
@@ -924,10 +1016,12 @@ impl Db {
     /// 本机已保存任意 key 或有效配置且 `remote.saved_at <= local_saved` 时绝不覆盖。
     /// 返回是否真的改了本机配置。
     pub fn adopt_remote_ai(&self, remote: &SyncAiSettings) -> Result<bool, String> {
-        let (_local_provider, local_base, local_model, local_saved) = self.ai_config_snapshot()?;
-        let local_has_any_key = self.has_secret_setting("api_key")?
-            || self.has_secret_setting("openai_api_key")?
-            || self.has_secret_setting("anthropic_api_key")?;
+        let settings = self.get_all_settings()?;
+        let (_local_provider, local_base, local_model, local_saved) =
+            ai_config_snapshot_from_map(&settings);
+        let local_has_any_key = has_secret_setting_in_map(&settings, "api_key")
+            || has_secret_setting_in_map(&settings, "openai_api_key")
+            || has_secret_setting_in_map(&settings, "anthropic_api_key");
         let has_local = local_saved > 0
             || local_has_any_key
             || !local_base.trim().is_empty()
@@ -935,25 +1029,35 @@ impl Db {
         if has_local && remote.saved_at <= local_saved {
             return Ok(false);
         }
-        if remote.provider.trim().is_empty() && remote.api_key.is_none() {
+        let remote_provider = remote.provider.trim();
+        if remote_provider.is_empty() && remote.api_key.is_none() {
             return Ok(false);
         }
-        if !remote.provider.trim().is_empty() {
-            self.set_setting("ai_provider", remote.provider.trim())?;
+        let remote_base_url = remote.base_url.trim();
+        let remote_model = remote.model.trim();
+        let remote_capabilities = remote.capabilities.trim();
+
+        let mut updates: Vec<(String, String)> = Vec::with_capacity(7);
+        if !remote_provider.is_empty() {
+            updates.push(("ai_provider".into(), remote_provider.into()));
         }
-        if !remote.base_url.trim().is_empty() || !remote.provider.trim().is_empty() {
-            self.set_setting("ai_base_url", remote.base_url.trim())?;
+        if !remote_base_url.is_empty() || !remote_provider.is_empty() {
+            updates.push(("ai_base_url".into(), remote_base_url.into()));
         }
-        if !remote.model.trim().is_empty() || !remote.provider.trim().is_empty() {
-            self.set_setting("ai_model", remote.model.trim())?;
+        if !remote_model.is_empty() || !remote_provider.is_empty() {
+            updates.push(("ai_model".into(), remote_model.into()));
         }
-        if !remote.capabilities.trim().is_empty() || !remote.provider.trim().is_empty() {
-            self.set_setting("ai_capabilities", remote.capabilities.trim())?;
+        if !remote_capabilities.is_empty() || !remote_provider.is_empty() {
+            updates.push(("ai_capabilities".into(), remote_capabilities.into()));
         }
-        let target_provider = if !remote.provider.trim().is_empty() {
-            remote.provider.trim().to_string()
+        let target_provider = if !remote_provider.is_empty() {
+            remote_provider.to_string()
         } else {
-            self.ai_config_snapshot()?.0
+            let mut merged = settings;
+            for (k, v) in &updates {
+                merged.insert(k.clone(), v.clone());
+            }
+            ai_config_snapshot_from_map(&merged).0
         };
         let normalized_provider = match target_provider.to_lowercase().as_str() {
             "openai" | "openai-compatible" | "openai_compatible" | "ollama" | "deepseek"
@@ -963,22 +1067,27 @@ impl Db {
             _ => None,
         };
         if let Some(provider) = normalized_provider {
-            if !remote.base_url.trim().is_empty() || !remote.provider.trim().is_empty() {
-                self.set_setting(
-                    &format!("ai_profile_{provider}_base_url"),
-                    remote.base_url.trim(),
-                )?;
+            if !remote_base_url.is_empty() || !remote_provider.is_empty() {
+                updates.push((
+                    format!("ai_profile_{provider}_base_url"),
+                    remote_base_url.into(),
+                ));
             }
-            if !remote.model.trim().is_empty() || !remote.provider.trim().is_empty() {
-                self.set_setting(
-                    &format!("ai_profile_{provider}_model"),
-                    remote.model.trim(),
-                )?;
+            if !remote_model.is_empty() || !remote_provider.is_empty() {
+                updates.push((
+                    format!("ai_profile_{provider}_model"),
+                    remote_model.into(),
+                ));
             }
         }
         if remote.saved_at > 0 {
-            self.set_setting("ai_saved_at", &remote.saved_at.to_string())?;
+            updates.push(("ai_saved_at".into(), remote.saved_at.to_string()));
         }
+        let pairs: Vec<(&str, &str)> = updates
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        self.set_settings_batch(&pairs)?;
         Ok(true)
     }
 
@@ -1124,6 +1233,7 @@ fn watermark_of(conn: &Connection) -> Result<i64, String> {
 }
 
 fn ensure_sync_columns(conn: &Connection) -> Result<(), String> {
+    let columns = task_columns(conn)?;
     for (column, ddl) in [
         ("uid", "uid TEXT"),
         ("updated_at", "updated_at INTEGER NOT NULL DEFAULT 0"),
@@ -1131,7 +1241,7 @@ fn ensure_sync_columns(conn: &Connection) -> Result<(), String> {
         ("deleted_at", "deleted_at INTEGER"),
         ("due_at", "due_at INTEGER"),
     ] {
-        if !has_column(conn, column)? {
+        if !columns.contains(column) {
             conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {ddl}"), [])
                 .map_err(|e| e.to_string())?;
         }
@@ -1185,7 +1295,27 @@ fn ensure_sync_columns(conn: &Connection) -> Result<(), String> {
         "CREATE INDEX IF NOT EXISTS idx_tasks_active_order
          ON tasks(done ASC, priority DESC, id ASC) WHERE deleted_at IS NULL",
         [],
-    ).map_err(|e| e.to_string())?;
+    )
+    .map_err(|e| e.to_string())?;
+    // Incremental delta queries & watermark lookup scan by updated_at.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_updated_at ON tasks(updated_at)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    // Overdue task count / filter query.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_overdue
+         ON tasks(due_at) WHERE done = 0 AND deleted_at IS NULL AND due_at IS NOT NULL",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    // Recent feedback list ordered newest first.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_feedback_created_at ON feedback(created_at DESC)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1241,19 +1371,72 @@ fn duplicate_uid_rows(conn: &Connection) -> Result<Vec<i64>, String> {
     Ok(duplicates)
 }
 
-fn has_column(conn: &Connection, column: &str) -> Result<bool, String> {
+fn task_columns(conn: &Connection) -> Result<HashSet<String>, String> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(tasks)")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(1))
         .map_err(|e| e.to_string())?;
+    let mut columns = HashSet::new();
     for name in rows {
-        if name.map_err(|e| e.to_string())? == column {
-            return Ok(true);
-        }
+        columns.insert(name.map_err(|e| e.to_string())?);
     }
-    Ok(false)
+    Ok(columns)
+}
+
+fn has_secret_setting_in_map(map: &HashMap<String, String>, name: &str) -> bool {
+    map.get(&format!("{name}_set")).map(String::as_str) == Some("1")
+        || map.get(name).is_some_and(|v| !v.trim().is_empty())
+}
+
+fn ai_config_snapshot_from_map(map: &HashMap<String, String>) -> (String, String, String, i64) {
+    let raw_provider = map.get("ai_provider").map(String::as_str);
+    let base_url = map.get("ai_base_url").cloned().unwrap_or_default();
+    let model = map.get("ai_model").cloned().unwrap_or_default();
+    let provider = match raw_provider.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => p.to_string(),
+        None => {
+            let jevai_set = has_secret_setting_in_map(map, "api_key");
+            let openai_set = has_secret_setting_in_map(map, "openai_api_key");
+            let anthropic_set = has_secret_setting_in_map(map, "anthropic_api_key");
+            let url_l = base_url.to_lowercase();
+            let model_l = model.to_lowercase();
+            if url_l.contains("anthropic.com") || model_l.starts_with("claude-") {
+                "anthropic".into()
+            } else if url_l.contains("typesafe.ai")
+                || url_l.contains("/systemone")
+                || model_l.starts_with("jev-")
+            {
+                "jevai".into()
+            } else if jevai_set && !openai_set && !anthropic_set && base_url.trim().is_empty() {
+                "jevai".into()
+            } else if anthropic_set && !openai_set && base_url.trim().is_empty() {
+                "anthropic".into()
+            } else {
+                "openai".into()
+            }
+        }
+    };
+    let saved_at = map
+        .get("ai_saved_at")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    (provider, base_url, model, saved_at)
+}
+
+fn validate_task_input<'a>(input: &'a TaskInput) -> Result<&'a str, String> {
+    let title = input.title.trim();
+    if title.is_empty() {
+        return Err("任务标题不能为空".into());
+    }
+    validate_text(title, &input.description)?;
+    validate_quadrant(input.quadrant)?;
+    validate_priority(input.priority)?;
+    validate_due(input.due_at)?;
+    validate_unit_score("重要性", input.importance_score)?;
+    validate_unit_score("紧急性", input.urgency_score)?;
+    Ok(title)
 }
 
 fn device_id_locked(conn: &Connection) -> Result<String, String> {
@@ -1333,6 +1516,43 @@ fn sync_tasks(conn: &Connection) -> Result<Vec<SyncTask>, String> {
         .map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], read_sync_task).map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// Parses a WebDAV file once for restore, returning both the `BackupData` and any bundled AI config.
+pub fn parse_webdav_backup(json: &str) -> Result<(BackupData, Option<SyncAiSettings>), String> {
+    if let Ok(envelope) = serde_json::from_str::<SyncEnvelope>(json) {
+        let ai = envelope.ai;
+        let backup = BackupData {
+            version: 2,
+            exported_at: Utc::now().timestamp_millis(),
+            tasks: envelope
+                .tasks
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| BackupTask {
+                    id: i as i64 + 1,
+                    title: t.title,
+                    description: t.description,
+                    quadrant: t.quadrant,
+                    priority: t.priority,
+                    importance_score: t.importance_score,
+                    urgency_score: t.urgency_score,
+                    done: t.done,
+                    created_at: t.created_at,
+                    completed_at: t.completed_at,
+                    uid: t.uid,
+                    updated_at: t.updated_at,
+                    updated_by: t.updated_by,
+                    deleted_at: t.deleted_at,
+                    due_at: t.due_at,
+                })
+                .collect(),
+        };
+        return Ok((backup, ai));
+    }
+    let backup: BackupData =
+        serde_json::from_str(json).map_err(|e| format!("WebDAV 文件解析失败: {}", e))?;
+    Ok((backup, None))
 }
 
 /// Reads a WebDAV file for merging: `None` (file missing) is an empty remote, a
@@ -1453,25 +1673,27 @@ fn validate_sync_task(task: &SyncTask) -> Result<(), String> {
 }
 
 
-/// (corrections, importance bias, urgency bias) in one pass over the feedback table.
-fn feedback_calibration(conn: &Connection) -> Result<(i64, f64, f64), String> {
-    let (count, imp_avg, urg_avg): (i64, Option<f64>, Option<f64>) = conn
+/// (corrections, accurate count, importance bias, urgency bias) in one pass over the feedback table.
+fn feedback_summary(conn: &Connection) -> Result<(i64, i64, f64, f64), String> {
+    let (count, correct, imp_avg, urg_avg): (i64, i64, Option<f64>, Option<f64>) = conn
         .query_row(
             "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN ai_quadrant = user_quadrant THEN 1 ELSE 0 END), 0),
                     AVG(user_importance - ai_importance),
                     AVG(user_urgency - ai_urgency)
              FROM feedback",
             params![],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .map_err(|e| e.to_string())?;
     if count == 0 {
-        return Ok((0, 0.0, 0.0));
+        return Ok((0, 0, 0.0, 0.0));
     }
     // Soften bias: with few samples, trust AI more; with many, trust user more.
     let weight = (count as f64 / (count as f64 + 5.0)).min(0.6);
     Ok((
         count,
+        correct,
         imp_avg.unwrap_or(0.0) * weight,
         urg_avg.unwrap_or(0.0) * weight,
     ))
@@ -2126,6 +2348,180 @@ mod tests {
         assert_eq!(b.restore_webdav(file.as_deref().unwrap()).unwrap(), 1);
         assert_eq!(titles(&b), vec!["kept"]);
         assert_eq!(b.sync_snapshot().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn create_tasks_batch_is_atomic_and_validates_all_inputs() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.create_tasks_batch(&[]).unwrap().is_empty());
+
+        // Invalid second task must reject the whole batch before writing anything.
+        let bad = vec![input("valid", 1, 80.0), input("   ", 2, 50.0)];
+        assert!(db.create_tasks_batch(&bad).is_err());
+        assert!(db.get_tasks().unwrap().is_empty());
+
+        let good = vec![
+            input("  first  ", 1, 90.0),
+            input("second", 2, 60.0),
+            input("third", 3, 40.0),
+        ];
+        let created = db.create_tasks_batch(&good).unwrap();
+        assert_eq!(created.len(), 3);
+        assert_eq!(created[0].title, "first");
+        assert_eq!(created[1].title, "second");
+        assert_eq!(created[2].title, "third");
+        assert!(created[0].id < created[1].id && created[1].id < created[2].id);
+        assert_eq!(db.get_tasks().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn get_tasks_by_ids_preserves_order_and_skips_missing_or_deleted() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.get_tasks_by_ids(&[]).unwrap().is_empty());
+
+        let a = db.create_task(&input("a", 1, 50.0)).unwrap();
+        let b = db.create_task(&input("b", 2, 60.0)).unwrap();
+        let c = db.create_task(&input("c", 3, 70.0)).unwrap();
+        db.delete_task(b.id).unwrap();
+
+        let got = db.get_tasks_by_ids(&[c.id, 9999, b.id, a.id]).unwrap();
+        let got_ids: Vec<i64> = got.iter().map(|t| t.id).collect();
+        assert_eq!(got_ids, vec![c.id, a.id]);
+    }
+
+    #[test]
+    fn settings_batch_write_and_full_snapshot_read() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_settings_batch(&[]).unwrap();
+        db.set_settings_batch(&[("k1", "v1"), ("k2", "v2"), ("theme", "dark")])
+            .unwrap();
+        db.set_settings_batch(&[("k2", "v2-updated"), ("k3", "v3")])
+            .unwrap();
+
+        let all = db.get_all_settings().unwrap();
+        assert_eq!(all.get("k1").map(String::as_str), Some("v1"));
+        assert_eq!(all.get("k2").map(String::as_str), Some("v2-updated"));
+        assert_eq!(all.get("k3").map(String::as_str), Some("v3"));
+        assert_eq!(all.get("theme").map(String::as_str), Some("dark"));
+    }
+
+    #[test]
+    fn get_pending_tasks_filters_out_done_and_deleted_in_board_order() {
+        let db = Db::open_in_memory().unwrap();
+        let low = db.create_task(&input("low", 2, 30.0)).unwrap();
+        let high = db.create_task(&input("high", 1, 90.0)).unwrap();
+        let done = db.create_task(&input("done", 1, 95.0)).unwrap();
+        let deleted = db.create_task(&input("deleted", 1, 99.0)).unwrap();
+
+        db.set_done(done.id, true).unwrap();
+        db.delete_task(deleted.id).unwrap();
+
+        let pending = db.get_pending_tasks().unwrap();
+        let ids: Vec<i64> = pending.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![high.id, low.id]);
+        assert!(pending.iter().all(|t| !t.done));
+    }
+
+    #[test]
+    fn new_indexes_exist_and_explain_query_plan_uses_them() {
+        let db = Db::open_in_memory().unwrap();
+        // Seed realistic rows so SQLite's planner statistics reflect partial-index selectivity.
+        let mut batch = Vec::new();
+        for i in 0..30 {
+            batch.push(input(&format!("open-{i}"), 2, 50.0));
+        }
+        for i in 0..3 {
+            let mut t = input(&format!("due-{i}"), 1, 80.0);
+            t.due_at = Some(500 + i);
+            batch.push(t);
+        }
+        db.create_tasks_batch(&batch).unwrap();
+
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch("ANALYZE;").unwrap();
+
+        for idx in [
+            "idx_tasks_updated_at",
+            "idx_tasks_overdue",
+            "idx_feedback_created_at",
+        ] {
+            assert!(has_index(&conn, idx).unwrap(), "missing index {idx}");
+        }
+
+        let explain = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        let updated_plan = explain("SELECT COALESCE(MAX(updated_at), 0) FROM tasks");
+        assert!(
+            updated_plan.iter().any(|l| l.contains("idx_tasks_updated_at")),
+            "{updated_plan:?}"
+        );
+
+        let overdue_plan = explain(
+            "SELECT COUNT(*) FROM tasks
+             WHERE done = 0 AND deleted_at IS NULL AND due_at IS NOT NULL AND due_at < 1000",
+        );
+        assert!(
+            overdue_plan.iter().any(|l| l.contains("idx_tasks_overdue")),
+            "{overdue_plan:?}"
+        );
+
+        let feedback_plan = explain(
+            "SELECT id, task_title FROM feedback ORDER BY created_at DESC LIMIT 10",
+        );
+        assert!(
+            feedback_plan.iter().any(|l| l.contains("idx_feedback_created_at")),
+            "{feedback_plan:?}"
+        );
+        assert!(
+            !feedback_plan.iter().any(|l| l.contains("TEMP B-TREE")),
+            "{feedback_plan:?}"
+        );
+
+        let pending_plan = explain(
+            "SELECT id, title, description, quadrant, priority,
+                    importance_score, urgency_score, done, created_at, completed_at, due_at
+             FROM tasks WHERE deleted_at IS NULL AND done = 0 ORDER BY done ASC, priority DESC, id ASC",
+        );
+        assert!(
+            pending_plan.iter().any(|l| l.contains("idx_tasks_active_order")),
+            "{pending_plan:?}"
+        );
+        assert!(
+            !pending_plan.iter().any(|l| l.contains("TEMP B-TREE")),
+            "{pending_plan:?}"
+        );
+    }
+
+    #[test]
+    fn learning_stats_single_pass_computes_accuracy_and_bias() {
+        let db = Db::open_in_memory().unwrap();
+        let empty = db.get_learning_stats().unwrap();
+        assert_eq!(empty.total_corrections, 0);
+        assert_eq!(empty.accuracy_rate, 1.0);
+
+        db.record_feedback("t1", 2.0, 2.0, 2, 3.0, 2.0, 2).unwrap();
+        db.record_feedback("t2", 2.0, 1.0, 4, 3.0, 3.0, 1).unwrap();
+        let stats = db.get_learning_stats().unwrap();
+        assert_eq!(stats.total_corrections, 2);
+        assert!((stats.accuracy_rate - 0.5).abs() < 1e-9);
+        assert!(stats.importance_bias > 0.0);
+        assert!(stats.urgency_bias > 0.0);
+        assert_eq!(stats.recent_corrections.len(), 2);
+    }
+
+    #[test]
+    fn device_id_cache_returns_consistent_id() {
+        let db = Db::open_in_memory().unwrap();
+        let first = db.device_id().unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(db.device_id().unwrap(), first);
+        assert_eq!(db.get_setting("device_id").unwrap().as_deref(), Some(first.as_str()));
     }
 
 }

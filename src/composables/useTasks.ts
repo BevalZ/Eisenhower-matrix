@@ -45,7 +45,7 @@ function invalidateTaskCache() {
 }
 
 function applyTasks(delta: TaskDelta) {
-  tasks.value = applyTaskDelta(tasks.value, delta);
+  tasks.value = applyTaskDelta(tasks.value, delta, taskIndex.value);
   cursor = { generation: delta.generation, watermark: delta.watermark };
   deltasSinceFull = delta.full ? 0 : deltasSinceFull + 1;
   tasksLoaded.value = true;
@@ -355,13 +355,21 @@ async function syncAllPeers(): Promise<SyncResult> {
   return result;
 }
 
-const sortedTasks = computed(() => [...tasks.value].sort(compareTasks));
+function sameListRef(a: Task[] | undefined, b: Task[]): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 
-/** Board order, grouped once per change instead of re-filtering the list on every read. */
-const byQuadrant = computed<Record<Quadrant, Task[]>>(() => {
-  const out: Record<Quadrant, Task[]> = { 1: [], 2: [], 3: [], 4: [] };
-  for (const task of sortedTasks.value) out[task.quadrant].push(task);
-  return out;
+/** Board order, bucketed per quadrant and sorted independently; unchanged quadrants retain their array identity. */
+const byQuadrant = computed<Record<Quadrant, Task[]>>((prev) => {
+  const buckets: Record<Quadrant, Task[]> = { 1: [], 2: [], 3: [], 4: [] };
+  for (const task of tasks.value) buckets[task.quadrant].push(task);
+  for (const q of [1, 2, 3, 4] as Quadrant[]) {
+    buckets[q].sort(compareTasks);
+    if (prev && sameListRef(prev[q], buckets[q])) buckets[q] = prev[q];
+  }
+  return buckets;
 });
 
 /** Read-only view of one quadrant in board order; never mutate the returned array. */

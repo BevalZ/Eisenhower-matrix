@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from "vue";
+import { ref, onMounted, onBeforeUnmount, computed } from "vue";
 import { useAppEvent } from "../composables/useAppEvent";
 import { createRefreshQueue } from "../refreshQueue";
 import { useTasks } from "../composables/useTasks";
@@ -10,6 +10,7 @@ const stats = ref<StatsSummary | null>(null);
 const loading = ref(true);
 const error = ref("");
 const refresh = createRefreshQueue(getStats, (value) => { stats.value = value; });
+let pendingHiddenRefresh = false;
 
 async function refreshStats(quiet = false) {
   if (!quiet) loading.value = true;
@@ -25,8 +26,27 @@ async function refreshStats(quiet = false) {
   }
 }
 
-useAppEvent("tasks-changed", () => { void refreshStats(true); });
-onMounted(() => { void refreshStats(); });
+function onVisibilityChange() {
+  if (!document.hidden && pendingHiddenRefresh) {
+    pendingHiddenRefresh = false;
+    void refreshStats(true);
+  }
+}
+
+useAppEvent("tasks-changed", () => {
+  if (document.hidden) {
+    pendingHiddenRefresh = true;
+    return;
+  }
+  void refreshStats(true);
+});
+onMounted(() => {
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  void refreshStats();
+});
+onBeforeUnmount(() => {
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+});
 
 const quadrants: Quadrant[] = [1, 2, 3, 4];
 // Bars scale to the busiest day instead of capping at 4 tasks.

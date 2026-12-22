@@ -34,28 +34,32 @@ export function useDueReminders(tasks: Ref<Task[]>, move: (task: Task, q: Quadra
   const seen = loadSeen();
   let timer: ReturnType<typeof setInterval> | undefined;
 
-  function check() {
+  function check(updateClock = true) {
     if (document.hidden || !ready.value) return;
-    now.value = Date.now();
+    const currentNow = Date.now();
+    let hasDated = false;
     let changed = false;
     const activeKeys = new Set<string>();
     for (const task of tasks.value) {
-      if (task.done || task.due_at == null) continue;
+      if (task.due_at == null) continue;
+      hasDated = true;
+      if (task.done) continue;
       activeKeys.add(`${task.id}:${task.due_at}:soon`);
       activeKeys.add(`${task.id}:${task.due_at}:overdue`);
-      const state = dueState(task.due_at, now.value);
+      const state = dueState(task.due_at, currentNow);
       if (state === "later") continue;
       const key = `${task.id}:${task.due_at}:${state}`;
       if (seen.has(key)) continue;
       seen.add(key);
       changed = true;
-      const target = urgentTarget(task, now.value);
+      const target = urgentTarget(task, currentNow);
       show(state === "overdue" ? `「${task.title}」已过截止时间` : `「${task.title}」将在 48 小时内截止`, {
         kind: state === "overdue" ? "error" : "info",
         duration: 10_000,
         action: target ? { label: `移到${QUADRANT_META[target].name}`, run: () => move(task, target) } : undefined,
       });
     }
+    if (updateClock && hasDated) now.value = currentNow;
     for (const key of seen) {
       if (!activeKeys.has(key)) { seen.delete(key); changed = true; }
     }
@@ -65,8 +69,8 @@ export function useDueReminders(tasks: Ref<Task[]>, move: (task: Task, q: Quadra
   function updateTimer() {
     clearInterval(timer);
     if (!document.hidden) {
-      check();
-      timer = setInterval(check, 60_000);
+      check(true);
+      timer = setInterval(() => check(true), 60_000);
     }
   }
 
@@ -91,7 +95,7 @@ export function useDueReminders(tasks: Ref<Task[]>, move: (task: Task, q: Quadra
       }
       return signature;
     },
-    check,
+    () => check(false),
   );
 
   return { now };

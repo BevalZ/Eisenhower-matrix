@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::net::{IpAddr, SocketAddr};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -308,6 +308,21 @@ impl AgentControl {
         Err(rx)
     }
 
+    /// Remove closed `oneshot::Sender`s (e.g. after timeout) and drop empty session entries.
+    pub fn prune_closed_waiters(&self, session_id: &str) {
+        if let Ok(mut guard) = self.popup.lock() {
+            let empty = if let Some(list) = guard.waiters.get_mut(session_id) {
+                list.retain(|tx| !tx.is_closed());
+                list.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                guard.waiters.remove(session_id);
+            }
+        }
+    }
+
     pub fn get_submission(&self, session_id: &str) -> Option<AgentPopupSubmission> {
         self.popup
             .lock()
@@ -382,12 +397,7 @@ impl AgentControl {
             notify_tasks_changed();
         }
 
-        let mut selected_tasks = Vec::new();
-        for &id in &input.selected_task_ids {
-            if let Ok(Some(task)) = db.get_task(id) {
-                selected_tasks.push(task);
-            }
-        }
+        let selected_tasks = db.get_tasks_by_ids(&input.selected_task_ids)?;
 
         let session_id = if input.session_id.trim().is_empty() {
             self.current_popup().session_id
@@ -1004,7 +1014,12 @@ async fn dispatch_bridge(
         }
 
         ("GET", "/v1/tasks") => {
-            let tasks = filter_tasks(db.get_tasks().map_err(err_500)?, &req.query);
+            let raw_tasks = if effective_done_filter(&req.query) == Some(false) {
+                db.get_pending_tasks().map_err(err_500)?
+            } else {
+                db.get_tasks().map_err(err_500)?
+            };
+            let tasks = filter_tasks(raw_tasks, &req.query);
             Ok(json!({
                 "count": tasks.len(),
                 "tasks": tasks,
@@ -1016,11 +1031,9 @@ async fn dispatch_bridge(
                 if batch.tasks.is_empty() {
                     return Err(("400 Bad Request", "tasks 不能为空".into()));
                 }
-                let mut created = Vec::with_capacity(batch.tasks.len());
-                for raw in &batch.tasks {
-                    let input = normalize_create_input(raw);
-                    created.push(db.create_task(&input).map_err(err_400)?);
-                }
+                let inputs: Vec<TaskInput> =
+                    batch.tasks.iter().map(normalize_create_input).collect();
+                let created = db.create_tasks_batch(&inputs).map_err(err_400)?;
                 notify_tasks_changed();
                 Ok(json!({ "created": created, "count": created.len() }))
             } else {
@@ -1104,11 +1117,14 @@ async fn dispatch_bridge(
                         "status": submission.action,
                         "result": submission,
                     })),
-                    _ => Ok(json!({
-                        "session_id": payload.session_id,
-                        "status": "timeout",
-                        "message": "等待用户交互超时，小窗口仍保持打开；可稍后调用 GET /v1/popup/session/{id} 查询结果",
-                    })),
+                    _ => {
+                        agent.prune_closed_waiters(&payload.session_id);
+                        Ok(json!({
+                            "session_id": payload.session_id,
+                            "status": "timeout",
+                            "message": "等待用户交互超时，小窗口仍保持打开；可稍后调用 GET /v1/popup/session/{id} 查询结果",
+                        }))
+                    }
                 },
             }
         }
@@ -1185,10 +1201,13 @@ async fn dispatch_dynamic_route(
                         "status": sub.action,
                         "result": sub,
                     })),
-                    _ => Ok(json!({
-                        "session_id": session_id,
-                        "status": "pending",
-                    })),
+                    _ => {
+                        agent.prune_closed_waiters(session_id);
+                        Ok(json!({
+                            "session_id": session_id,
+                            "status": "pending",
+                        }))
+                    }
                 },
             };
         }
@@ -1256,8 +1275,7 @@ async fn dispatch_dynamic_route(
     Err(("404 Not Found", format!("未知接口: {method} {path}")))
 }
 
-fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> {
-    let quadrant = query.get("quadrant").and_then(|v| v.parse::<i64>().ok());
+fn effective_done_filter(query: &HashMap<String, String>) -> Option<bool> {
     let done_raw = query
         .get("done")
         .map(|s| s.trim().to_ascii_lowercase())
@@ -1266,17 +1284,22 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
     let done = parse_bool_query(query, "done");
     let include_done = done_all || parse_bool_query(query, "include_done").unwrap_or(false);
     // 默认仅返回未完成项目，除非调用方显式指定 done 或 include_done=true（或 done=all）。
-    let effective_done = match done {
+    match done {
         Some(d) => Some(d),
         None if include_done => None,
         None => Some(false),
-    };
+    }
+}
+
+fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> {
+    let quadrant = query.get("quadrant").and_then(|v| v.parse::<i64>().ok());
+    let effective_done = effective_done_filter(query);
     let overdue_only = parse_bool_query(query, "overdue").unwrap_or(false);
     let keyword = query
         .get("q")
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
-    let ids: Option<Vec<i64>> = query.get("ids").map(|raw| {
+    let ids: Option<HashSet<i64>> = query.get("ids").map(|raw| {
         raw.split(',')
             .filter_map(|p| p.trim().parse::<i64>().ok())
             .collect()
@@ -1658,7 +1681,36 @@ mod tests {
         // 明确传 done=all：包含全部
         let mut q_all = HashMap::new();
         q_all.insert("done".into(), "all".into());
-        let all_res = filter_tasks(tasks, &q_all);
+        let all_res = filter_tasks(tasks.clone(), &q_all);
         assert_eq!(all_res.len(), 2);
+
+        // ids 过滤使用 HashSet
+        let mut q_ids = HashMap::new();
+        q_ids.insert("done".into(), "all".into());
+        q_ids.insert("ids".into(), "2".into());
+        let id_res = filter_tasks(tasks, &q_ids);
+        assert_eq!(id_res.len(), 1);
+        assert_eq!(id_res[0].id, 2);
+    }
+
+    #[test]
+    fn prune_closed_waiters_removes_dropped_receivers_and_empty_entries() {
+        let agent = AgentControl::new(PathBuf::from("."));
+        let rx1 = agent.subscribe_session("sess-1").unwrap_err();
+        let _rx2 = agent.subscribe_session("sess-1").unwrap_err();
+        drop(rx1);
+
+        agent.prune_closed_waiters("sess-1");
+        {
+            let guard = agent.popup.lock().unwrap();
+            assert_eq!(guard.waiters.get("sess-1").map(Vec::len), Some(1));
+        }
+
+        drop(_rx2);
+        agent.prune_closed_waiters("sess-1");
+        {
+            let guard = agent.popup.lock().unwrap();
+            assert!(!guard.waiters.contains_key("sess-1"));
+        }
     }
 }

@@ -103,13 +103,14 @@ async fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, Str
 }
 
 fn read_settings(db: &Db) -> Result<Settings, String> {
-    let theme = db.get_setting("theme")?.unwrap_or_else(|| "light".into());
-    let webdav_url = db.get_setting("webdav_url")?;
-    let view = read_ai_config_view(db)?;
+    let map = db.get_all_settings()?;
+    let theme = map.get("theme").cloned().unwrap_or_else(|| "light".into());
+    let webdav_configured = map.contains_key("webdav_url");
+    let view = read_ai_config_view_from_map(&map);
     Ok(Settings {
         api_key_configured: view.configured,
         theme,
-        webdav_configured: webdav_url.is_some(),
+        webdav_configured,
         ai_provider: view.provider,
         ai_base_url: view.base_url,
         ai_model: view.model,
@@ -118,35 +119,38 @@ fn read_settings(db: &Db) -> Result<Settings, String> {
         jevai_key_configured: view.jevai_key_configured,
         openai_key_configured: view.openai_key_configured,
         anthropic_key_configured: view.anthropic_key_configured,
-        secrets_stored_in_plaintext: secrets::stored_in_plaintext(db)?,
-        sync_ai_key: db.sync_ai_key_enabled()?,
+        secrets_stored_in_plaintext: secrets::stored_in_plaintext_from_map(&map),
+        sync_ai_key: map.get("sync_ai_key").map(String::as_str) != Some("0"),
     })
 }
 
 /// 是否把 AI 配置（含 API Key）一起同步到 WebDAV / 对端。
 #[tauri::command]
-fn set_sync_ai_key(enabled: bool, state: tauri::State<AppState>) -> Result<(), String> {
-    state.db.set_sync_ai_key(enabled)
+async fn set_sync_ai_key(
+    enabled: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    run_db(state, move |db| db.set_sync_ai_key(enabled)).await
 }
 
 /// (provider, base_url, model, capabilities)
-fn ai_settings(db: &Db) -> Result<(String, String, String, String), String> {
-    let raw_provider = db.get_setting("ai_provider")?;
-    let base_url = db.get_setting("ai_base_url")?.unwrap_or_default();
-    let model = db.get_setting("ai_model")?.unwrap_or_default();
-    let capabilities = db.get_setting("ai_capabilities")?.unwrap_or_default();
-    let provider = match raw_provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+fn ai_settings_from_map(map: &HashMap<String, String>) -> (String, String, String, String) {
+    let raw_provider = map.get("ai_provider").map(String::as_str);
+    let base_url = map.get("ai_base_url").cloned().unwrap_or_default();
+    let model = map.get("ai_model").cloned().unwrap_or_default();
+    let capabilities = map.get("ai_capabilities").cloned().unwrap_or_default();
+    let provider = match raw_provider.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => normalize_provider_name(p).unwrap_or_else(|| "openai".into()),
         None => {
             if let Some(inferred) = infer_provider(&base_url, &model) {
                 inferred
-            } else if secrets::is_set(db, secrets::API_KEY).unwrap_or(false)
-                && !secrets::is_set(db, secrets::OPENAI_API_KEY).unwrap_or(false)
-                && !secrets::is_set(db, secrets::ANTHROPIC_API_KEY).unwrap_or(false)
+            } else if secrets::is_set_from_map(map, secrets::API_KEY)
+                && !secrets::is_set_from_map(map, secrets::OPENAI_API_KEY)
+                && !secrets::is_set_from_map(map, secrets::ANTHROPIC_API_KEY)
             {
                 "jevai".into()
-            } else if secrets::is_set(db, secrets::ANTHROPIC_API_KEY).unwrap_or(false)
-                && !secrets::is_set(db, secrets::OPENAI_API_KEY).unwrap_or(false)
+            } else if secrets::is_set_from_map(map, secrets::ANTHROPIC_API_KEY)
+                && !secrets::is_set_from_map(map, secrets::OPENAI_API_KEY)
             {
                 "anthropic".into()
             } else {
@@ -154,7 +158,13 @@ fn ai_settings(db: &Db) -> Result<(String, String, String, String), String> {
             }
         }
     };
-    Ok((provider, base_url, model, capabilities))
+    (provider, base_url, model, capabilities)
+}
+
+/// (provider, base_url, model, capabilities)
+fn ai_settings(db: &Db) -> Result<(String, String, String, String), String> {
+    let map = db.get_all_settings()?;
+    Ok(ai_settings_from_map(&map))
 }
 
 fn normalize_provider_name(raw: &str) -> Option<String> {
@@ -236,39 +246,39 @@ fn ai_profile_model_key(provider: &str) -> String {
     format!("ai_profile_{provider}_model")
 }
 
-fn read_ai_profiles(
-    db: &Db,
+fn read_ai_profiles_from_map(
+    map: &HashMap<String, String>,
     active_provider: &str,
     active_base_url: &str,
     active_model: &str,
-) -> Result<HashMap<String, AiProviderProfile>, String> {
+) -> HashMap<String, AiProviderProfile> {
     let mut profiles = HashMap::new();
     for provider in AI_PROVIDERS {
-        let base_url = match db.get_setting(&ai_profile_base_url_key(provider))? {
-            Some(v) => v,
+        let base_url = match map.get(&ai_profile_base_url_key(provider)) {
+            Some(v) => v.clone(),
             None if provider == active_provider => active_base_url.to_string(),
             None => String::new(),
         };
-        let model = match db.get_setting(&ai_profile_model_key(provider))? {
-            Some(v) => v,
+        let model = match map.get(&ai_profile_model_key(provider)) {
+            Some(v) => v.clone(),
             None if provider == active_provider => active_model.to_string(),
             None => String::new(),
         };
         profiles.insert(provider.to_string(), AiProviderProfile { base_url, model });
     }
-    Ok(profiles)
+    profiles
 }
 
-pub(crate) fn read_ai_config_view(db: &Db) -> Result<AgentAiConfigView, String> {
-    let (provider, base_url, model, capabilities) = ai_settings(db)?;
-    let profiles = read_ai_profiles(db, &provider, &base_url, &model)?;
-    let saved_at = db
-        .get_setting("ai_saved_at")?
+fn read_ai_config_view_from_map(map: &HashMap<String, String>) -> AgentAiConfigView {
+    let (provider, base_url, model, capabilities) = ai_settings_from_map(map);
+    let profiles = read_ai_profiles_from_map(map, &provider, &base_url, &model);
+    let saved_at = map
+        .get("ai_saved_at")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
-    let jevai_key = secrets::is_set(db, secrets::API_KEY)?;
-    let openai_key = secrets::is_set(db, secrets::OPENAI_API_KEY)?;
-    let anthropic_key = secrets::is_set(db, secrets::ANTHROPIC_API_KEY)?;
+    let jevai_key = secrets::is_set_from_map(map, secrets::API_KEY);
+    let openai_key = secrets::is_set_from_map(map, secrets::OPENAI_API_KEY);
+    let anthropic_key = secrets::is_set_from_map(map, secrets::ANTHROPIC_API_KEY);
     let active_key = match provider.as_str() {
         "openai" => openai_key,
         "anthropic" => anthropic_key,
@@ -279,7 +289,7 @@ pub(crate) fn read_ai_config_view(db: &Db) -> Result<AgentAiConfigView, String> 
         "anthropic" => !model.trim().is_empty() && (anthropic_key || !base_url.trim().is_empty()),
         _ => jevai_key || !base_url.trim().is_empty(),
     };
-    Ok(AgentAiConfigView {
+    AgentAiConfigView {
         provider,
         base_url,
         model,
@@ -292,14 +302,20 @@ pub(crate) fn read_ai_config_view(db: &Db) -> Result<AgentAiConfigView, String> 
         jevai_key_configured: jevai_key,
         saved_at,
         supported_providers: vec!["openai".into(), "anthropic".into(), "jevai".into()],
-    })
+    }
+}
+
+pub(crate) fn read_ai_config_view(db: &Db) -> Result<AgentAiConfigView, String> {
+    let map = db.get_all_settings()?;
+    Ok(read_ai_config_view_from_map(&map))
 }
 
 pub(crate) fn apply_ai_config_patch(
     db: &Db,
     patch: AgentAiConfigPatch,
 ) -> Result<AgentAiConfigView, String> {
-    let (cur_provider, cur_base_url, cur_model, cur_capabilities) = ai_settings(db)?;
+    let map = db.get_all_settings()?;
+    let (cur_provider, cur_base_url, cur_model, cur_capabilities) = ai_settings_from_map(&map);
 
     let raw_base_url_hint = patch.base_url.as_deref().unwrap_or("");
     let raw_model_hint = patch.model.as_deref().unwrap_or("");
@@ -317,11 +333,13 @@ pub(crate) fn apply_ai_config_patch(
 
     let switched = provider != cur_provider;
     let (fallback_base_url, fallback_model) = if switched {
-        let saved_base = db
-            .get_setting(&ai_profile_base_url_key(&provider))?
+        let saved_base = map
+            .get(&ai_profile_base_url_key(&provider))
+            .cloned()
             .unwrap_or_default();
-        let saved_model = db
-            .get_setting(&ai_profile_model_key(&provider))?
+        let saved_model = map
+            .get(&ai_profile_model_key(&provider))
+            .cloned()
             .unwrap_or_default();
         (saved_base, saved_model)
     } else {
@@ -370,23 +388,31 @@ pub(crate) fn apply_ai_config_patch(
         _ => return Err("未知的 AI 服务".into()),
     }
 
+    let mut updates: Vec<(String, String)> = Vec::with_capacity(9);
     if switched && (!cur_base_url.trim().is_empty() || !cur_model.trim().is_empty()) {
         let old_base_key = ai_profile_base_url_key(&cur_provider);
         let old_model_key = ai_profile_model_key(&cur_provider);
-        let old_has_profile =
-            db.get_setting(&old_base_key)?.is_some() || db.get_setting(&old_model_key)?.is_some();
+        let old_has_profile = map.contains_key(&old_base_key) || map.contains_key(&old_model_key);
         if !old_has_profile {
-            db.set_setting(&old_base_key, cur_base_url.trim())?;
-            db.set_setting(&old_model_key, cur_model.trim())?;
+            updates.push((old_base_key, cur_base_url.trim().to_string()));
+            updates.push((old_model_key, cur_model.trim().to_string()));
         }
     }
 
-    db.set_setting("ai_provider", &provider)?;
-    db.set_setting("ai_base_url", &base_url)?;
-    db.set_setting("ai_model", &model)?;
-    db.set_setting("ai_capabilities", &capabilities)?;
-    db.set_setting(&ai_profile_base_url_key(&provider), &base_url)?;
-    db.set_setting(&ai_profile_model_key(&provider), &model)?;
+    let saved_at = chrono::Utc::now().timestamp_millis().to_string();
+    updates.push(("ai_provider".into(), provider.clone()));
+    updates.push(("ai_base_url".into(), base_url.clone()));
+    updates.push(("ai_model".into(), model.clone()));
+    updates.push(("ai_capabilities".into(), capabilities));
+    updates.push((ai_profile_base_url_key(&provider), base_url));
+    updates.push((ai_profile_model_key(&provider), model));
+    updates.push(("ai_saved_at".into(), saved_at));
+
+    let pairs: Vec<(&str, &str)> = updates
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    db.set_settings_batch(&pairs)?;
 
     let key_slot = secrets::provider_key(&provider);
     if patch.clear_api_key {
@@ -395,12 +421,14 @@ pub(crate) fn apply_ai_config_patch(
         secrets::set(db, key_slot, key)?;
     }
 
-    db.mark_ai_saved()?;
     read_ai_config_view(db)
 }
 
 #[tauri::command]
-fn save_ai_config(config: AiConfig, state: tauri::State<AppState>) -> Result<(), String> {
+async fn save_ai_config(
+    config: AiConfig,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
     let patch = AgentAiConfigPatch {
         provider: Some(config.provider),
         base_url: Some(config.base_url),
@@ -414,49 +442,63 @@ fn save_ai_config(config: AiConfig, state: tauri::State<AppState>) -> Result<(),
         clear_api_key: config.clear_api_key,
         ..Default::default()
     };
-    apply_ai_config_patch(&state.db, patch).map(|_| ())
+    run_db(state, move |db| apply_ai_config_patch(db, patch).map(|_| ())).await
 }
 
 
 #[tauri::command]
-fn set_api_key(key: String, state: tauri::State<AppState>) -> Result<(), String> {
-    let key = key.trim();
-    if key.is_empty() {
+async fn set_api_key(key: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let trimmed = key.trim().to_string();
+    if trimmed.is_empty() {
         return Err("API Key 不能为空".into());
     }
-    secrets::set(&state.db, secrets::API_KEY, key)?;
-    // 记下保存时间，同步时用它判断谁的 AI 配置更新
-    state.db.mark_ai_saved()
+    run_db(state, move |db| {
+        secrets::set(db, secrets::API_KEY, &trimmed)?;
+        // 记下保存时间，同步时用它判断谁的 AI 配置更新
+        db.mark_ai_saved()
+    })
+    .await
 }
 
 #[tauri::command]
-fn set_theme(theme: String, state: tauri::State<AppState>) -> Result<(), String> {
+async fn set_theme(theme: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
     if theme != "light" && theme != "dark" {
         return Err("主题只能是 light 或 dark".into());
     }
-    state.db.set_setting("theme", &theme)
+    run_db(state, move |db| db.set_setting("theme", &theme)).await
 }
 
 #[tauri::command]
-fn save_webdav(config: WebdavConfig, state: tauri::State<AppState>) -> Result<(), String> {
-    let url = config.url.trim();
-    webdav::validate_url(url)?;
-    state.db.set_setting("webdav_url", url)?;
-    state.db.set_setting("webdav_username", config.username.trim())?;
-    // An empty password field means "keep the saved one", so re-saving the URL does not wipe it.
-    if config.password.is_empty() {
-        return Ok(());
-    }
-    secrets::set(&state.db, secrets::WEBDAV_PASSWORD, &config.password)
-}
-
-#[tauri::command]
-fn get_webdav_config(state: tauri::State<AppState>) -> Result<WebdavInfo, String> {
-    Ok(WebdavInfo {
-        url: state.db.get_setting("webdav_url")?.unwrap_or_default(),
-        username: state.db.get_setting("webdav_username")?.unwrap_or_default(),
-        has_password: secrets::is_set(&state.db, secrets::WEBDAV_PASSWORD)?,
+async fn save_webdav(
+    config: WebdavConfig,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let url = config.url.trim().to_string();
+    webdav::validate_url(&url)?;
+    let username = config.username.trim().to_string();
+    let password = config.password;
+    run_db(state, move |db| {
+        db.set_settings_batch(&[("webdav_url", &url), ("webdav_username", &username)])?;
+        // An empty password field means "keep the saved one", so re-saving the URL does not wipe it.
+        if password.is_empty() {
+            return Ok(());
+        }
+        secrets::set(db, secrets::WEBDAV_PASSWORD, &password)
     })
+    .await
+}
+
+#[tauri::command]
+async fn get_webdav_config(state: tauri::State<'_, AppState>) -> Result<WebdavInfo, String> {
+    run_db(state, |db| {
+        let map = db.get_all_settings()?;
+        Ok(WebdavInfo {
+            url: map.get("webdav_url").cloned().unwrap_or_default(),
+            username: map.get("webdav_username").cloned().unwrap_or_default(),
+            has_password: secrets::is_set_from_map(&map, secrets::WEBDAV_PASSWORD),
+        })
+    })
+    .await
 }
 
 // ---- AI ----
@@ -868,12 +910,14 @@ async fn restore_from_webdav(state: tauri::State<'_, AppState>) -> Result<SyncRe
     let json = webdav::download(&url, &username, &password)
         .await?
         .ok_or("WebDAV 上还没有备份文件")?;
+    // 单次 JSON 解析同时提取任务备份与 AI 配置，避免大文件二次反序列化。
+    let (backup, remote_ai) = db::parse_webdav_backup(&json)?;
     // 覆盖本机任务的同时也把 AI 配置带过来（「用 WebDAV 覆盖本机」的语义）
-    let ai_changed = match db::parse_webdav_payload(Some(&json))?.2 {
-        Some(ai) => secrets::apply_remote_ai(&state.db, &ai)?,
+    let ai_changed = match remote_ai.as_ref() {
+        Some(ai) => secrets::apply_remote_ai(&state.db, ai)?,
         None => false,
     };
-    let count = state.db.restore_webdav(&json)?;
+    let count = state.db.restore_webdav_parsed(&backup)?;
     Ok(SyncResult {
         success: true,
         message: if ai_changed {
