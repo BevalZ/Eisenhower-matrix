@@ -3,6 +3,8 @@ import { computed, defineAsyncComponent, nextTick, ref, watch } from "vue";
 import TaskCard from "./TaskCard.vue";
 import QuadrantColumn, { type ColumnHandle } from "./QuadrantColumn.vue";
 const TaskEditDialog = defineAsyncComponent(() => import("./TaskEditDialog.vue"));
+const InlineQuickAdd = defineAsyncComponent(() => import("./InlineQuickAdd.vue"));
+const DoneDrawer = defineAsyncComponent(() => import("./DoneDrawer.vue"));
 import type { Task, Quadrant } from "../types";
 import { QUADRANT_META } from "../types";
 import { useTasks } from "../composables/useTasks";
@@ -31,40 +33,72 @@ function registerColumn(q: Quadrant, handle: ColumnHandle | null) {
   setBody(q, handle?.body ?? null);
 }
 
+const byStatus = computed(() => {
+  const pending = {} as Record<Quadrant, Task[]>;
+  const done = {} as Record<Quadrant, Task[]>;
+  const hasDue = {} as Record<Quadrant, boolean>;
+  const fn = props.filterFn;
+  for (const q of quadrants) {
+    const p: Task[] = [];
+    const d: Task[] = [];
+    let due = false;
+    for (const t of tasksByQuadrant(q)) {
+      if (t.due_at != null) due = true;
+      if (t.done) {
+        if (!fn || fn(t)) d.push(t);
+      } else {
+        p.push(t);
+      }
+    }
+    pending[q] = p;
+    done[q] = d;
+    hasDue[q] = due;
+  }
+  return { pending, done, hasDue };
+});
+
 const { dragging, slot, outside, settling, ghostSize, ghostEl, setZone, setBody, onPointerDown } =
   useBoardDrag({
-    list: tasksByQuadrant,
+    list: (q) => byStatus.value.pending[q],
     commit: reorderTasks,
     lock: holdRemoteRefresh,
     geometry: (q) => columns[q],
   });
 
 // Cards per quadrant; while dragging, only the source quadrant filters out the dragged card.
-// Rebuilt only when the drag starts or ends, not on every pointer frame.
 const rows = computed(() => {
   const drag = dragging.value;
   const fn = props.filterFn;
   const out = {} as Record<Quadrant, Task[]>;
   for (const q of quadrants) {
-    let list = tasksByQuadrant(q);
+    let list = byStatus.value.pending[q];
     if (fn) list = list.filter(fn);
     out[q] = drag && drag.quadrant === q ? list.filter((t) => t.id !== drag.id) : list;
   }
   return out;
 });
 
+const inlineQ = ref<Quadrant | null>(null);
+let inlineInst: { focusInput?: () => void } | null = null;
+function setInlineRef(el: unknown) {
+  if (el && typeof el === "object" && "focusInput" in el) {
+    inlineInst = el as { focusInput?: () => void };
+  }
+}
+
+function openInlineAdd(q: Quadrant) {
+  if (inlineQ.value === q) {
+    inlineInst?.focusInput?.();
+    return;
+  }
+  inlineQ.value = q;
+}
+
+defineExpose({ openInlineAdd });
+
 function onCardPointerDown(e: PointerEvent, task: Task) {
   if (!props.filterFn) onPointerDown(e, task);
 }
-
-// Track which quadrants contain tasks with deadlines so minute ticks skip undated columns.
-const hasDueByQuadrant = computed(() => {
-  const out: Record<Quadrant, boolean> = { 1: false, 2: false, 3: false, 4: false };
-  for (const q of quadrants) {
-    out[q] = tasksByQuadrant(q).some((t) => t.due_at != null);
-  }
-  return out;
-});
 
 // ---- Keyboard moves (1-4 = quadrant, Alt+↑/↓ = order) ----
 
@@ -78,13 +112,12 @@ watch(dragging, (now, prev) => {
   if (prev && !now) suppressClickUntil = Date.now() + 400;
 });
 
-function onBodyClick(e: MouseEvent) {
+function onBodyClick(q: Quadrant, e: MouseEvent) {
   if (Date.now() < suppressClickUntil) return;
   const target = e.target as HTMLElement | null;
   if (!target) return;
-  // 卡片或按钮上的点击不触发；其余（空白、占位块、卡片之间的缝隙）都打开新建向导
-  if (target.closest("[data-task-id]") || target.closest("button")) return;
-  emit("new-task");
+  if (target.closest("[data-task-id]") || target.closest("button") || target.closest("input")) return;
+  void openInlineAdd(q);
 }
 
 /** Bring a card into view (a windowed column may not have it mounted) and focus it. */
@@ -158,15 +191,27 @@ function nudge(task: Task, delta: -1 | 1) {
               <span class="q-title">{{ QUADRANT_META[q].name }}</span>
               <span class="q-sub">{{ QUADRANT_META[q].subtitle }}</span>
             </div>
-            <kbd class="q-key" :title="`选中卡片后按 ${q} 移到这里`">{{ q }}</kbd>
-            <span class="q-count">{{ filterFn ? `${rows[q].length}/${tasksByQuadrant(q).length}` : tasksByQuadrant(q).length }}</span>
+            <button
+              class="q-add-btn"
+              :title="`在「${QUADRANT_META[q].name}」直接添加（按 ${q}）`"
+              :aria-label="`在${QUADRANT_META[q].name}添加任务`"
+              @click="openInlineAdd(q)"
+            >+</button>
+            <span class="q-count">{{ filterFn ? `${rows[q].length}/${byStatus.pending[q].length}` : byStatus.pending[q].length }}</span>
           </div>
+          <InlineQuickAdd
+            v-if="inlineQ === q"
+            :ref="setInlineRef"
+            :quadrant="q"
+            @close="inlineQ = null"
+            @open-wizard="inlineQ = null; emit('new-task')"
+          />
           <QuadrantColumn
             :quadrant="q"
             :rows="rows[q]"
             :slot-index="dragging && slot?.q === q ? slot.index : null"
             :ghost-height="ghostSize.height"
-            :now="hasDueByQuadrant[q] ? now : undefined"
+            :now="byStatus.hasDue[q] ? now : undefined"
             :selected-ids="selectedIds"
             @ready="registerColumn"
             @toggle="toggleTaskDone"
@@ -176,8 +221,9 @@ function nudge(task: Task, delta: -1 | 1) {
             @move-to="moveToQuadrant"
             @nudge="nudge"
             @edit="editing = $event"
-            @body-click="onBodyClick"
+            @body-click="(e) => onBodyClick(q, e)"
           />
+          <DoneDrawer v-if="byStatus.done[q].length" :rows="byStatus.done[q]" :force-open="!!filterFn" @edit="editing = $event" />
         </section>
       </div>
       <span class="axis-label axis-x">← 不紧急 &nbsp;&nbsp;|&nbsp;&nbsp; 紧急 →</span>
@@ -275,20 +321,23 @@ function nudge(task: Task, delta: -1 | 1) {
 .q-title-wrap { display: flex; flex-direction: column; gap: 1px; }
 .q-title { font-weight: 600; font-size: 13px; line-height: 1.2; color: var(--q-color); }
 .q-sub { font-size: 11px; color: var(--text-muted); }
-.q-key {
+.q-add-btn {
   margin-left: auto;
-  font-family: inherit;
-  font-size: 10px;
-  line-height: 1;
-  padding: 3px 5px;
-  border-radius: 4px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
   color: var(--text-muted);
-  opacity: 0;
-  transition: opacity var(--dur-fast) var(--ease);
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.45;
+  transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
-.board:focus-within .q-key { opacity: 1; }
+.quadrant:hover .q-add-btn,
+.q-add-btn:focus-visible { opacity: 1; }
+.q-add-btn:hover { background: var(--q-light); color: var(--q-color); }
 .q-count {
   font-size: 11px;
   font-weight: 600;

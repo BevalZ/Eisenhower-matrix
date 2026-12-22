@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { useTasks } from "../composables/useTasks";
+import { useTaskMutations } from "../composables/useTaskMutations";
 import { useToast } from "../composables/useToast";
 import { usePlatform } from "../composables/usePlatform";
 import { dueLabel } from "../due";
@@ -12,7 +13,8 @@ import { QUADRANT_META, type Quadrant, type Task } from "../types";
 
 const emit = defineEmits<{ close: [] }>();
 
-const { tasks, tasksByQuadrant, reorderTasks, updateTask, toggleTaskDone } = useTasks();
+const { tasks, tasksByQuadrant, reorderTasks, toggleTaskDone } = useTasks();
+const { updateTask } = useTaskMutations();
 const { show, showError } = useToast();
 const { isMobile } = usePlatform();
 

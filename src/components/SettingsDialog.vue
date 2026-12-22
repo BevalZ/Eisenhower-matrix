@@ -3,6 +3,7 @@ import { ref, onMounted, reactive, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { buildMcpConfigSnippet } from "../agentBridge";
 import { useTasks } from "../composables/useTasks";
+import { useTaskMutations } from "../composables/useTaskMutations";
 import { useSettingsActions } from "../composables/useSettingsActions";
 import { errorText } from "../composables/useToast";
 import { usePlatform } from "../composables/usePlatform";
@@ -24,7 +25,8 @@ import type {
 const emit = defineEmits<{ close: [] }>();
 // 手机端没有 `tailscale` 命令，列不出其他设备，所以那边改成手动填对端地址
 const { isMobile } = usePlatform();
-const { settings, loadSettings, importData } = useTasks();
+const { settings, loadSettings } = useTasks();
+const { importData } = useTaskMutations();
 const {
   saveAiConfig, setTheme, exportToFile,
   saveWebdav, getWebdavConfig, syncToWebdav, restoreFromWebdav,

@@ -7,11 +7,11 @@ import {
   buildRecurrenceValue,
   parseRecurrenceState,
 } from "../recurrence";
-import { useTasks } from "../composables/useTasks";
+import { useTaskMutations } from "../composables/useTaskMutations";
 
 const props = defineProps<{ task: Task }>();
 const emit = defineEmits<{ close: [] }>();
-const { updateTask } = useTasks();
+const { updateTask } = useTaskMutations();
 
 const recInit = parseRecurrenceState(props.task.recurrence);
 const form = reactive({

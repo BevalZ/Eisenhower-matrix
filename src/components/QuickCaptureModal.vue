@@ -5,6 +5,7 @@ import { parseQuickCapture } from "../quickCapture";
 import { dueLabel } from "../due";
 import { recurrenceLabel } from "../recurrence";
 import { useTasks } from "../composables/useTasks";
+import { useTaskMutations } from "../composables/useTaskMutations";
 import { useToast } from "../composables/useToast";
 import { QUADRANT_META, type ClassificationResult, type Quadrant } from "../types";
 
@@ -13,7 +14,8 @@ const emit = defineEmits<{
   "open-wizard": [];
 }>();
 
-const { createTask, settings } = useTasks();
+const { settings } = useTasks();
+const { createTask } = useTaskMutations();
 const { show, showError } = useToast();
 
 const raw = ref("");

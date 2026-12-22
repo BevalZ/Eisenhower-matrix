@@ -10,15 +10,16 @@ const BoardFilterBar = defineAsyncComponent(() => import("./components/BoardFilt
 const DailyTriageModal = defineAsyncComponent(() => import("./components/DailyTriageModal.vue"));
 const QuickCaptureModal = defineAsyncComponent(() => import("./components/QuickCaptureModal.vue"));
 const BatchActionBar = defineAsyncComponent(() => import("./components/BatchActionBar.vue"));
-import ToastHost from "./components/ToastHost.vue";
+const ToastHost = defineAsyncComponent(() => import("./components/ToastHost.vue"));
 import { useTasks } from "./composables/useTasks";
 import { useToast } from "./composables/useToast";
 import { usePlatform } from "./composables/usePlatform";
 import { useAppEvent } from "./composables/useAppEvent";
-import type { Task, UpdateInfo } from "./types";
+import type { Quadrant, Task, UpdateInfo } from "./types";
 
-const { tasks, loadTasks, loadSettings, clearDone, loading, applyTheme, settings } = useTasks();
-const { show, showError } = useToast();
+const { tasks, loadTasks, loadSettings, loading, applyTheme, settings } = useTasks();
+const { toasts, show, showError } = useToast();
+const toastMounted = ref(false);
 let remoteRefreshPending = false;
 function refreshRemoteTasks() {
   remoteRefreshPending = true;
@@ -44,10 +45,20 @@ const showTriage = ref(false);
 const showFilter = ref(false);
 const filterFn = ref<((task: Task) => boolean) | null>(null);
 const filterBar = ref<{ focusInput: () => void } | null>(null);
+const boardRef = ref<{ openInlineAdd: (q: Quadrant) => void } | null>(null);
 const selectedIds = ref<Set<number>>(new Set());
 const pendingUpdate = ref<UpdateInfo | null>(null);
 // Only the very first load shows the skeleton; later reloads keep the board on screen.
 const showSkeleton = computed(() => loading.value && !tasks.value.length);
+// Only surface the Daily Triage pill when overdue or <=48h due items actually exist.
+const urgentCount = computed(() => {
+  const cutoff = Date.now() + 48 * 3_600_000;
+  let n = 0;
+  for (const t of tasks.value) {
+    if (!t.done && t.due_at != null && t.due_at <= cutoff) n++;
+  }
+  return n;
+});
 
 function toggleSelect(id: number) {
   const next = new Set(selectedIds.value);
@@ -79,10 +90,16 @@ function toggleFilter() {
   }
 }
 
+function isTypingOrCard(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(target.closest("input, textarea, select, [contenteditable='true'], [data-task-id]"));
+}
+
 function onGlobalKeyDown(e: KeyboardEvent) {
   if (e.isComposing) return;
   const key = e.key.toLowerCase();
-  if (e.key === "Escape" && (showWizard.value || showQuickCapture.value || showSettings.value || showTriage.value || pendingUpdate.value || selectedIds.value.size)) {
+  const anyModal = showWizard.value || showQuickCapture.value || showSettings.value || showTriage.value || !!pendingUpdate.value;
+  if (e.key === "Escape" && (anyModal || selectedIds.value.size)) {
     e.preventDefault();
     showWizard.value = false;
     showQuickCapture.value = false;
@@ -101,6 +118,15 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     if (view.value !== "board") view.value = "board";
     if (showFilter.value) filterBar.value?.focusInput();
     else showFilter.value = true;
+  } else if (!e.ctrlKey && !e.metaKey && !e.altKey && !anyModal && view.value === "board" && !isTypingOrCard(e.target)) {
+    if (key === "1" || key === "2" || key === "3" || key === "4") {
+      e.preventDefault();
+      boardRef.value?.openInlineAdd(Number(key) as Quadrant);
+    } else if (key === "/") {
+      e.preventDefault();
+      if (showFilter.value) filterBar.value?.focusInput();
+      else showFilter.value = true;
+    }
   }
 }
 
@@ -109,19 +135,11 @@ onUnmounted(() => {
   document.removeEventListener("visibilitychange", onVisibilityChange);
 });
 
-async function minimizeToBall() {
+async function invokeUi(cmd: string, errTitle: string, args?: Record<string, unknown>) {
   try {
-    await invoke("minimize_to_ball");
+    await invoke(cmd, args);
   } catch (err) {
-    showError("无法切换到悬浮球", err);
-  }
-}
-
-async function openAgentPopup() {
-  try {
-    await invoke("open_agent_popup", { payload: null });
-  } catch (err) {
-    showError("无法打开 Agent 迷你窗", err);
+    showError(errTitle, err);
   }
 }
 
@@ -200,25 +218,27 @@ onMounted(async () => {
         </button>
       </nav>
       <div class="actions">
-        <button class="icon-btn" :class="{ active: showFilter }" @click="toggleFilter" title="搜索与过滤（Ctrl+K）">
+        <button
+          v-if="urgentCount > 0"
+          class="triage-pill"
+          title="查看逾期或 48 小时内临期任务"
+          @click="showTriage = true"
+        >
+          <span class="triage-dot"></span>聚焦 {{ urgentCount }}
+        </button>
+        <button class="icon-btn" :class="{ active: showFilter }" @click="toggleFilter" title="搜索与过滤（/ 或 Ctrl+K）">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
             <circle cx="7" cy="7" r="4.8"/>
             <path d="M10.8 10.8L14 14"/>
           </svg>
         </button>
-        <button class="btn btn-ghost btn-sm" @click="showTriage = true" title="梳理临近截止与逾期任务">
-          今日聚焦
-        </button>
-        <button class="btn btn-ghost btn-sm" @click="clearDone">
-          清除已完成
-        </button>
-        <button v-if="!isMobile" class="icon-btn" @click="openAgentPopup" title="打开 Agent 迷你窗">
+        <button v-if="!isMobile" class="icon-btn" @click="invokeUi('open_agent_popup', '无法打开 Agent 迷你窗', { payload: null })" title="打开 Agent 迷你窗">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
             <rect x="2" y="2.5" width="12" height="11" rx="2"/>
             <path d="M5.5 6.5h5M5.5 9.5h3"/>
           </svg>
         </button>
-        <button v-if="!isMobile" class="icon-btn" @click="minimizeToBall" title="转为悬浮球">
+        <button v-if="!isMobile" class="icon-btn" @click="invokeUi('minimize_to_ball', '无法切换到悬浮球')" title="转为悬浮球">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
             <circle cx="8" cy="8" r="6"/>
             <circle cx="8" cy="8" r="2.5"/>
@@ -230,11 +250,8 @@ onMounted(async () => {
             <path d="M8 1v2M8 13v2M1 8h2M13 8h2M2.8 2.8l1.4 1.4M11.8 11.8l1.4 1.4M2.8 13.2l1.4-1.4M11.8 4.2l1.4-1.4"/>
           </svg>
         </button>
-        <button class="btn btn-ghost btn-sm" title="极速录入（Ctrl+Shift+Space / Alt+Q）" @click="showQuickCapture = true">
-          ⚡ 速记
-        </button>
-        <button class="btn btn-primary btn-sm" title="新建任务（Ctrl+N）" @click="showWizard = true">
-          <span class="plus">+</span> 新建任务
+        <button class="btn btn-primary btn-sm" title="AI 辅助建卡（Ctrl+N）· 也可直接点象限或按 1–4 速记" @click="showWizard = true">
+          <span class="plus">+</span> 新建
         </button>
       </div>
     </header>
@@ -261,6 +278,7 @@ onMounted(async () => {
       <transition v-else name="view-fade" mode="out-in">
         <QuadrantBoard
           v-if="view === 'board'"
+          ref="boardRef"
           key="board"
           :filter-fn="filterFn"
           :selected-ids="selectedIds"
@@ -282,7 +300,7 @@ onMounted(async () => {
     <SettingsDialog v-if="showSettings" @close="showSettings = false" />
     <DailyTriageModal v-if="showTriage" @close="showTriage = false" />
     <UpdateNoticeModal v-if="pendingUpdate" :update="pendingUpdate" @close="pendingUpdate = null" />
-    <ToastHost />
+    <ToastHost v-if="toastMounted || toasts.length" @vue:mounted="toastMounted = true" />
   </div>
 </template>
 
@@ -349,7 +367,25 @@ onMounted(async () => {
   margin-left: auto;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+.triage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--q1);
+  background: var(--q1-light);
+}
+.triage-pill:hover { filter: brightness(0.96); }
+.triage-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--q1);
 }
 .icon-btn {
   display: flex;

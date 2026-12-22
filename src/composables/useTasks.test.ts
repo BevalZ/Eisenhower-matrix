@@ -76,7 +76,8 @@ describe("task store", () => {
     expect(store.tasks.value).toHaveLength(0);
 
     // Import rewrites the table, so the cursor is dropped and the next read is a full one.
-    await store.importData("{}");
+    const { importData } = (await import("./useTaskMutations")).useTaskMutations();
+    await importData("{}");
     expect(invoke).toHaveBeenCalledWith("import_data", { json: "{}" });
     expect(invoke).toHaveBeenLastCalledWith("get_tasks_delta", { generation: null, watermark: null });
   });

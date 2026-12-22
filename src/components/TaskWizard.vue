@@ -2,6 +2,7 @@
 import { ref, nextTick, reactive, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { useTasks } from "../composables/useTasks";
+import { useTaskMutations } from "../composables/useTaskMutations";
 import {
   QUADRANT_META,
   DEFAULT_PRIORITY,
@@ -32,7 +33,8 @@ import {
 } from "../wizard";
 
 const emit = defineEmits<{ close: []; "open-settings": [] }>();
-const { createTask, settings, recordQuadrantCorrection } = useTasks();
+const { settings } = useTasks();
+const { createTask, recordQuadrantCorrection } = useTaskMutations();
 const classifyTask = (description: string) => invoke<ClassificationResult>("classify_task", { description });
 
 type Step = WizardField | "confirm";

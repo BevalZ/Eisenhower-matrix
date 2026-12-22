@@ -2,27 +2,11 @@ import { ref, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { createRefreshQueue } from "../refreshQueue";
 import { applyTaskDelta, type TaskCursor, type TaskDelta } from "../taskDelta";
-import {
-  isUnscored,
-  quadrantFromScores,
-  scoresForQuadrant,
-  type Task, type TaskInput, type TaskUpdate,
-  type Settings, type Quadrant,
-} from "../types";
+import type { Task, Settings, Quadrant } from "../types";
 import { compareTasks, type TaskMove } from "../ordering";
 import { useToast } from "./useToast";
 
 const toast = useToast();
-
-interface QuadrantCorrection {
-  taskTitle: string;
-  aiImportance: number;
-  aiUrgency: number;
-  aiQuadrant: number;
-  userImportance: number;
-  userUrgency: number;
-  userQuadrant: Quadrant;
-}
 
 const tasks = ref<Task[]>([]);
 const loading = ref(true);
@@ -95,13 +79,6 @@ async function loadSettings() {
   settings.value = await invoke<Settings>("get_settings");
 }
 
-async function createTask(input: TaskInput): Promise<Task> {
-  const task = await writeTasks<Task>("create_task", { input });
-  // Optimistic: append locally without full reload
-  tasks.value = [...tasks.value, task];
-  return task;
-}
-
 async function toggleTaskDone(id: number) {
   const task = taskIndex.value.get(id);
   if (!task) return;
@@ -153,10 +130,6 @@ async function restoreTasks(ids: number[]) {
   }
 }
 
-function recordQuadrantCorrection(input: QuadrantCorrection) {
-  invoke("record_feedback", { ...input }).catch(() => {});
-}
-
 /**
  * Apply a drag/keyboard move. The local update happens synchronously so the board
  * re-renders in the same tick; all rows are saved in one transaction.
@@ -181,69 +154,17 @@ async function reorderTasks(moves: TaskMove[]) {
     toast.showError("移动失败，已恢复原位置", err);
     return;
   }
-  for (const { task, move, prevQuadrant } of changes) learnFromMove(task, prevQuadrant, move.quadrant);
-}
-
-/** AI learning: a first move out of the AI-chosen quadrant counts as a correction. */
-function learnFromMove(task: Task, from: Quadrant, to: Quadrant) {
-  if (from === to || isUnscored(task)) return;
-  if (quadrantFromScores(task.importance_score, task.urgency_score) !== from) return;
-  const user = scoresForQuadrant(task.importance_score, task.urgency_score, to);
-  recordQuadrantCorrection({
-    taskTitle: task.title,
-    aiImportance: task.importance_score,
-    aiUrgency: task.urgency_score,
-    aiQuadrant: from,
-    userImportance: user.importance,
-    userUrgency: user.urgency,
-    userQuadrant: to,
-  });
-}
-
-async function updateTask(input: TaskUpdate) {
-  const task = taskIndex.value.get(input.id);
-  if (!task) return;
-  // Snapshot every field the write touches, so a failed save restores all of them.
-  const prev = {
-    title: task.title,
-    description: task.description,
-    quadrant: task.quadrant,
-    priority: task.priority,
-    due_at: task.due_at,
-    recurrence: task.recurrence ?? null,
-  };
-  Object.assign(task, { ...input, title: input.title.trim() });
-  try {
-    await writeTasks("update_task", { input });
-  } catch (err) {
-    Object.assign(task, prev);
-    throw err;
+  const movedAcross = changes.filter((c) => c.prevQuadrant !== c.move.quadrant);
+  if (movedAcross.length) {
+    void import("./useTaskMutations").then(({ learnFromMove }) => {
+      for (const { task, move, prevQuadrant } of movedAcross) learnFromMove(task, prevQuadrant, move.quadrant);
+    });
   }
-  learnFromMove(task, prev.quadrant, input.quadrant);
 }
 
 // Remote sync refreshes are deferred while a card is being dragged,
 // otherwise a reload could swap the list out from under the pointer.
 const holdRemoteRefresh = refresh.pause;
-
-async function clearDone() {
-  if (!tasks.value.some((t) => t.done)) {
-    toast.show("没有已完成的任务");
-    return;
-  }
-  // Optimistic: remove done tasks, offer undo
-  tasks.value = tasks.value.filter((t) => !t.done);
-  try {
-    const ids = await writeTasks<number[]>("clear_done_tasks");
-    toast.show(`已清除 ${ids.length} 个已完成任务`, {
-      action: { label: "撤销", run: () => restoreTasks(ids) },
-    });
-  } catch (err) {
-    toast.showError("清除失败", err);
-    invalidateTaskCache();
-    await loadTasks({ quiet: true }).catch(() => {});
-  }
-}
 
 function applyTheme(theme: string) {
   document.documentElement.setAttribute("data-theme", theme);
@@ -253,12 +174,6 @@ function applyTheme(theme: string) {
   } catch {
     /* storage unavailable */
   }
-}
-
-async function importData(json: string): Promise<number> {
-  const count = await writeTasks<number>("import_data", { json });
-  await reloadTasksFully();
-  return count;
 }
 
 function sameListRef(a: Task[] | undefined, b: Task[]): boolean {
@@ -286,24 +201,21 @@ function tasksByQuadrant(q: Quadrant): Task[] {
 export function useTasks() {
   return {
     tasks,
+    taskIndex,
     tasksLoaded,
     loading,
     settings,
     loadTasks,
     reloadTasksFully,
     loadSettings,
-    createTask,
-    updateTask,
     toggleTaskDone,
     deleteTask,
     writeTasks,
     restoreTasks,
     reorderTasks,
     holdRemoteRefresh,
-    recordQuadrantCorrection,
-    clearDone,
+    invalidateTaskCache,
     applyTheme,
-    importData,
     tasksByQuadrant,
   };
 }

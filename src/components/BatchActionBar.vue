@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useTasks } from "../composables/useTasks";
+import { useTaskMutations } from "../composables/useTaskMutations";
 import { useBatchActions } from "../composables/useBatchActions";
 import { useToast } from "../composables/useToast";
 import { clampIndex, naturalIndex, planDrop, type TaskMove } from "../ordering";
@@ -14,7 +15,8 @@ const emit = defineEmits<{
   clear: [];
 }>();
 
-const { tasks, tasksByQuadrant, reorderTasks, updateTask, toggleTaskDone } = useTasks();
+const { tasks, tasksByQuadrant, reorderTasks, toggleTaskDone } = useTasks();
+const { updateTask } = useTaskMutations();
 const { deleteTasksBatch } = useBatchActions();
 const { show, showError } = useToast();
 const busy = ref(false);

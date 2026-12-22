@@ -98,9 +98,9 @@ function onKeyDown(e: KeyboardEvent) {
         <span class="title">{{ task.title }}</span>
       </div>
       <p v-if="task.description" class="desc">{{ task.description }}</p>
-      <div class="meta-row">
-        <span class="tag"><span class="dot"></span>{{ meta.name }}</span>
-        <span class="score">{{ Math.round(task.priority) }}</span>
+      <div v-if="due || recText" class="meta-row">
+        <span v-if="due" class="due" :class="due.state">{{ due.label }}</span>
+        <span v-if="recText" class="rec">↻ {{ recText }}</span>
       </div>
     </div>
   </div>
@@ -146,11 +146,8 @@ function onKeyDown(e: KeyboardEvent) {
         </button>
       </div>
       <p v-if="task.description" class="desc">{{ task.description }}</p>
-      <div class="meta-row">
-        <span class="tag">
-          <span class="dot"></span>{{ meta.name }}
-        </span>
-        <span v-if="due" class="due" :class="due.state" :title="dueTitle">⏰ {{ due.label }}</span>
+      <div v-if="due || recText" class="meta-row">
+        <span v-if="due" class="due" :class="due.state" :title="dueTitle">{{ due.label }}</span>
         <span v-if="recText" class="rec" :title="`重复：${recText}`">↻ {{ recText }}</span>
         <button
           v-if="due?.target"
@@ -158,7 +155,6 @@ function onKeyDown(e: KeyboardEvent) {
           :title="`截止临近，移到「${QUADRANT_META[due.target].name}」`"
           @click="emit('move-to', task, due.target)"
         >→ {{ QUADRANT_META[due.target].subtitle }}</button>
-        <span class="score">{{ Math.round(task.priority) }}</span>
       </div>
     </div>
   </div>
@@ -218,7 +214,7 @@ function onKeyDown(e: KeyboardEvent) {
   from { opacity: 0.6; transform: scale(0.96); }
   to { opacity: 1; transform: scale(1); }
 }
-.card-body { padding: 10px 12px 10px 14px; }
+.card-body { padding: 9px 11px 9px 13px; }
 /* min-height keeps the ghost (no delete button) exactly as tall as the card */
 .card-top { display: flex; align-items: center; gap: 8px; min-height: 22px; }
 .title {
@@ -262,20 +258,13 @@ function onKeyDown(e: KeyboardEvent) {
   margin: 6px 0 0 26px; line-height: 1.5;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
-.meta-row { display: flex; align-items: center; flex-wrap: wrap; row-gap: 4px; margin-top: 8px; margin-left: 26px; }
-.tag {
-  display: inline-flex; align-items: center; gap: 4px;
-  font-size: 11px; padding: 2px 8px; border-radius: 10px;
-  font-weight: 500; color: var(--q-color); background: var(--q-light);
-}
-.tag .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--q-color); }
-.score { font-size: 11px; color: var(--text-muted); margin-left: auto; }
-.due { font-size: 11px; color: var(--text-muted); margin-left: 8px; white-space: nowrap; }
-.rec { font-size: 11px; color: var(--text-muted); margin-left: 6px; white-space: nowrap; }
+.meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 5px; margin-left: 26px; }
+.due { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.rec { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
 .due.soon { color: var(--warning); font-weight: 600; }
 .due.overdue { color: var(--danger); font-weight: 600; }
 .due-move {
-  font-size: 11px; margin-left: 6px; padding: 1px 6px;
+  font-size: 11px; padding: 1px 6px;
   border-radius: 8px; color: var(--q1); background: var(--q1-light);
 }
 .due-move:hover { filter: brightness(0.95); }

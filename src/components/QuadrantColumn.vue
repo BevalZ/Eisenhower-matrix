@@ -273,12 +273,7 @@ onBeforeUnmount(() => {
       ></div>
     </component>
     <div v-if="!rows.length" class="empty">
-      <svg width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.2">
-        <rect x="4" y="4" width="20" height="20" rx="3" stroke-dasharray="3 3"/>
-        <path d="M14 10v8M10 14h8" stroke-linecap="round"/>
-      </svg>
-      <span>点这里新建任务</span>
-      <span class="empty-sub">也可以把卡片拖进来（键盘：选中卡片按 {{ quadrant }}）</span>
+      <span>点此或按 {{ quadrant }} 添加</span>
     </div>
   </div>
 </template>
@@ -296,23 +291,21 @@ onBeforeUnmount(() => {
 .v-pad { width: 100%; }
 .empty {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
   color: var(--text-muted);
   font-size: 12px;
-  padding: 34px 0;
-  opacity: 0.7;
+  padding: 22px 0;
+  opacity: 0.55;
   border-radius: var(--radius);
-  transition: background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+  cursor: text;
+  transition: background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
-/* 整块空白区域都是「新建任务」的入口，所以给一点可点的暗示 */
 .empty:hover {
   background: var(--q-light);
   opacity: 1;
   color: var(--q-color);
 }
-.empty-sub { font-size: 11px; opacity: 0.75; }
 
 /* Siblings glide out of the way (FLIP via TransitionGroup move class). */
 .q-list > .card-move {
