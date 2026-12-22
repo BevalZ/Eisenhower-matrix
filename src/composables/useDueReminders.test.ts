@@ -86,4 +86,41 @@ describe("deadline resource lifecycle", () => {
     document.dispatchEvent(new Event("visibilitychange"));
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("fires deduplicated desktop notification when hidden, enabled, and within 1 hour", async () => {
+    const sent: Array<{ title: string; body?: string }> = [];
+    class MockNotification {
+      static permission = "granted";
+      constructor(title: string, options?: { body?: string }) {
+        sent.push({ title, body: options?.body });
+      }
+    }
+    vi.stubGlobal("Notification", MockNotification);
+    const tasks = ref<Task[]>([
+      {
+        id: 1, title: "Soon task", description: "", quadrant: 1, priority: 80, importance_score: -1,
+        urgency_score: -1, done: false, created_at: 1, completed_at: null, due_at: 1_000_000 + 30 * 60_000,
+      },
+      {
+        id: 2, title: "Far task", description: "", quadrant: 2, priority: 50, importance_score: -1,
+        urgency_score: -1, done: false, created_at: 1, completed_at: null, due_at: 1_000_000 + 3 * 3_600_000,
+      },
+    ]);
+    const ready = ref(true);
+    const notify = ref(true);
+    hidden = true;
+    const scope = effectScope();
+    scope.run(() => useDueReminders(tasks, vi.fn(), ready, notify));
+    hooks.mounted.forEach((callback) => callback());
+    expect(sent).toHaveLength(1);
+    expect(sent[0].title).toContain("1 小时");
+    expect(sent[0].body).toContain("Soon task");
+    vi.advanceTimersByTime(120_000);
+    expect(sent).toHaveLength(1);
+    notify.value = false;
+    await nextTick();
+    expect(vi.getTimerCount()).toBe(0);
+    hooks.unmount.forEach((callback) => callback());
+    scope.stop();
+  });
 });

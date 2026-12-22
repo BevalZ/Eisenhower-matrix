@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import { QUADRANT_META, type Quadrant, type Task } from "../types";
-import { fromLocalInput, toLocalInput } from "../due";
+import { fromLocalInput, toLocalInput } from "../dueInput";
 import {
   RECURRENCE_OPTIONS,
   buildRecurrenceValue,

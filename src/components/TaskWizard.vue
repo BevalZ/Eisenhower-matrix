@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, nextTick, reactive, computed } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 import { useTasks } from "../composables/useTasks";
 import {
   QUADRANT_META,
@@ -9,7 +10,8 @@ import {
   type Quadrant,
   type ClassificationResult,
 } from "../types";
-import { fromLocalInput, quickDue, toLocalInput, dueLabel, parseDueText, type QuickDue } from "../due";
+import { dueLabel } from "../due";
+import { fromLocalInput, quickDue, toLocalInput, parseDueText, type QuickDue } from "../dueInput";
 import { RECURRENCE_OPTIONS, buildRecurrenceValue, type RecurrencePreset } from "../recurrence";
 import { errorText } from "../composables/useToast";
 import {
@@ -30,7 +32,8 @@ import {
 } from "../wizard";
 
 const emit = defineEmits<{ close: []; "open-settings": [] }>();
-const { classifyTask, createTask, settings, recordQuadrantCorrection } = useTasks();
+const { createTask, settings, recordQuadrantCorrection } = useTasks();
+const classifyTask = (description: string) => invoke<ClassificationResult>("classify_task", { description });
 
 type Step = WizardField | "confirm";
 

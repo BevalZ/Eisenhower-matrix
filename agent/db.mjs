@@ -956,6 +956,55 @@ export class AgentTaskDb {
     };
   }
 
+  buildTriage(now = Date.now()) {
+    const tasks = this.filterTasks({ done: false });
+    const d = new Date(now);
+    const todayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const todayEnd = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+    const soonWindow = 48 * 3600 * 1000;
+
+    const overdue = [];
+    const due_today = [];
+    const promote_candidates = [];
+    const q1_focus = [];
+
+    for (const t of tasks) {
+      if (t.done) continue;
+      if (t.quadrant === 1 && q1_focus.length < 5) q1_focus.push(t);
+      if (t.due_at == null) continue;
+      const isOverdue = t.due_at < now;
+      const isSoon = t.due_at - now <= soonWindow;
+      if (isOverdue) {
+        overdue.push(t);
+      } else if (t.due_at >= todayStart && t.due_at < todayEnd) {
+        due_today.push(t);
+      }
+      if ((isOverdue || isSoon) && (t.quadrant === 2 || t.quadrant === 4)) {
+        promote_candidates.push({
+          task: t,
+          suggested_quadrant: t.quadrant === 2 ? 1 : 3,
+        });
+      }
+    }
+
+    overdue.sort((a, b) => (a.due_at ?? 0) - (b.due_at ?? 0));
+    due_today.sort((a, b) => (a.due_at ?? 0) - (b.due_at ?? 0));
+    const actionableIds = new Set([
+      ...overdue.map((t) => t.id),
+      ...due_today.map((t) => t.id),
+      ...promote_candidates.map((p) => p.task.id),
+    ]);
+
+    return {
+      generated_at: now,
+      overdue,
+      due_today,
+      promote_candidates,
+      q1_focus,
+      total_actionable: actionableIds.size,
+    };
+  }
+
   buildContext({ includeDone = false, maxPerQuadrant = 30, recentEvents = [] } = {}) {
     const stats = this.getStats();
     const now = Date.now();

@@ -25,11 +25,13 @@ const props = defineProps<{
   ghostHeight: number;
   /** Minute clock for the deadline badges; undefined when nothing here has a deadline. */
   now?: number;
+  selectedIds?: Set<number>;
 }>();
 
 const emit = defineEmits<{
   toggle: [id: number];
   remove: [id: number];
+  select: [id: number];
   "pointer-down": [e: PointerEvent, task: Task];
   "move-to": [task: Task, quadrant: Quadrant];
   nudge: [task: Task, delta: -1 | 1];
@@ -252,8 +254,10 @@ onBeforeUnmount(() => {
           :task="row.task"
           :enter="enter"
           :now="row.task.due_at == null ? undefined : now"
+          :selected="selectedIds?.has(row.task.id)"
           @toggle="emit('toggle', $event)"
           @remove="emit('remove', $event)"
+          @select="emit('select', $event)"
           @pointer-down="forwardPointerDown"
           @move-to="forwardMoveTo"
           @nudge="forwardNudge"

@@ -97,6 +97,40 @@ pub struct Settings {
     /// Whether to gently remind about Daily Triage on the first open each day.
     #[serde(default = "default_true")]
     pub daily_triage_prompt: bool,
+    /// Whether to fire native desktop notifications in the background for near-due/overdue tasks.
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BallSummary {
+    pub q1_pending: usize,
+    pub overdue: usize,
+    pub total_pending: usize,
+    pub top_tasks: Vec<Task>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoBackupInfo {
+    pub dir: String,
+    pub count: usize,
+    pub latest: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TriagePromotion {
+    pub task: Task,
+    pub suggested_quadrant: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TriageSummary {
+    pub generated_at: i64,
+    pub overdue: Vec<Task>,
+    pub due_today: Vec<Task>,
+    pub promote_candidates: Vec<TriagePromotion>,
+    pub q1_focus: Vec<Task>,
+    pub total_actionable: usize,
 }
 
 fn default_true() -> bool {

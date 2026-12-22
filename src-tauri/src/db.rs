@@ -782,6 +782,42 @@ impl Db {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Soft-delete a batch of tasks atomically; returns the IDs actually deleted so the UI can undo.
+    pub fn delete_tasks_batch(&self, ids: &[i64]) -> Result<Vec<i64>, String> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ids.len() > 5000 {
+            return Err("一次删除的任务过多".into());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let now = self.next_stamp(Utc::now().timestamp_millis());
+        let device = self.device_id_with_conn(&tx)?;
+        let mut deleted = Vec::new();
+        {
+            let mut update = tx
+                .prepare_cached(
+                    "UPDATE tasks
+                     SET deleted_at = ?1,
+                         updated_at = ?1,
+                         updated_by = ?2
+                     WHERE id = ?3 AND deleted_at IS NULL",
+                )
+                .map_err(|e| e.to_string())?;
+            for &id in ids {
+                let changed = update
+                    .execute(params![now, device, id])
+                    .map_err(|e| e.to_string())?;
+                if changed > 0 {
+                    deleted.push(id);
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(deleted)
+    }
+
     /// Soft-delete all finished tasks; returns their ids so the UI can undo.
     pub fn clear_done(&self) -> Result<Vec<i64>, String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -1033,6 +1069,103 @@ impl Db {
             urgency_bias: urg_bias,
             accuracy_rate: accuracy,
             recent_corrections: recent,
+        })
+    }
+
+    /// Remove all stored AI classification feedback rows and return how many were cleared.
+    pub fn clear_feedback(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM feedback", [])
+            .map_err(|e| e.to_string())
+    }
+
+    /// Compact summary for the floating ball badge & tooltip (overdue/Q1 counts + top 3 tasks).
+    pub fn get_ball_summary(&self) -> Result<BallSummary, String> {
+        let mut pending = self.get_pending_tasks()?;
+        let now = Utc::now().timestamp_millis();
+        let total_pending = pending.len();
+        let mut q1_pending = 0usize;
+        let mut overdue = 0usize;
+        for t in &pending {
+            if t.quadrant == 1 {
+                q1_pending += 1;
+            }
+            if t.due_at.is_some_and(|d| d < now) {
+                overdue += 1;
+            }
+        }
+        pending.sort_by(|a, b| {
+            let a_over = a.due_at.is_some_and(|d| d < now);
+            let b_over = b.due_at.is_some_and(|d| d < now);
+            b_over
+                .cmp(&a_over)
+                .then_with(|| a.quadrant.cmp(&b.quadrant))
+                .then_with(|| b.priority.total_cmp(&a.priority))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let top_tasks = pending.into_iter().take(3).collect();
+        Ok(BallSummary {
+            q1_pending,
+            overdue,
+            total_pending,
+            top_tasks,
+        })
+    }
+
+    /// Build the Daily Triage snapshot (overdue, due today, urgent promotions, Q1 top 5).
+    pub fn get_triage(&self) -> Result<TriageSummary, String> {
+        let pending = self.get_pending_tasks()?;
+        let now_local = Local::now();
+        let now = now_local.timestamp_millis();
+        let today = now_local.date_naive();
+        let midnight = NaiveTime::from_hms_opt(0, 0, 0).unwrap();
+        let today_start = local_datetime_ms(today, midnight).unwrap_or(now);
+        let today_end = today
+            .succ_opt()
+            .and_then(|d| local_datetime_ms(d, midnight))
+            .unwrap_or(today_start + 86_400_000);
+        let soon_window = 48 * 3_600_000i64;
+
+        let mut overdue = Vec::new();
+        let mut due_today = Vec::new();
+        let mut promote_candidates = Vec::new();
+        let mut q1_focus = Vec::new();
+        let mut actionable_ids = HashSet::new();
+
+        for task in pending {
+            if task.quadrant == 1 && q1_focus.len() < 5 {
+                q1_focus.push(task.clone());
+            }
+            let Some(due_at) = task.due_at else { continue };
+            let is_overdue = due_at < now;
+            let is_soon = due_at - now <= soon_window;
+            if is_overdue {
+                actionable_ids.insert(task.id);
+                overdue.push(task.clone());
+            } else if due_at >= today_start && due_at < today_end {
+                actionable_ids.insert(task.id);
+                due_today.push(task.clone());
+            }
+            if (is_overdue || is_soon) && (task.quadrant == 2 || task.quadrant == 4) {
+                actionable_ids.insert(task.id);
+                let suggested_quadrant = if task.quadrant == 2 { 1 } else { 3 };
+                promote_candidates.push(TriagePromotion {
+                    task,
+                    suggested_quadrant,
+                });
+            }
+        }
+
+        overdue.sort_by_key(|t| t.due_at.unwrap_or(0));
+        due_today.sort_by_key(|t| t.due_at.unwrap_or(0));
+
+        Ok(TriageSummary {
+            generated_at: now,
+            overdue,
+            due_today,
+            promote_candidates,
+            q1_focus,
+            total_actionable: actionable_ids.len(),
         })
     }
 
@@ -3033,6 +3166,51 @@ mod tests {
         let backup = db.export_all().unwrap();
         db.import_all(&backup).unwrap();
         assert_eq!(db.get_peer_cursor("peer-1").unwrap(), None);
+    }
+
+    #[test]
+    fn delete_tasks_batch_and_clear_feedback_and_triage_and_ball_summary() {
+        let db = Db::open_in_memory().unwrap();
+        let now = Utc::now().timestamp_millis();
+
+        let mut overdue_q1 = input("overdue-q1", 1, 90.0);
+        overdue_q1.due_at = Some(now - 3_600_000);
+        let t1 = db.create_task(&overdue_q1).unwrap();
+
+        let mut soon_q2 = input("soon-q2", 2, 60.0);
+        soon_q2.due_at = Some(now + 6 * 3_600_000);
+        let t2 = db.create_task(&soon_q2).unwrap();
+
+        let t3 = db.create_task(&input("plain-q3", 3, 40.0)).unwrap();
+
+        // Ball summary prioritizes overdue + Q1 and caps top_tasks to 3.
+        let ball = db.get_ball_summary().unwrap();
+        assert_eq!(ball.q1_pending, 1);
+        assert_eq!(ball.overdue, 1);
+        assert_eq!(ball.total_pending, 3);
+        assert_eq!(ball.top_tasks[0].id, t1.id);
+
+        // Daily triage classifies overdue and Q2->Q1 promotion candidate.
+        let triage = db.get_triage().unwrap();
+        assert_eq!(triage.overdue.len(), 1);
+        assert_eq!(triage.promote_candidates.len(), 1);
+        assert_eq!(triage.promote_candidates[0].task.id, t2.id);
+        assert_eq!(triage.promote_candidates[0].suggested_quadrant, 1);
+        assert_eq!(triage.q1_focus.len(), 1);
+        assert_eq!(triage.total_actionable, 2);
+
+        // Batch delete + undo restore.
+        let deleted = db.delete_tasks_batch(&[t2.id, t3.id, 999_999]).unwrap();
+        assert_eq!(deleted, vec![t2.id, t3.id]);
+        assert_eq!(db.get_tasks().unwrap().len(), 1);
+        assert_eq!(db.restore_tasks(&deleted).unwrap(), 2);
+        assert_eq!(db.get_tasks().unwrap().len(), 3);
+
+        // Clear feedback resets learning stats.
+        db.record_feedback("task", 2.0, 2.0, 4, 4.0, 4.0, 1).unwrap();
+        assert_eq!(db.get_learning_stats().unwrap().total_corrections, 1);
+        assert_eq!(db.clear_feedback().unwrap(), 1);
+        assert_eq!(db.get_learning_stats().unwrap().total_corrections, 0);
     }
 
 }

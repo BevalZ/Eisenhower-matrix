@@ -29,6 +29,14 @@ const TOOLS = [
     },
   },
   {
+    name: "eisenhower_get_triage",
+    description: "获取「今日聚焦」摘要：已逾期、今日截止、建议升级象限（Q2→Q1 / Q4→Q3）与 Q1 Top 5 焦点任务。",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
     name: "eisenhower_list_tasks",
     description:
       "按象限、完成状态、逾期状态、关键词或任务 ID 筛选任务列表。默认仅返回未完成项目（done=false）；除非用户明确提及或暗示（hint）需要查看已完成项目，否则不要传 include_done=true 或 done=true。",
@@ -373,6 +381,9 @@ function buildQuery(params) {
 
 export async function executeTool(client, name, args = {}) {
   switch (name) {
+    case "eisenhower_get_triage": {
+      return await client.call("/v1/triage");
+    }
     case "eisenhower_get_context": {
       const qs = buildQuery({
         include_done: args.include_done,

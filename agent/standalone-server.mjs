@@ -530,6 +530,10 @@ export class StandaloneAgentServer {
       return this.db.getStats();
     }
 
+    if (method === "GET" && pathname === "/v1/triage") {
+      return this.db.buildTriage();
+    }
+
     if (method === "GET" && pathname === "/v1/update/check") {
       const info = await fetchLatestRelease();
       savePendingUpdateToDb(this.db, info);

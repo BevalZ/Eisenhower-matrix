@@ -63,6 +63,14 @@ function parseDue(raw) {
   throw new Error(`无法解析截止时间: ${raw}`);
 }
 
+function parseRecurrenceFlag(raw) {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  const s = String(raw).trim().toLowerCase();
+  if (s === "none" || s === "null" || s === "off") return null;
+  if (s === "daily" || s === "weekly" || s === "monthly" || /^every:\d+$/.test(s)) return s;
+  throw new Error(`无法解析重复周期: ${raw}（可选：daily, weekly, monthly, every:N, none）`);
+}
+
 function printHelp() {
   console.log(`Eisenhower Matrix — Agent CLI
 
@@ -71,9 +79,10 @@ function printHelp() {
 
 命令:
   context                     输出给 Agent 消费的结构化四象限上下文（JSON）
+  triage                      输出「今日聚焦」摘要（逾期、今日截止、建议升级象限与 Q1 Top 5）
   list                        查询任务（默认仅输出未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --q 关键词 --limit N）
-  add <title>                 创建任务（--quadrant 1..4 --priority 0..100 --desc "..." --due today|tomorrow|ISO|ms）
-  update <id>                 更新任务（--title --desc --quadrant --priority --due --done true|false）
+  add <title>                 创建任务（--quadrant 1..4 --priority 0..100 --desc "..." --due today|tomorrow|ISO|ms --recurrence daily|weekly|monthly|every:N）
+  update <id>                 更新任务（--title --desc --quadrant --priority --due --recurrence daily|weekly|monthly|every:N|none --done true|false）
   toggle <id>                 切换任务完成状态
   delete <id>                 删除任务
   stats                       查看统计摘要
@@ -241,6 +250,10 @@ async function main() {
         result = await client.call(`/v1/context${suffix}`);
         break;
       }
+      case "triage": {
+        result = await client.call("/v1/triage");
+        break;
+      }
       case "list": {
         const qs = new URLSearchParams();
         for (const key of ["quadrant", "done", "overdue", "q", "ids", "limit"]) {
@@ -267,6 +280,7 @@ async function main() {
           ...(flags.importance !== undefined ? { importance_score: Number(flags.importance) } : {}),
           ...(flags.urgency !== undefined ? { urgency_score: Number(flags.urgency) } : {}),
           ...(flags.due !== undefined ? { due_at: parseDue(flags.due) } : {}),
+          ...(flags.recurrence !== undefined ? { recurrence: parseRecurrenceFlag(flags.recurrence) } : {}),
         };
         result = await client.call("/v1/tasks", { method: "POST", body });
         break;
@@ -280,6 +294,7 @@ async function main() {
         if (flags.quadrant !== undefined) patch.quadrant = Number(flags.quadrant);
         if (flags.priority !== undefined) patch.priority = Number(flags.priority);
         if (flags.due !== undefined) patch.due_at = parseDue(flags.due);
+        if (flags.recurrence !== undefined) patch.recurrence = parseRecurrenceFlag(flags.recurrence);
         if (flags.done !== undefined) patch.done = String(flags.done) === "true" || flags.done === true;
         result = await client.call(`/v1/tasks/${id}`, { method: "PATCH", body: patch });
         break;

@@ -1,16 +1,42 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, computed } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 import { useAppEvent } from "../composables/useAppEvent";
 import { createRefreshQueue } from "../refreshQueue";
-import { useTasks } from "../composables/useTasks";
-import { QUADRANT_META, type StatsSummary, type Quadrant } from "../types";
+import { useToast } from "../composables/useToast";
+import { QUADRANT_META, type LearningStats, type StatsSummary, type Quadrant } from "../types";
 
-const { getStats } = useTasks();
+const { show, showError } = useToast();
 const stats = ref<StatsSummary | null>(null);
+const learning = ref<LearningStats | null>(null);
+const clearingLearning = ref(false);
 const loading = ref(true);
 const error = ref("");
-const refresh = createRefreshQueue(getStats, (value) => { stats.value = value; });
+const refresh = createRefreshQueue(() => invoke<StatsSummary>("get_stats"), (value) => { stats.value = value; });
 let pendingHiddenRefresh = false;
+
+async function refreshLearning() {
+  try {
+    learning.value = await invoke<LearningStats>("get_learning_stats");
+  } catch {
+    learning.value = null;
+  }
+}
+
+async function resetLearning() {
+  if (clearingLearning.value) return;
+  if (!confirm("确定清空所有 AI 分类纠偏学习记录？清空后 AI 将恢复默认偏好。")) return;
+  clearingLearning.value = true;
+  try {
+    const removed = await invoke<number>("clear_feedback");
+    await refreshLearning();
+    show(removed ? `已清空 ${removed} 条 AI 学习记录` : "暂无可清空的学习记录");
+  } catch (err) {
+    showError("清空失败", err);
+  } finally {
+    clearingLearning.value = false;
+  }
+}
 
 async function refreshStats(quiet = false) {
   if (!quiet) loading.value = true;
@@ -43,6 +69,7 @@ useAppEvent("tasks-changed", () => {
 onMounted(() => {
   document.addEventListener("visibilitychange", onVisibilityChange);
   void refreshStats();
+  void refreshLearning();
 });
 onBeforeUnmount(() => {
   document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -162,6 +189,39 @@ const trendMax = computed(
         </template>
         <p v-if="q1Open >= 5" class="review-line warn">「重要且紧急」里还有 {{ q1Open }} 个未完成任务，长期偏多说明一直在救火，试着把能提前规划的事放进 Q2。</p>
         <p v-if="stats.overdue" class="review-line warn">有 {{ stats.overdue }} 个任务已过截止时间。</p>
+      </div>
+
+      <!-- AI classification learning feedback -->
+      <div v-if="learning" class="full review anim-slideUp" style="animation-delay: 0.52s;">
+        <div class="learning-head">
+          <h3>AI 分类学习反馈</h3>
+          <button
+            v-if="learning.total_corrections > 0"
+            type="button"
+            class="btn btn-ghost btn-sm"
+            :disabled="clearingLearning"
+            @click="resetLearning"
+          >
+            {{ clearingLearning ? "清空中…" : "重置学习记录" }}
+          </button>
+        </div>
+        <p v-if="!learning.total_corrections" class="review-line">
+          暂无 AI 分类学习样本。使用 AI 向导创建任务并调整象限后，系统会自动学习你的优先级偏好。
+        </p>
+        <template v-else>
+          <p class="review-line">
+            已累计学习 <strong>{{ learning.total_corrections }}</strong> 条分类反馈，
+            象限一致率 <strong>{{ Math.round(learning.accuracy_rate * 100) }}%</strong>，
+            偏好偏移：重要性 <code>{{ learning.importance_bias >= 0 ? "+" : "" }}{{ learning.importance_bias.toFixed(1) }}</code> ·
+            紧急性 <code>{{ learning.urgency_bias >= 0 ? "+" : "" }}{{ learning.urgency_bias.toFixed(1) }}</code>。
+          </p>
+          <ul v-if="learning.recent_corrections.length" class="correction-list">
+            <li v-for="c in learning.recent_corrections.slice(0, 3)" :key="c.id" class="correction-item">
+              <span class="c-title">{{ c.task_title }}</span>
+              <span class="c-delta">AI Q{{ c.ai_quadrant }} → Q{{ c.user_quadrant }}</span>
+            </li>
+          </ul>
+        </template>
       </div>
     </div>
   </div>
@@ -350,6 +410,45 @@ h3 {
 .review-line { font-size: 13px; color: var(--text-secondary); line-height: 1.6; }
 .review-line + .review-line { margin-top: 6px; }
 .review-line.warn { color: var(--warning); }
+.learning-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.learning-head h3 {
+  margin-bottom: 0;
+}
+.correction-list {
+  list-style: none;
+  margin-top: 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.correction-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+}
+.c-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.c-delta {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--primary);
+}
 .loading-grid {
 
   display: grid;

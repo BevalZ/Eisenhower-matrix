@@ -71,6 +71,14 @@ async fn delete_task(id: i64, state: tauri::State<'_, AppState>) -> Result<(), S
 }
 
 #[tauri::command]
+async fn delete_tasks_batch(
+    ids: Vec<i64>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<i64>, String> {
+    run_db(state, move |db| db.delete_tasks_batch(&ids)).await
+}
+
+#[tauri::command]
 async fn update_task(input: TaskUpdate, state: tauri::State<'_, AppState>) -> Result<(), String> {
     run_db(state, move |db| db.update_task(&input)).await
 }
@@ -122,6 +130,7 @@ fn read_settings(db: &Db) -> Result<Settings, String> {
         secrets_stored_in_plaintext: secrets::stored_in_plaintext_from_map(&map),
         sync_ai_key: map.get("sync_ai_key").map(String::as_str) != Some("0"),
         daily_triage_prompt: map.get("daily_triage_prompt").map(String::as_str) != Some("0"),
+        desktop_notifications: map.get("desktop_notifications").map(String::as_str) != Some("0"),
     })
 }
 
@@ -133,6 +142,18 @@ async fn set_daily_triage_prompt(
 ) -> Result<(), String> {
     run_db(state, move |db| {
         db.set_setting("daily_triage_prompt", if enabled { "1" } else { "0" })
+    })
+    .await
+}
+
+/// 是否在应用后台时对 1 小时内截止或已逾期任务发送系统桌面通知。
+#[tauri::command]
+async fn set_desktop_notifications(
+    enabled: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    run_db(state, move |db| {
+        db.set_setting("desktop_notifications", if enabled { "1" } else { "0" })
     })
     .await
 }
@@ -613,6 +634,16 @@ fn get_learning_stats(state: tauri::State<AppState>) -> Result<LearningStats, St
     state.db.get_learning_stats()
 }
 
+#[tauri::command]
+async fn clear_feedback(state: tauri::State<'_, AppState>) -> Result<usize, String> {
+    run_db(state, Db::clear_feedback).await
+}
+
+#[tauri::command]
+async fn get_ball_summary(state: tauri::State<'_, AppState>) -> Result<BallSummary, String> {
+    run_db(state, Db::get_ball_summary).await
+}
+
 /// Which platform the UI is running on; the board hides desktop-only affordances (the
 /// floating ball, Tailscale peer sync) when this says "android" or "ios".
 #[tauri::command]
@@ -653,6 +684,19 @@ fn restore_from_ball(app: tauri::AppHandle) -> Result<(), String> {
     let main = app.get_webview_window("main").ok_or("no main")?;
     main.show().map_err(|e| e.to_string())?;
     main.set_focus().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_quick_capture_from_ball(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Emitter;
+    if let Some(ball) = app.get_webview_window("floating-ball") {
+        let _ = ball.hide();
+    }
+    let main = app.get_webview_window("main").ok_or("no main")?;
+    main.show().map_err(|e| e.to_string())?;
+    main.set_focus().map_err(|e| e.to_string())?;
+    let _ = main.emit("open-quick-capture", ());
     Ok(())
 }
 
@@ -828,7 +872,83 @@ async fn unbind_agent_target(
         .map_err(|e| e.to_string())?
 }
 
-// ---- Import / Export ----
+// ---- Import / Export & Daily Auto-Backups ----
+
+const AUTO_BACKUP_KEEP: usize = 7;
+
+fn backups_dir(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("backups")
+}
+
+fn list_auto_backups(dir: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with("auto-") && name.ends_with(".json"))
+        .collect();
+    names.sort_by(|a, b| b.cmp(a));
+    names
+}
+
+fn write_daily_auto_backup(data_dir: &std::path::Path, db: &Db) -> Result<(), String> {
+    let dir = backups_dir(data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let today = chrono::Local::now().format("%Y-%m-%d");
+    let target = dir.join(format!("auto-{today}.json"));
+    if !target.exists() {
+        let tasks = db.get_tasks()?;
+        if !tasks.is_empty() {
+            let json = db.export_all()?;
+            let tmp = dir.join(format!(".auto-{today}.json.tmp"));
+            std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+            if let Err(err) = std::fs::rename(&tmp, &target) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err.to_string());
+            }
+        }
+    }
+    let names = list_auto_backups(&dir);
+    for stale in names.into_iter().skip(AUTO_BACKUP_KEEP) {
+        let _ = std::fs::remove_file(dir.join(stale));
+    }
+    Ok(())
+}
+
+fn read_auto_backup_info(data_dir: &std::path::Path) -> AutoBackupInfo {
+    let dir = backups_dir(data_dir);
+    let names = list_auto_backups(&dir);
+    AutoBackupInfo {
+        dir: dir.display().to_string(),
+        count: names.len(),
+        latest: names.into_iter().next(),
+    }
+}
+
+#[tauri::command]
+async fn get_auto_backup_info(
+    state: tauri::State<'_, AppState>,
+) -> Result<AutoBackupInfo, String> {
+    let dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || read_auto_backup_info(&dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_backup_dir(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = backups_dir(&state.data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建备份目录：{e}"))?;
+    app.opener()
+        .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| format!("无法打开备份目录：{e}"))
+}
 
 #[tauri::command]
 async fn export_data(state: tauri::State<'_, AppState>) -> Result<String, String> {
@@ -1268,6 +1388,7 @@ pub fn run() {
             create_task,
             toggle_task_done,
             delete_task,
+            delete_tasks_batch,
             update_task,
             reorder_tasks,
             clear_done_tasks,
@@ -1278,19 +1399,25 @@ pub fn run() {
             save_ai_config,
             set_sync_ai_key,
             set_daily_triage_prompt,
+            set_desktop_notifications,
             set_theme,
             save_webdav,
             get_webdav_config,
             classify_task,
             record_feedback,
             get_learning_stats,
+            clear_feedback,
             export_data,
             export_to_file,
             import_data,
+            get_auto_backup_info,
+            open_backup_dir,
             sync_to_webdav,
             restore_from_webdav,
             minimize_to_ball,
             restore_from_ball,
+            get_ball_summary,
+            open_quick_capture_from_ball,
             get_agent_bridge_status,
             set_agent_bridge_enabled,
             open_agent_popup,
@@ -1371,8 +1498,14 @@ pub fn run() {
             }
 
             // 后台同步内置 MCP Server 与 Skill 文件，方便独立安装包一键绑定复用。
-            let bundle_dir = dir;
+            let bundle_dir = dir.clone();
             std::thread::spawn(move || binding::sync_bundled_agent_files(&bundle_dir));
+            // 启动时后台生成每日滚动本地 JSON 快照（保留最近 7 份），不阻塞启动。
+            let backup_dir = dir;
+            let backup_db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let _ = write_daily_auto_backup(&backup_dir, &backup_db);
+            });
             // 自动检查官方发布地址并写入本地缓存，发现新版本后在下一次启动时提示，不打断当前使用。
             let update_db = Arc::clone(&db);
             tauri::async_runtime::spawn(async move {
@@ -1573,5 +1706,39 @@ mod tests {
         .unwrap();
         assert_eq!(back.base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(back.model, "qwen3:8b");
+    }
+
+    #[test]
+    fn auto_backup_writes_daily_snapshot_and_prunes_to_seven() {
+        let db = Db::open_in_memory().unwrap();
+        db.create_task(&TaskInput {
+            title: "backup-check".into(),
+            description: String::new(),
+            quadrant: 1,
+            priority: 80.0,
+            importance_score: 4.0,
+            urgency_score: 4.0,
+            due_at: None,
+            recurrence: None,
+        })
+        .unwrap();
+
+        let root = std::env::temp_dir().join(format!("eisenhower-backup-test-{}", uuid::Uuid::new_v4()));
+        let bdir = backups_dir(&root);
+        std::fs::create_dir_all(&bdir).unwrap();
+        // Seed 8 older daily snapshots so adding today's trims the oldest ones down to 7.
+        for day in 1..=8 {
+            std::fs::write(bdir.join(format!("auto-2020-01-0{day}.json")), "{}").unwrap();
+        }
+
+        write_daily_auto_backup(&root, &db).unwrap();
+        let info = read_auto_backup_info(&root);
+        assert_eq!(info.count, AUTO_BACKUP_KEEP);
+        let expected_latest = format!("auto-{}.json", chrono::Local::now().format("%Y-%m-%d"));
+        assert_eq!(info.latest.as_deref(), Some(expected_latest.as_str()));
+        assert!(!bdir.join("auto-2020-01-01.json").exists());
+        assert!(!bdir.join("auto-2020-01-02.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

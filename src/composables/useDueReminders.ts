@@ -5,6 +5,7 @@ import { dueState, urgentTarget } from "../due";
 import { useToast } from "./useToast";
 
 const STORE_KEY = "due-reminded";
+const DESKTOP_WINDOW_MS = 60 * 60 * 1000;
 
 /** Keys like "uid-or-id:due_at:soon" that were already announced. */
 function loadSeen(): Set<string> {
@@ -24,18 +25,35 @@ function saveSeen(seen: Set<string>) {
   }
 }
 
+function canDesktopNotify(enabled?: Ref<boolean>): boolean {
+  return Boolean(
+    enabled?.value &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted",
+  );
+}
+
 /**
  * A clock that ticks every minute, plus one in-app reminder per task when its
- * deadline comes within 48 hours and again when it passes.
+ * deadline comes within 48 hours and again when it passes. When hidden and desktop
+ * notifications are enabled & granted, also fires one system notification within 1 hour
+ * of a deadline or upon becoming overdue.
  */
-export function useDueReminders(tasks: Ref<Task[]>, move: (task: Task, q: Quadrant) => void, ready: Ref<boolean>) {
+export function useDueReminders(
+  tasks: Ref<Task[]>,
+  move: (task: Task, q: Quadrant) => void,
+  ready: Ref<boolean>,
+  desktopNotify?: Ref<boolean>,
+) {
   const now = ref(Date.now());
   const { show } = useToast();
   const seen = loadSeen();
   let timer: ReturnType<typeof setInterval> | undefined;
 
   function check(updateClock = true) {
-    if (document.hidden || !ready.value) return;
+    if (!ready.value) return;
+    const isHidden = document.hidden;
+    if (isHidden && !canDesktopNotify(desktopNotify)) return;
     const currentNow = Date.now();
     let hasDated = false;
     let changed = false;
@@ -44,11 +62,34 @@ export function useDueReminders(tasks: Ref<Task[]>, move: (task: Task, q: Quadra
       if (task.due_at == null) continue;
       hasDated = true;
       if (task.done) continue;
-      activeKeys.add(`${task.id}:${task.due_at}:soon`);
-      activeKeys.add(`${task.id}:${task.due_at}:overdue`);
+      const prefix = `${task.id}:${task.due_at}:`;
+      activeKeys.add(`${prefix}soon`);
+      activeKeys.add(`${prefix}overdue`);
+      activeKeys.add(`${prefix}d-soon`);
+      activeKeys.add(`${prefix}d-overdue`);
+
+      if (isHidden) {
+        const remain = task.due_at - currentNow;
+        if (remain > DESKTOP_WINDOW_MS) continue;
+        const kind = remain <= 0 ? "d-overdue" : "d-soon";
+        const key = prefix + kind;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        changed = true;
+        try {
+          new Notification(
+            kind === "d-overdue" ? "任务已过截止时间" : "任务即将在 1 小时内截止",
+            { body: `[${QUADRANT_META[task.quadrant].name}] ${task.title}` },
+          );
+        } catch {
+          /* notification blocked */
+        }
+        continue;
+      }
+
       const state = dueState(task.due_at, currentNow);
       if (state === "later") continue;
-      const key = `${task.id}:${task.due_at}:${state}`;
+      const key = prefix + state;
       if (seen.has(key)) continue;
       seen.add(key);
       changed = true;
@@ -59,7 +100,7 @@ export function useDueReminders(tasks: Ref<Task[]>, move: (task: Task, q: Quadra
         action: target ? { label: `移到${QUADRANT_META[target].name}`, run: () => move(task, target) } : undefined,
       });
     }
-    if (updateClock && hasDated) now.value = currentNow;
+    if (!isHidden && updateClock && hasDated) now.value = currentNow;
     for (const key of seen) {
       if (!activeKeys.has(key)) { seen.delete(key); changed = true; }
     }
@@ -71,6 +112,9 @@ export function useDueReminders(tasks: Ref<Task[]>, move: (task: Task, q: Quadra
     if (!document.hidden) {
       check(true);
       timer = setInterval(() => check(true), 60_000);
+    } else if (canDesktopNotify(desktopNotify)) {
+      check(false);
+      timer = setInterval(() => check(false), 120_000);
     }
   }
 
@@ -82,9 +126,9 @@ export function useDueReminders(tasks: Ref<Task[]>, move: (task: Task, q: Quadra
     clearInterval(timer);
     document.removeEventListener("visibilitychange", updateTimer);
   });
-  // New or edited deadlines are checked right away, not on the next tick. Only tasks with a
-  // deadline take part in the signature: on a board with thousands of undated tasks, rebuilding
-  // a string per task on every change costs more than the check itself.
+  if (desktopNotify) {
+    watch(desktopNotify, updateTimer);
+  }
   watch(
     () => {
       if (!ready.value) return "pending";

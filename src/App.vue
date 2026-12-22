@@ -8,6 +8,8 @@ const SettingsDialog = defineAsyncComponent(() => import("./components/SettingsD
 const UpdateNoticeModal = defineAsyncComponent(() => import("./components/UpdateNoticeModal.vue"));
 const BoardFilterBar = defineAsyncComponent(() => import("./components/BoardFilterBar.vue"));
 const DailyTriageModal = defineAsyncComponent(() => import("./components/DailyTriageModal.vue"));
+const QuickCaptureModal = defineAsyncComponent(() => import("./components/QuickCaptureModal.vue"));
+const BatchActionBar = defineAsyncComponent(() => import("./components/BatchActionBar.vue"));
 import ToastHost from "./components/ToastHost.vue";
 import { useTasks } from "./composables/useTasks";
 import { useToast } from "./composables/useToast";
@@ -28,19 +30,39 @@ function onVisibilityChange() {
   if (!document.hidden && remoteRefreshPending) refreshRemoteTasks();
 }
 useAppEvent("tasks-changed", refreshRemoteTasks);
+useAppEvent("open-quick-capture", () => {
+  showQuickCapture.value = true;
+});
 // The floating ball is a desktop window arrangement; phones have no second window.
 const { isMobile } = usePlatform();
 
 const view = ref<"board" | "stats">("board");
 const showWizard = ref(false);
+const showQuickCapture = ref(false);
 const showSettings = ref(false);
 const showTriage = ref(false);
 const showFilter = ref(false);
 const filterFn = ref<((task: Task) => boolean) | null>(null);
 const filterBar = ref<{ focusInput: () => void } | null>(null);
+const selectedIds = ref<Set<number>>(new Set());
 const pendingUpdate = ref<UpdateInfo | null>(null);
 // Only the very first load shows the skeleton; later reloads keep the board on screen.
 const showSkeleton = computed(() => loading.value && !tasks.value.length);
+
+function toggleSelect(id: number) {
+  const next = new Set(selectedIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  selectedIds.value = next;
+}
+
+function selectMatched(ids: number[]) {
+  selectedIds.value = new Set(ids);
+}
+
+function clearSelection() {
+  if (selectedIds.value.size) selectedIds.value = new Set();
+}
 
 function openSettingsFromWizard() {
   showWizard.value = false;
@@ -60,12 +82,17 @@ function toggleFilter() {
 function onGlobalKeyDown(e: KeyboardEvent) {
   if (e.isComposing) return;
   const key = e.key.toLowerCase();
-  if (e.key === "Escape" && (showWizard.value || showSettings.value || showTriage.value || pendingUpdate.value)) {
+  if (e.key === "Escape" && (showWizard.value || showQuickCapture.value || showSettings.value || showTriage.value || pendingUpdate.value || selectedIds.value.size)) {
     e.preventDefault();
     showWizard.value = false;
+    showQuickCapture.value = false;
     showSettings.value = false;
     showTriage.value = false;
     pendingUpdate.value = null;
+    clearSelection();
+  } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === "Space" || (e.altKey && !e.ctrlKey && !e.metaKey && key === "q")) {
+    e.preventDefault();
+    if (!showSettings.value) showQuickCapture.value = true;
   } else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === "n") {
     e.preventDefault();
     if (!showSettings.value) showWizard.value = true;
@@ -203,6 +230,9 @@ onMounted(async () => {
             <path d="M8 1v2M8 13v2M1 8h2M13 8h2M2.8 2.8l1.4 1.4M11.8 11.8l1.4 1.4M2.8 13.2l1.4-1.4M11.8 4.2l1.4-1.4"/>
           </svg>
         </button>
+        <button class="btn btn-ghost btn-sm" title="极速录入（Ctrl+Shift+Space / Alt+Q）" @click="showQuickCapture = true">
+          ⚡ 速记
+        </button>
         <button class="btn btn-primary btn-sm" title="新建任务（Ctrl+N）" @click="showWizard = true">
           <span class="plus">+</span> 新建任务
         </button>
@@ -214,6 +244,7 @@ onMounted(async () => {
       v-if="showFilter && view === 'board'"
       ref="filterBar"
       @change="filterFn = $event"
+      @select-matched="selectMatched"
       @close="showFilter = false; filterFn = null"
     />
 
@@ -228,12 +259,25 @@ onMounted(async () => {
       </div>
 
       <transition v-else name="view-fade" mode="out-in">
-        <QuadrantBoard v-if="view === 'board'" key="board" :filter-fn="filterFn" @new-task="showWizard = true" />
+        <QuadrantBoard
+          v-if="view === 'board'"
+          key="board"
+          :filter-fn="filterFn"
+          :selected-ids="selectedIds"
+          @new-task="showWizard = true"
+          @toggle-select="toggleSelect"
+        />
         <StatsPanel v-else key="stats" />
       </transition>
     </main>
 
     <!-- Modals -->
+    <BatchActionBar v-if="selectedIds.size > 0 && view === 'board'" :selected-ids="[...selectedIds]" @clear="clearSelection" />
+    <QuickCaptureModal
+      v-if="showQuickCapture"
+      @close="showQuickCapture = false"
+      @open-wizard="showQuickCapture = false; showWizard = true"
+    />
     <TaskWizard v-if="showWizard" @close="showWizard = false" @open-settings="openSettingsFromWizard" />
     <SettingsDialog v-if="showSettings" @close="showSettings = false" />
     <DailyTriageModal v-if="showTriage" @close="showTriage = false" />

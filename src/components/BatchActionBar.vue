@@ -1,0 +1,223 @@
+<script setup lang="ts">
+import { computed, ref } from "vue";
+import { useTasks } from "../composables/useTasks";
+import { useBatchActions } from "../composables/useBatchActions";
+import { useToast } from "../composables/useToast";
+import { clampIndex, naturalIndex, planDrop, type TaskMove } from "../ordering";
+import { QUADRANT_META, type Quadrant } from "../types";
+
+const props = defineProps<{
+  selectedIds: number[];
+}>();
+
+const emit = defineEmits<{
+  clear: [];
+}>();
+
+const { tasks, tasksByQuadrant, reorderTasks, updateTask, toggleTaskDone } = useTasks();
+const { deleteTasksBatch } = useBatchActions();
+const { show, showError } = useToast();
+const busy = ref(false);
+
+const selectedTasks = computed(() => {
+  const idSet = new Set(props.selectedIds);
+  return tasks.value.filter((t) => idSet.has(t.id));
+});
+
+const undoneCount = computed(() => selectedTasks.value.filter((t) => !t.done).length);
+
+async function batchMove(q: Quadrant) {
+  const list = selectedTasks.value.filter((t) => t.quadrant !== q);
+  if (!list.length) {
+    emit("clear");
+    return;
+  }
+  busy.value = true;
+  try {
+    const dest = [...tasksByQuadrant(q)];
+    const moves: TaskMove[] = [];
+    for (const task of list) {
+      const idx = clampIndex(dest, task.done, naturalIndex(dest, task));
+      moves.push(...planDrop(task, q, dest, idx));
+      dest.splice(idx, 0, { ...task, quadrant: q });
+    }
+    if (moves.length) await reorderTasks(moves);
+    show(`已将 ${list.length} 项移至「${QUADRANT_META[q].name}」`);
+    emit("clear");
+  } catch (err) {
+    showError("批量移动失败", err);
+  } finally {
+    busy.value = false;
+  }
+}
+
+function targetDueAt(daysFromToday: number): number {
+  const d = new Date();
+  d.setDate(d.getDate() + daysFromToday);
+  d.setHours(18, 0, 0, 0);
+  return d.getTime();
+}
+
+async function batchPostpone(days: number, label: string) {
+  const list = selectedTasks.value.filter((t) => !t.done);
+  if (!list.length) {
+    emit("clear");
+    return;
+  }
+  busy.value = true;
+  try {
+    const due = targetDueAt(days);
+    for (const t of list) {
+      await updateTask({
+        id: t.id,
+        title: t.title,
+        description: t.description,
+        quadrant: t.quadrant,
+        priority: t.priority,
+        due_at: due,
+        recurrence: t.recurrence ?? null,
+      });
+    }
+    show(`已将 ${list.length} 项截止时间推迟至${label}`);
+    emit("clear");
+  } catch (err) {
+    showError("批量推迟失败", err);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function batchComplete() {
+  const list = selectedTasks.value.filter((t) => !t.done);
+  if (!list.length) {
+    emit("clear");
+    return;
+  }
+  busy.value = true;
+  try {
+    for (const t of list) {
+      await toggleTaskDone(t.id);
+    }
+    show(`已完成 ${list.length} 项任务`);
+    emit("clear");
+  } catch (err) {
+    showError("批量完成失败", err);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function batchDelete() {
+  const ids = selectedTasks.value.map((t) => t.id);
+  if (!ids.length) return;
+  busy.value = true;
+  try {
+    await deleteTasksBatch(ids);
+    emit("clear");
+  } finally {
+    busy.value = false;
+  }
+}
+</script>
+
+<template>
+  <div class="batch-bar" role="toolbar" aria-label="批量操作">
+    <span class="batch-count">已选 <strong>{{ selectedTasks.length }}</strong> 项</span>
+    <div class="batch-group">
+      <span class="batch-label">移至</span>
+      <button
+        v-for="q in ([1, 2, 3, 4] as Quadrant[])"
+        :key="q"
+        type="button"
+        class="batch-btn q-btn"
+        :style="{ '--q-color': QUADRANT_META[q].color, '--q-light': QUADRANT_META[q].bg }"
+        :disabled="busy"
+        :title="`移至${QUADRANT_META[q].name}`"
+        @click="batchMove(q)"
+      >Q{{ q }}</button>
+    </div>
+    <span class="sep" aria-hidden="true"></span>
+    <div class="batch-group">
+      <button type="button" class="batch-btn" :disabled="busy || !undoneCount" @click="batchPostpone(1, '明天 18:00')">推迟明天</button>
+      <button type="button" class="batch-btn" :disabled="busy || !undoneCount" @click="batchPostpone(7, '下周 18:00')">推迟下周</button>
+      <button type="button" class="batch-btn" :disabled="busy || !undoneCount" @click="batchComplete">标记完成</button>
+      <button type="button" class="batch-btn danger" :disabled="busy" @click="batchDelete">删除</button>
+    </div>
+    <button type="button" class="batch-btn clear-btn" :disabled="busy" @click="emit('clear')">取消选择</button>
+  </div>
+</template>
+
+<style scoped>
+.batch-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+}
+.batch-count {
+  font-size: 12.5px;
+  color: var(--text);
+  white-space: nowrap;
+}
+.batch-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.batch-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+.sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border-light);
+}
+.batch-btn {
+  padding: 4px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  transition: all var(--dur-fast) var(--ease);
+}
+.batch-btn:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.batch-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.q-btn:hover:not(:disabled) {
+  border-color: var(--q-color);
+  background: var(--q-light);
+  color: var(--q-color);
+}
+.batch-btn.danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: var(--danger-light);
+  color: var(--danger);
+}
+.clear-btn {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+.clear-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+</style>

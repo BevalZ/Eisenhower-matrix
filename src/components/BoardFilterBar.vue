@@ -10,6 +10,7 @@ import { QUADRANT_META, type Quadrant, type Task } from "../types";
 
 const emit = defineEmits<{
   change: [predicate: ((task: Task) => boolean) | null];
+  "select-matched": [ids: number[]];
   close: [];
 }>();
 
@@ -45,6 +46,12 @@ function reset() {
 
 function toggleQuadrant(q: Quadrant) {
   filter.quadrant = filter.quadrant === q ? null : q;
+}
+
+function selectMatched() {
+  const fn = predicate.value;
+  const ids = (fn ? tasks.value.filter(fn) : tasks.value).map((t) => t.id);
+  emit("select-matched", ids);
 }
 
 function closeBar() {
@@ -116,6 +123,7 @@ defineExpose({ focusInput });
       <span class="match-stat" :class="{ active }">
         {{ active ? `${matchCount} / ${tasks.length}` : `共 ${tasks.length} 项` }}
       </span>
+      <button v-if="matchCount > 0" type="button" class="btn btn-ghost btn-sm" title="选中当前显示的全部任务进行批量操作（也可按住 Ctrl/Cmd 点击单张卡片多选）" @click="selectMatched">全选结果</button>
       <button v-if="active" type="button" class="btn btn-ghost btn-sm" @click="reset">重置</button>
       <button type="button" class="close-btn" title="关闭筛选（Esc）" aria-label="关闭筛选" @click="closeBar">
         <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">

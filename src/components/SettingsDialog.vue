@@ -12,6 +12,7 @@ import type {
   AgentBridgeStatus,
   AiProvider,
   AiProviderProfile,
+  AutoBackupInfo,
   ClassificationResult,
   PeerSyncStatus,
   TailscaleStatus,
@@ -29,7 +30,7 @@ const {
   saveWebdav, getWebdavConfig, syncToWebdav, restoreFromWebdav,
   getTailscaleStatus, getPeerSyncStatus, savePeerSyncConfig,
   setPeerSyncListening, syncWithPeer, syncAllPeers, revealSyncSecret, setSyncAiKey,
-  setDailyTriagePrompt,
+  setDailyTriagePrompt, setDesktopNotifications, getAutoBackupInfo, openBackupDir,
 } = useSettingsActions();
 
 /** Inline status text that clears itself unless a newer message replaced it first. */
@@ -53,6 +54,34 @@ const updateStatus = ref<UpdateStatus | null>(null);
 const updateChecked = ref<UpdateInfo | null>(null);
 const updateBusy = ref(false);
 const updateMsg = ref("");
+const backupInfo = ref<AutoBackupInfo | null>(null);
+const notifyMsg = ref("");
+
+async function toggleDesktopNotifications(enabled: boolean) {
+  notifyMsg.value = "";
+  try {
+    if (enabled && typeof Notification !== "undefined" && Notification.permission === "default") {
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        notifyMsg.value = "系统通知权限未授予，请在系统设置中允许通知";
+      }
+    }
+    await setDesktopNotifications(enabled);
+    if (!notifyMsg.value) {
+      flash(notifyMsg, enabled ? "已开启后台截止时间桌面通知" : "已关闭系统桌面通知");
+    }
+  } catch (err) {
+    notifyMsg.value = `保存失败: ${errorText(err)}`;
+  }
+}
+
+async function doOpenBackupDir() {
+  try {
+    await openBackupDir();
+  } catch (err) {
+    dataMsg.value = `打开备份目录失败: ${errorText(err)}`;
+  }
+}
 
 const mcpSnippet = computed(() => {
   const mcpPath = agentBindings.value?.mcp_script;
@@ -342,6 +371,11 @@ onMounted(async () => {
     /* form stays empty */
   }
   await refreshUpdateStatus();
+  try {
+    backupInfo.value = await getAutoBackupInfo();
+  } catch {
+    /* optional on non-tauri preview */
+  }
 });
 
 // Basic Auth over plain http sends the password readable to anyone on the path.
@@ -682,7 +716,7 @@ async function doRestore() {
           </div>
 
           <div class="section">
-            <label class="section-label">每日聚焦</label>
+            <label class="section-label">提醒与聚焦</label>
             <label class="save-opt">
               <input
                 type="checkbox"
@@ -691,6 +725,15 @@ async function doRestore() {
               />
               每日首次打开时，若有临近截止或逾期任务则轻提醒进入「今日聚焦」
             </label>
+            <label class="save-opt">
+              <input
+                type="checkbox"
+                :checked="settings.desktop_notifications !== false"
+                @change="toggleDesktopNotifications(($event.target as HTMLInputElement).checked)"
+              />
+              窗口在后台时，对 1 小时内截止或已逾期的任务发送系统桌面通知
+            </label>
+            <p v-if="notifyMsg" class="hint">{{ notifyMsg }}</p>
           </div>
           <div class="section">
             <label class="section-label">自动更新</label>
@@ -728,6 +771,17 @@ async function doRestore() {
         </div>
 
         <div v-else-if="activeTab === 'data'" class="pane">
+          <div class="section">
+            <label class="section-label">每日自动快照</label>
+            <p class="hint">
+              每次启动应用时自动保存一份本地 JSON 快照，滚动保留最近 7 天，防止误操作或同步冲突丢数据。
+            </p>
+            <p v-if="backupInfo" class="hint">
+              已保留 <strong>{{ backupInfo.count }}</strong> 份快照
+              <template v-if="backupInfo.latest"> · 最新：<code>{{ backupInfo.latest }}</code></template>
+            </p>
+            <button class="btn btn-ghost btn-sm" @click="doOpenBackupDir">打开快照目录</button>
+          </div>
           <div class="section">
             <label class="section-label">导出备份</label>
             <p class="hint">将所有任务导出为 JSON 文件，可用于备份或迁移。</p>

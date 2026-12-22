@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AiConfig,
+  AutoBackupInfo,
   PeerSyncStatus,
   SyncResult,
   TailscaleStatus,
@@ -25,6 +26,19 @@ export function useSettingsActions() {
   async function setDailyTriagePrompt(enabled: boolean) {
     await invoke("set_daily_triage_prompt", { enabled });
     await loadSettings();
+  }
+
+  async function setDesktopNotifications(enabled: boolean) {
+    await invoke("set_desktop_notifications", { enabled });
+    await loadSettings();
+  }
+
+  async function getAutoBackupInfo(): Promise<AutoBackupInfo> {
+    return await invoke<AutoBackupInfo>("get_auto_backup_info");
+  }
+
+  async function openBackupDir(): Promise<void> {
+    await invoke("open_backup_dir");
   }
 
   async function setTheme(theme: string) {
@@ -93,6 +107,9 @@ export function useSettingsActions() {
     saveAiConfig,
     setSyncAiKey,
     setDailyTriagePrompt,
+    setDesktopNotifications,
+    getAutoBackupInfo,
+    openBackupDir,
     setTheme,
     exportToFile,
     saveWebdav,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { quickDue, type QuickDue } from "./due";
+import { quickDue, type QuickDue } from "./dueInput";
 import {
   addOption,
   emptyCustomOptions,

@@ -71,6 +71,21 @@ export interface Settings {
   sync_ai_key?: boolean;
   /** Whether to show a gentle daily triage prompt on the first open of the day. */
   daily_triage_prompt?: boolean;
+  /** Whether to send native desktop notifications for near-due/overdue tasks in the background. */
+  desktop_notifications?: boolean;
+}
+
+export interface BallSummary {
+  q1_pending: number;
+  overdue: number;
+  total_pending: number;
+  top_tasks: Task[];
+}
+
+export interface AutoBackupInfo {
+  dir: string;
+  count: number;
+  latest: string | null;
 }
 
 export interface AiConfig {

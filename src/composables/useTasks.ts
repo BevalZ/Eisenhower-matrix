@@ -7,8 +7,7 @@ import {
   quadrantFromScores,
   scoresForQuadrant,
   type Task, type TaskInput, type TaskUpdate,
-  type ClassificationResult, type StatsSummary, type Settings,
-  type Quadrant,
+  type Settings, type Quadrant,
 } from "../types";
 import { compareTasks, type TaskMove } from "../ordering";
 import { useToast } from "./useToast";
@@ -94,10 +93,6 @@ async function writeTasks<T>(command: string, args?: Record<string, unknown>): P
 
 async function loadSettings() {
   settings.value = await invoke<Settings>("get_settings");
-}
-
-async function classifyTask(description: string): Promise<ClassificationResult> {
-  return await invoke<ClassificationResult>("classify_task", { description });
 }
 
 async function createTask(input: TaskInput): Promise<Task> {
@@ -250,10 +245,6 @@ async function clearDone() {
   }
 }
 
-async function getStats(): Promise<StatsSummary> {
-  return await invoke<StatsSummary>("get_stats");
-}
-
 function applyTheme(theme: string) {
   document.documentElement.setAttribute("data-theme", theme);
   // main.ts reads this before mounting, so dark-theme users don't see a light flash on start.
@@ -301,17 +292,16 @@ export function useTasks() {
     loadTasks,
     reloadTasksFully,
     loadSettings,
-    classifyTask,
     createTask,
     updateTask,
     toggleTaskDone,
     deleteTask,
+    writeTasks,
     restoreTasks,
     reorderTasks,
     holdRemoteRefresh,
     recordQuadrantCorrection,
     clearDone,
-    getStats,
     applyTheme,
     importData,
     tasksByQuadrant,

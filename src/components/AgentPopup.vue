@@ -9,6 +9,7 @@ import {
 } from "../agentBridge";
 import { dueLabel, dueState } from "../due";
 import { compareTasks } from "../ordering";
+import { recurrenceLabel } from "../recurrence";
 import { createRefreshQueue } from "../refreshQueue";
 import { reconcileTasks } from "../taskSnapshot";
 import {
@@ -541,6 +542,9 @@ onUnmounted(() => {
             :disabled="!item.accepted || item.action === 'delete'"
             placeholder="任务标题"
           />
+          <div v-if="item.recurrence" class="proposal-meta">
+            <span class="rec-tag">↻ {{ recurrenceLabel(item.recurrence) }}</span>
+          </div>
           <p v-if="item.description" class="proposal-desc">{{ item.description }}</p>
           <p v-if="item.reason" class="proposal-reason">理由：{{ item.reason }}</p>
         </article>
@@ -673,6 +677,9 @@ onUnmounted(() => {
                   :class="task.done ? 'later' : dueState(task.due_at, clockNow)"
                 >
                   {{ dueLabel(task.due_at, clockNow) }}
+                </span>
+                <span v-if="task.recurrence" class="rec-tag" :title="`重复：${recurrenceLabel(task.recurrence)}`">
+                  ↻ {{ recurrenceLabel(task.recurrence) }}
                 </span>
               </div>
             </div>
@@ -1227,6 +1234,8 @@ onUnmounted(() => {
 
 .due-tag.overdue { color: var(--danger); font-weight: 600; }
 .due-tag.soon { color: var(--warning); font-weight: 600; }
+.rec-tag { color: var(--primary); font-weight: 500; }
+.proposal-meta { display: flex; gap: 6px; font-size: 11px; }
 
 .card-q-switch {
   display: flex;

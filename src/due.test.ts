@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Quadrant, Task } from "./types";
-import { dueInDays, dueLabel, dueState, fromLocalInput, parseDueText, quickDue, toLocalInput, urgentTarget } from "./due";
+import { dueLabel, dueState, urgentTarget } from "./due";
+import { dueInDays, fromLocalInput, parseDueText, quickDue, toLocalInput } from "./dueInput";
 
 const at = (y: number, m: number, d: number, h = 0, min = 0) => new Date(y, m - 1, d, h, min).getTime();
 

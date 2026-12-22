@@ -10,10 +10,10 @@ import { useBoardDrag } from "../composables/useBoardDrag";
 import { useDueReminders } from "../composables/useDueReminders";
 import { clampIndex, naturalIndex, planDrop, type TaskMove } from "../ordering";
 
-const props = defineProps<{ filterFn?: ((task: Task) => boolean) | null }>();
-const emit = defineEmits<{ "new-task": [] }>();
+const props = defineProps<{ filterFn?: ((task: Task) => boolean) | null; selectedIds?: Set<number> }>();
+const emit = defineEmits<{ "new-task": []; "toggle-select": [id: number] }>();
 
-const { tasks, tasksLoaded, toggleTaskDone, deleteTask, reorderTasks, holdRemoteRefresh, tasksByQuadrant } = useTasks();
+const { tasks, tasksLoaded, settings, toggleTaskDone, deleteTask, reorderTasks, holdRemoteRefresh, tasksByQuadrant } = useTasks();
 
 const quadrants: Quadrant[] = [1, 2, 3, 4];
 const layout: Record<Quadrant, { row: number; col: number }> = {
@@ -117,10 +117,11 @@ function moveToQuadrant(task: Task, q: Quadrant) {
 }
 
 // Deadlines: minute clock for the badges, one reminder when a deadline gets close.
+const desktopNotify = computed(() => settings.value.desktop_notifications !== false);
 const { now } = useDueReminders(tasks, (task, q) => {
   const current = tasks.value.find((t) => t.id === task.id);
   if (current) moveToQuadrant(current, q);
-}, tasksLoaded);
+}, tasksLoaded, desktopNotify);
 
 function nudge(task: Task, delta: -1 | 1) {
   const full = tasksByQuadrant(task.quadrant);
@@ -166,9 +167,11 @@ function nudge(task: Task, delta: -1 | 1) {
             :slot-index="dragging && slot?.q === q ? slot.index : null"
             :ghost-height="ghostSize.height"
             :now="hasDueByQuadrant[q] ? now : undefined"
+            :selected-ids="selectedIds"
             @ready="registerColumn"
             @toggle="toggleTaskDone"
             @remove="deleteTask"
+            @select="emit('toggle-select', $event)"
             @pointer-down="onCardPointerDown"
             @move-to="moveToQuadrant"
             @nudge="nudge"

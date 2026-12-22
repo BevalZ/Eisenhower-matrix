@@ -1,4 +1,5 @@
-import { calendarDaysBetween, type QuickDue } from "./due";
+import { calendarDaysBetween } from "./due";
+import type { QuickDue } from "./dueInput";
 import { quadrantFromScores, type Quadrant } from "./types";
 
 export interface Choice<T> {

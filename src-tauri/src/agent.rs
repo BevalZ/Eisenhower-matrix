@@ -968,6 +968,11 @@ async fn dispatch_bridge(
             serde_json::to_value(stats).map_err(err_500)
         }
 
+        ("GET", "/v1/triage") => {
+            let triage = db.get_triage().map_err(err_500)?;
+            serde_json::to_value(triage).map_err(err_500)
+        }
+
         ("GET", "/v1/update/check") => {
             let info = crate::updater::check_latest_and_cache(db)
                 .await

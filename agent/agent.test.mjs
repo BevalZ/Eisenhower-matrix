@@ -1764,3 +1764,43 @@ test("StandaloneAgentServer caches static files with stat revalidation and uses 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Daily Triage endpoint (/v1/triage) and CLI triage / --recurrence flags work end-to-end", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const server = new StandaloneAgentServer({ dbPath, port: 0, token: "triage-tok" });
+  const { url, token } = await server.start();
+  try {
+    const now = Date.now();
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    };
+    const created = await (
+      await fetch(`${url}/v1/tasks`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          tasks: [
+            { title: "已逾期 Q1", quadrant: 1, due_at: now - 3600_000, priority: 90 },
+            { title: "临近截止 Q2", quadrant: 2, due_at: now + 6 * 3600_000, priority: 65, recurrence: "weekly" },
+            { title: "远期 Q2", quadrant: 2, due_at: now + 10 * 86400_000, priority: 50 },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(created.count, 3);
+
+    const triage = await (await fetch(`${url}/v1/triage`, { headers })).json();
+    assert.equal(triage.overdue.length, 1);
+    assert.equal(triage.overdue[0].title, "已逾期 Q1");
+    assert.equal(triage.promote_candidates.length, 1);
+    assert.equal(triage.promote_candidates[0].task.title, "临近截止 Q2");
+    assert.equal(triage.promote_candidates[0].task.recurrence, "weekly");
+    assert.equal(triage.promote_candidates[0].suggested_quadrant, 1);
+    assert.equal(triage.q1_focus.length, 1);
+    assert.equal(triage.total_actionable, 2);
+  } finally {
+    await server.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

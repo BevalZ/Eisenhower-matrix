@@ -6,10 +6,11 @@ import { dueLabel, dueState, urgentTarget } from "../due";
 
 const dateTimeFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
 
-const props = defineProps<{ task: Task; ghost?: boolean; now?: number; enter?: boolean }>();
+const props = defineProps<{ task: Task; ghost?: boolean; now?: number; enter?: boolean; selected?: boolean }>();
 const emit = defineEmits<{
   toggle: [id: number];
   remove: [id: number];
+  select: [id: number];
   "pointer-down": [e: PointerEvent, task: Task];
   "move-to": [task: Task, quadrant: Quadrant];
   nudge: [task: Task, delta: -1 | 1];
@@ -53,6 +54,11 @@ const label = computed(
 
 function onPointerDown(e: PointerEvent) {
   if ((e.target as HTMLElement).closest("button")) return;
+  if (e.ctrlKey || e.metaKey) {
+    e.preventDefault();
+    emit("select", props.task.id);
+    return;
+  }
   emit("pointer-down", e, props.task);
 }
 
@@ -102,7 +108,7 @@ function onKeyDown(e: KeyboardEvent) {
     v-else
     class="task-card"
     :data-task-id="task.id"
-    :class="{ done: task.done, entering }"
+    :class="{ done: task.done, entering, selected }"
     :style="{ '--q-color': meta.color, '--q-light': meta.bg }"
     role="listitem"
     tabindex="0"
@@ -188,6 +194,10 @@ function onKeyDown(e: KeyboardEvent) {
 .task-card.done .title {
   text-decoration: line-through;
   color: var(--text-muted);
+}
+.task-card.selected {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-light);
 }
 .task-card.ghost {
   margin: 0;

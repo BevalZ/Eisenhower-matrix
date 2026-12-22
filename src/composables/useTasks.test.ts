@@ -93,4 +93,15 @@ describe("task store", () => {
     expect(store.tasks.value[0].done).toBe(true);
     expect(store.tasks.value[1].done).toBe(false);
   });
+
+  it("removes tasks optimistically in deleteTasksBatch and invokes delete_tasks_batch", async () => {
+    const store = (await import("./useTasks")).useTasks();
+    const { deleteTasksBatch } = (await import("./useBatchActions")).useBatchActions();
+    store.tasks.value = [task(1), task(2), task(3)];
+    vi.mocked(invoke).mockResolvedValueOnce([1, 3]);
+
+    await deleteTasksBatch([1, 3]);
+    expect(store.tasks.value.map((t) => t.id)).toEqual([2]);
+    expect(invoke).toHaveBeenCalledWith("delete_tasks_batch", { ids: [1, 3] });
+  });
 });
