@@ -45,6 +45,11 @@ export interface ClassificationResult {
 
 export type AiProvider = "openai" | "anthropic" | "jevai";
 
+export interface AiProviderProfile {
+  base_url: string;
+  model: string;
+}
+
 export interface Settings {
   api_key_configured: boolean;
   theme: string;
@@ -53,6 +58,7 @@ export interface Settings {
   ai_base_url?: string;
   ai_model?: string;
   ai_capabilities?: string;
+  ai_profiles?: Partial<Record<AiProvider, AiProviderProfile>>;
   jevai_key_configured?: boolean;
   openai_key_configured?: boolean;
   anthropic_key_configured?: boolean;

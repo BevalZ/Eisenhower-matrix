@@ -12,6 +12,8 @@ import {
   normalizeOpenAiEndpoint,
   parseScoreReply,
   readAiConfig,
+  readAiProfiles,
+  resolveApiKey,
 } from "./ai.mjs";
 import { bindAgentTargets, getBindingStatus, unbindAgentTargets } from "./bind.mjs";
 import { EisenhowerBridgeClient } from "./bridge-client.mjs";
@@ -19,14 +21,18 @@ import { AgentTaskDb } from "./db.mjs";
 import { executeTool, handleRpcMessage } from "./mcp-server.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
 import {
+  computeSha256,
   detectTerminalTarget,
   downloadPlatformPackage,
   fetchLatestRelease,
+  getCurrentVersion,
   isNewerVersion,
   parseExpandedAssetsHtml,
+  parseSha256Sums,
   pickPlatformAsset,
   upgradeInstallation,
 } from "./updater.mjs";
+import { normalizeVersion, syncVersionFiles } from "../scripts/release.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -890,5 +896,291 @@ test("Agent task queries default to pending tasks and only return completed task
     assert.equal(cliIncludeDone.count, 2);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveApiKey cascades SQLite -> env -> OS keyring and surfaces clear guidance when keyring is unreadable", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const db = new AgentTaskDb(dbPath);
+  try {
+    // 1. OS keyring fallback when desktop migrated key (<slot>_set = 1, plaintext cleared).
+    db.conn.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('anthropic_api_key_set', '1')").run();
+    const fromKeyring = resolveApiKey(db, "anthropic", {
+      env: {},
+      keyringLookup: (service, account) => {
+        assert.equal(service, "com.eisenhower.app");
+        assert.equal(account, "anthropic_api_key");
+        return "sk-ant-from-keyring";
+      },
+    });
+    assert.equal(fromKeyring, "sk-ant-from-keyring");
+
+    // 2. Environment variable takes precedence over keyring.
+    const fromEnv = resolveApiKey(db, "anthropic", {
+      env: { ANTHROPIC_API_KEY: "sk-ant-from-env" },
+      keyringLookup: () => "sk-ant-from-keyring",
+    });
+    assert.equal(fromEnv, "sk-ant-from-env");
+
+    // 3. SQLite plaintext takes highest precedence.
+    db.conn.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('anthropic_api_key', 'sk-ant-from-db')").run();
+    const fromDb = resolveApiKey(db, "anthropic", {
+      env: { ANTHROPIC_API_KEY: "sk-ant-from-env" },
+      keyringLookup: () => "sk-ant-from-keyring",
+    });
+    assert.equal(fromDb, "sk-ant-from-db");
+
+    // 4. classifyWithDb uses keyring key when SQLite plaintext is absent.
+    db.conn.prepare("DELETE FROM settings WHERE key = 'anthropic_api_key'").run();
+    applyAiConfigPatch(db, {
+      provider: "anthropic",
+      model: "claude-sonnet-5-5",
+    });
+    let sentHeaderKey = "";
+    const okRes = await classifyWithDb(db, "紧急安全修复", {
+      env: {},
+      keyringLookup: () => "sk-ant-keyring-secret",
+      fetchImpl: async (_url, init) => {
+        sentHeaderKey = init.headers["x-api-key"];
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { content: [{ type: "text", text: '{"importance":4,"urgency":4}' }] };
+          },
+        };
+      },
+    });
+    assert.equal(sentHeaderKey, "sk-ant-keyring-secret");
+    assert.equal(okRes.quadrant, 1);
+
+    // 5. Clear Chinese guidance when keyring cannot be read in standalone mode.
+    await assert.rejects(
+      () =>
+        classifyWithDb(db, "紧急安全修复", {
+          env: {},
+          keyringLookup: () => null,
+        }),
+      /系统凭据库.*ANTHROPIC_API_KEY/,
+    );
+
+    // 6. JevAI env fallback supports JEVAI_API_KEY and EISENHOWER_API_KEY.
+    assert.equal(
+      resolveApiKey(db, "jevai", { env: { EISENHOWER_API_KEY: "jev-fallback" }, keyringLookup: () => null }),
+      "jev-fallback",
+    );
+    assert.equal(
+      readAiConfig(db, { env: { OPENAI_API_KEY: "sk-env-openai" } }).openai_key_configured,
+      true,
+    );
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AI provider switching remembers independent base_url and model profiles without leaking", () => {
+  const { dir, dbPath } = tempDbPath();
+  const db = new AgentTaskDb(dbPath);
+  try {
+    // Legacy DB without profile keys still exposes active provider profile.
+    db.conn.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_provider', 'openai')").run();
+    db.conn
+      .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_base_url', 'http://127.0.0.1:11434/v1')")
+      .run();
+    db.conn.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_model', 'qwen3:8b')").run();
+
+    const legacyProfiles = readAiProfiles(db);
+    assert.deepEqual(legacyProfiles.openai, {
+      base_url: "http://127.0.0.1:11434/v1",
+      model: "qwen3:8b",
+    });
+    assert.deepEqual(legacyProfiles.anthropic, { base_url: "", model: "" });
+
+    // Switch to anthropic without passing base_url: must not leak OpenAI URL and must persist OpenAI profile.
+    const anthropicCfg = applyAiConfigPatch(db, {
+      provider: "anthropic",
+      model: "claude-sonnet-5-5",
+    });
+    assert.equal(anthropicCfg.provider, "anthropic");
+    assert.equal(anthropicCfg.base_url, "");
+    assert.equal(anthropicCfg.model, "claude-sonnet-5-5");
+    assert.deepEqual(anthropicCfg.profiles.openai, {
+      base_url: "http://127.0.0.1:11434/v1",
+      model: "qwen3:8b",
+    });
+    assert.deepEqual(anthropicCfg.profiles.anthropic, {
+      base_url: "",
+      model: "claude-sonnet-5-5",
+    });
+
+    // Switch back to openai without base_url or model: automatically restores saved OpenAI profile.
+    const restoredOpenAi = applyAiConfigPatch(db, { provider: "openai" });
+    assert.equal(restoredOpenAi.provider, "openai");
+    assert.equal(restoredOpenAi.base_url, "http://127.0.0.1:11434/v1");
+    assert.equal(restoredOpenAi.model, "qwen3:8b");
+    assert.deepEqual(restoredOpenAi.profiles.anthropic, {
+      base_url: "",
+      model: "claude-sonnet-5-5",
+    });
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP initialize reports dynamic version matching package.json", async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
+  assert.equal(getCurrentVersion(), pkg.version);
+
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  try {
+    const res = await handleRpcMessage(client, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {},
+    });
+    assert.equal(res.result.serverInfo.version, pkg.version);
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("downloadPlatformPackage verifies SHA256SUMS.txt, rejects tampering, and scripts/release.mjs syncs 4 version files", async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "eisenhower-sha-release-"));
+  try {
+    const payload = Buffer.from("verified-appimage-content");
+    const goodHash = computeSha256(payload);
+    const parsed = parseSha256Sums(`${goodHash}  Eisenhower.Matrix_3.6.0_amd64.AppImage\n`);
+    assert.equal(parsed.get("Eisenhower.Matrix_3.6.0_amd64.AppImage"), goodHash);
+
+    const makeFetch = (checksumBody) => async (url) => {
+      if (url.includes("api.github.com")) {
+        const assets = [
+          {
+            name: "Eisenhower.Matrix_3.6.0_amd64.AppImage",
+            browser_download_url: "https://dl.test/app.AppImage",
+          },
+        ];
+        if (checksumBody !== null) {
+          assets.push({
+            name: "SHA256SUMS.txt",
+            browser_download_url: "https://dl.test/SHA256SUMS.txt",
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              tag_name: "v3.6.0",
+              html_url: "https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.6.0",
+              assets,
+            };
+          },
+        };
+      }
+      if (url.endsWith("SHA256SUMS.txt")) {
+        return { ok: true, status: 200, async text() { return checksumBody; } };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async arrayBuffer() {
+          return payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength);
+        },
+      };
+    };
+
+    // 1. Valid SHA256 passes and reports verified=true.
+    const okDl = await downloadPlatformPackage({
+      destDir: path.join(workDir, "ok"),
+      platform: "linux",
+      arch: "x64",
+      fetchImpl: makeFetch(`${goodHash}  Eisenhower Matrix_3.6.0_amd64.AppImage\n`),
+    });
+    assert.equal(okDl.verified, true);
+    assert.equal(okDl.sha256, goodHash);
+    assert.equal(okDl.expected_sha256, goodHash);
+    assert.equal(fs.existsSync(okDl.saved_path), true);
+
+    // 2. Tampered SHA256 rejects and does not write the target file.
+    const badDir = path.join(workDir, "bad");
+    await assert.rejects(
+      () =>
+        downloadPlatformPackage({
+          destDir: badDir,
+          platform: "linux",
+          arch: "x64",
+          fetchImpl: makeFetch(`${"0".repeat(64)}  Eisenhower.Matrix_3.6.0_amd64.AppImage\n`),
+        }),
+      /SHA256 校验失败/,
+    );
+    assert.equal(fs.existsSync(path.join(badDir, "Eisenhower.Matrix_3.6.0_amd64.AppImage")), false);
+
+    // 3. Missing SHA256SUMS.txt: degrades gracefully by default, rejects when requireChecksum=true.
+    const legacyDl = await downloadPlatformPackage({
+      destDir: path.join(workDir, "legacy"),
+      platform: "linux",
+      arch: "x64",
+      fetchImpl: makeFetch(null),
+    });
+    assert.equal(legacyDl.verified, false);
+    assert.equal(legacyDl.sha256, goodHash);
+
+    await assert.rejects(
+      () =>
+        downloadPlatformPackage({
+          destDir: path.join(workDir, "strict"),
+          platform: "linux",
+          arch: "x64",
+          requireChecksum: true,
+          fetchImpl: makeFetch(null),
+        }),
+      /未提供 SHA256SUMS\.txt/,
+    );
+
+    // 4. scripts/release.mjs normalizes semver and syncs all 4 version files cleanly.
+    assert.equal(normalizeVersion("v3.6.0-rc.1"), "3.6.0-rc.1");
+    assert.throws(() => normalizeVersion("invalid"), /版本号格式不合法/);
+
+    const fakeRepo = path.join(workDir, "repo");
+    fs.mkdirSync(path.join(fakeRepo, "src-tauri"), { recursive: true });
+    fs.writeFileSync(path.join(fakeRepo, "package.json"), '{\n  "name": "eisenhower-matrix",\n  "version": "3.5.3"\n}\n');
+    fs.writeFileSync(
+      path.join(fakeRepo, "src-tauri/Cargo.toml"),
+      '[package]\nname = "eisenhower-matrix"\nversion = "3.5.3"\n\n[dependencies]\nserde = "1"\n',
+    );
+    fs.writeFileSync(
+      path.join(fakeRepo, "src-tauri/Cargo.lock"),
+      '[[package]]\nname = "other-crate"\nversion = "3.5.3"\n\n[[package]]\nname = "eisenhower-matrix"\nversion = "3.5.3"\n',
+    );
+    fs.writeFileSync(
+      path.join(fakeRepo, "src-tauri/tauri.conf.json"),
+      '{\n  "productName": "Eisenhower Matrix",\n  "version": "3.5.3"\n}\n',
+    );
+
+    // Dry-run does not modify files.
+    const dryRes = syncVersionFiles("v3.6.0", { repoRoot: fakeRepo, dryRun: true });
+    assert.equal(dryRes.version, "3.6.0");
+    assert.equal(dryRes.files.length, 4);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(fakeRepo, "package.json"), "utf8")).version, "3.5.3");
+
+    // Real sync updates all 4 files without touching other crates in Cargo.lock.
+    syncVersionFiles("3.6.0", { repoRoot: fakeRepo });
+    assert.equal(JSON.parse(fs.readFileSync(path.join(fakeRepo, "package.json"), "utf8")).version, "3.6.0");
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(fakeRepo, "src-tauri/tauri.conf.json"), "utf8")).version,
+      "3.6.0",
+    );
+    assert.match(fs.readFileSync(path.join(fakeRepo, "src-tauri/Cargo.toml"), "utf8"), /version = "3\.6\.0"/);
+    const lockText = fs.readFileSync(path.join(fakeRepo, "src-tauri/Cargo.lock"), "utf8");
+    assert.match(lockText, /name = "other-crate"\nversion = "3\.5\.3"/);
+    assert.match(lockText, /name = "eisenhower-matrix"\nversion = "3\.6\.0"/);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
   }
 });

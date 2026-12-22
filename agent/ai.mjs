@@ -1,7 +1,12 @@
+import { spawnSync } from "node:child_process";
 import { computePriority, scoresToQuadrant } from "./db.mjs";
 
 const IMPORTANCE_LABELS = ["极低", "较低", "中等", "较高", "极高"];
 const URGENCY_LABELS = ["不紧急", "较缓", "一般", "较紧急", "非常紧急"];
+
+const KEYRING_SERVICE = "com.eisenhower.app";
+const KEYRING_TIMEOUT_MS = 3000;
+const SUPPORTED_PROVIDERS = ["openai", "anthropic", "jevai"];
 
 const DEFAULT_JEVAI_URL = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_JEVAI_MODEL = "jev-latest";
@@ -61,6 +66,177 @@ function isSecretSet(db, name) {
   if (flag === "1") return true;
   const val = getSetting(db, name);
   return Boolean(val && val.trim());
+}
+
+function profileBaseUrlKey(provider) {
+  return `ai_profile_${provider}_base_url`;
+}
+
+function profileModelKey(provider) {
+  return `ai_profile_${provider}_model`;
+}
+
+function providerEnvNames(provider) {
+  if (provider === "openai") return ["OPENAI_API_KEY"];
+  if (provider === "anthropic") return ["ANTHROPIC_API_KEY"];
+  return ["JEVAI_API_KEY", "EISENHOWER_API_KEY"];
+}
+
+function readEnvApiKey(provider, env = process.env) {
+  if (!env || typeof env !== "object") return null;
+  for (const name of providerEnvNames(provider)) {
+    const val = env[name];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+const WIN32_CRED_READ_PS = `
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class EisenhowerCredHelper {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct CREDENTIAL {
+    public uint Flags;
+    public uint Type;
+    public string TargetName;
+    public string Comment;
+    public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+    public uint CredentialBlobSize;
+    public IntPtr CredentialBlob;
+    public uint Persist;
+    public uint AttributeCount;
+    public IntPtr Attributes;
+    public string TargetAlias;
+    public string UserName;
+  }
+  [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern bool CredRead(string target, uint type, uint reservedFlag, out IntPtr credentialPtr);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  private static extern void CredFree(IntPtr cred);
+  public static string Read(string target) {
+    IntPtr ptr;
+    if (!CredRead(target, 1, 0, out ptr) || ptr == IntPtr.Zero) return null;
+    try {
+      var cred = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));
+      if (cred.CredentialBlob == IntPtr.Zero || cred.CredentialBlobSize == 0) return null;
+      byte[] bytes = new byte[cred.CredentialBlobSize];
+      Marshal.Copy(cred.CredentialBlob, bytes, 0, (int)cred.CredentialBlobSize);
+      return Encoding.Unicode.GetString(bytes).TrimEnd('\\0');
+    } finally {
+      CredFree(ptr);
+    }
+  }
+}
+'@
+Add-Type -TypeDefinition $code -ErrorAction Stop
+foreach ($t in @($env:EISENHOWER_CRED_TARGET_1, $env:EISENHOWER_CRED_TARGET_2)) {
+  if ([string]::IsNullOrEmpty($t)) { continue }
+  $val = [EisenhowerCredHelper]::Read($t)
+  if (-not [string]::IsNullOrEmpty($val)) {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    [Console]::Write($val)
+    exit 0
+  }
+}
+exit 1
+`.trim();
+
+function defaultKeyringLookup(service, account, platform = process.platform) {
+  try {
+    let res;
+    if (platform === "darwin") {
+      res = spawnSync("security", ["find-generic-password", "-s", service, "-a", account, "-w"], {
+        encoding: "utf8",
+        timeout: KEYRING_TIMEOUT_MS,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } else if (platform === "linux") {
+      res = spawnSync("secret-tool", ["lookup", "service", service, "username", account], {
+        encoding: "utf8",
+        timeout: KEYRING_TIMEOUT_MS,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } else if (platform === "win32") {
+      res = spawnSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", WIN32_CRED_READ_PS],
+        {
+          encoding: "utf8",
+          timeout: KEYRING_TIMEOUT_MS,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            EISENHOWER_CRED_TARGET_1: `${account}.${service}`,
+            EISENHOWER_CRED_TARGET_2: `${service}:${account}`,
+          },
+        },
+      );
+    } else {
+      return null;
+    }
+    if (!res || res.error || res.status !== 0) return null;
+    const out = String(res.stdout || "").trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveApiKey(db, provider, options = {}) {
+  const normalized = normalizeProviderName(provider) || "jevai";
+  const slot = providerKeySlot(normalized);
+
+  // 1. SQLite settings[slot]
+  const dbVal = getSetting(db, slot);
+  if (dbVal && dbVal.trim()) {
+    return dbVal.trim();
+  }
+
+  // 2. Environment variables
+  const env = options.env ?? process.env;
+  const envVal = readEnvApiKey(normalized, env);
+  if (envVal) {
+    return envVal;
+  }
+
+  // 3. OS Keyring fallback when <slot>_set === "1"
+  if (getSetting(db, `${slot}_set`) === "1") {
+    const lookup =
+      typeof options.keyringLookup === "function"
+        ? options.keyringLookup
+        : (service, account) => defaultKeyringLookup(service, account, options.platform);
+    try {
+      const secret = lookup(KEYRING_SERVICE, slot);
+      if (typeof secret === "string" && secret.trim()) {
+        return secret.trim();
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+function envHintForProvider(provider) {
+  if (provider === "openai") return "OPENAI_API_KEY";
+  if (provider === "anthropic") return "ANTHROPIC_API_KEY";
+  return "JEVAI_API_KEY（或 EISENHOWER_API_KEY）";
+}
+
+function keyringUnavailableMessage(provider, status) {
+  const envHint = envHintForProvider(provider);
+  const statusPart = status ? `（接口返回 ${status}）` : "";
+  return (
+    `API Key 保存在系统凭据库中，当前独立模式未能读取${statusPart}，` +
+    `请启动桌面端或设置环境变量 ${envHint}`
+  );
 }
 
 function validateHttpUrl(raw) {
@@ -125,24 +301,58 @@ export function normalizeAnthropicEndpoint(baseUrl) {
   return `${trimmed}/v1/messages`;
 }
 
-export function readAiConfig(db) {
+function resolveActiveProvider(db, options = {}) {
   const rawProvider = getSetting(db, "ai_provider");
   const base_url = getSetting(db, "ai_base_url") || "";
   const model = getSetting(db, "ai_model") || "";
-  const capabilities = getSetting(db, "ai_capabilities") || "";
-  const saved_at = Number(getSetting(db, "ai_saved_at") || 0) || 0;
-
-  const openai_key_configured = isSecretSet(db, "openai_api_key");
-  const anthropic_key_configured = isSecretSet(db, "anthropic_api_key");
-  const jevai_key_configured = isSecretSet(db, "api_key");
-  const provider =
+  const env = options.env ?? process.env;
+  const openai_key_configured =
+    isSecretSet(db, "openai_api_key") || Boolean(readEnvApiKey("openai", env));
+  const anthropic_key_configured =
+    isSecretSet(db, "anthropic_api_key") || Boolean(readEnvApiKey("anthropic", env));
+  const jevai_key_configured =
+    isSecretSet(db, "api_key") || Boolean(readEnvApiKey("jevai", env));
+  return (
     normalizeProviderName(rawProvider) ||
     inferProvider(base_url, model) ||
     (jevai_key_configured && !openai_key_configured && !anthropic_key_configured
       ? "jevai"
       : anthropic_key_configured && !openai_key_configured
         ? "anthropic"
-        : "openai");
+        : "openai")
+  );
+}
+
+export function readAiProfiles(db, options = {}) {
+  const activeProvider = resolveActiveProvider(db, options);
+  const legacyBaseUrl = getSetting(db, "ai_base_url") || "";
+  const legacyModel = getSetting(db, "ai_model") || "";
+  const profiles = {};
+  for (const provider of SUPPORTED_PROVIDERS) {
+    const rawBaseUrl = getSetting(db, profileBaseUrlKey(provider));
+    const rawModel = getSetting(db, profileModelKey(provider));
+    profiles[provider] = {
+      base_url: rawBaseUrl !== null ? rawBaseUrl : provider === activeProvider ? legacyBaseUrl : "",
+      model: rawModel !== null ? rawModel : provider === activeProvider ? legacyModel : "",
+    };
+  }
+  return profiles;
+}
+
+export function readAiConfig(db, options = {}) {
+  const base_url = getSetting(db, "ai_base_url") || "";
+  const model = getSetting(db, "ai_model") || "";
+  const capabilities = getSetting(db, "ai_capabilities") || "";
+  const saved_at = Number(getSetting(db, "ai_saved_at") || 0) || 0;
+
+  const env = options.env ?? process.env;
+  const openai_key_configured =
+    isSecretSet(db, "openai_api_key") || Boolean(readEnvApiKey("openai", env));
+  const anthropic_key_configured =
+    isSecretSet(db, "anthropic_api_key") || Boolean(readEnvApiKey("anthropic", env));
+  const jevai_key_configured =
+    isSecretSet(db, "api_key") || Boolean(readEnvApiKey("jevai", env));
+  const provider = resolveActiveProvider(db, options);
   const api_key_configured =
     provider === "openai"
       ? openai_key_configured
@@ -157,6 +367,8 @@ export function readAiConfig(db) {
         ? Boolean(model.trim() && (anthropic_key_configured || base_url.trim()))
         : Boolean(jevai_key_configured || base_url.trim());
 
+  const profiles = readAiProfiles(db, options);
+
   return {
     provider,
     base_url,
@@ -168,12 +380,15 @@ export function readAiConfig(db) {
     anthropic_key_configured,
     jevai_key_configured,
     saved_at,
-    supported_providers: ["openai", "anthropic", "jevai"],
+    supported_providers: [...SUPPORTED_PROVIDERS],
+    profiles,
   };
 }
 
 export function applyAiConfigPatch(db, patch = {}) {
   const cur = readAiConfig(db);
+  const hasPort =
+    patch.port !== undefined && patch.port !== null && String(patch.port).trim() !== "";
   let provider;
   if (patch.provider !== undefined && patch.provider !== null && String(patch.provider).trim() !== "") {
     provider = normalizeProviderName(patch.provider);
@@ -181,24 +396,34 @@ export function applyAiConfigPatch(db, patch = {}) {
       throw new Error(`未知的 AI 协议: ${patch.provider}（支持 openai / anthropic / jevai）`);
     }
   } else {
-    provider =
-      inferProvider(patch.base_url, patch.model) ||
-      (patch.port !== undefined && patch.port !== null ? "openai" : cur.provider);
+    provider = inferProvider(patch.base_url, patch.model) || (hasPort ? "openai" : cur.provider);
   }
+
+  const switchedProvider = provider !== cur.provider;
+  const targetProfile = cur.profiles[provider] || { base_url: "", model: "" };
 
   let baseUrl;
   if (patch.base_url !== undefined && patch.base_url !== null) {
     baseUrl = String(patch.base_url).trim();
     if (baseUrl) validateHttpUrl(baseUrl);
-  } else if (patch.port !== undefined && patch.port !== null && String(patch.port).trim() !== "") {
+  } else if (hasPort) {
     baseUrl = buildUrlFromPort(provider, patch.host, patch.port, patch.path);
     validateHttpUrl(baseUrl);
+  } else if (switchedProvider) {
+    baseUrl = targetProfile.base_url || "";
   } else {
     baseUrl = cur.base_url;
   }
 
-  const model =
-    patch.model !== undefined && patch.model !== null ? String(patch.model).trim() : cur.model;
+  let model;
+  if (patch.model !== undefined && patch.model !== null) {
+    model = String(patch.model).trim();
+  } else if (switchedProvider) {
+    model = targetProfile.model || "";
+  } else {
+    model = cur.model;
+  }
+
   const capabilities =
     patch.capabilities !== undefined && patch.capabilities !== null
       ? String(patch.capabilities).trim().slice(0, 4000)
@@ -217,9 +442,22 @@ export function applyAiConfigPatch(db, patch = {}) {
     }
   }
 
+  if (switchedProvider) {
+    const prevBaseKey = profileBaseUrlKey(cur.provider);
+    const prevModelKey = profileModelKey(cur.provider);
+    if (getSetting(db, prevBaseKey) === null && cur.base_url) {
+      setSetting(db, prevBaseKey, cur.base_url);
+    }
+    if (getSetting(db, prevModelKey) === null && cur.model) {
+      setSetting(db, prevModelKey, cur.model);
+    }
+  }
+
   setSetting(db, "ai_provider", provider);
   setSetting(db, "ai_base_url", baseUrl);
   setSetting(db, "ai_model", model);
+  setSetting(db, profileBaseUrlKey(provider), baseUrl);
+  setSetting(db, profileModelKey(provider), model);
   setSetting(db, "ai_capabilities", capabilities);
 
   const slot = providerKeySlot(provider);
@@ -314,8 +552,9 @@ function getCalibrationBias(db) {
   }
 }
 
-export async function classifyWithDb(db, description, { fetchImpl = globalThis.fetch } = {}) {
-  const cfg = readAiConfig(db);
+export async function classifyWithDb(db, description, options = {}) {
+  const { fetchImpl = globalThis.fetch } = options;
+  const cfg = readAiConfig(db, options);
   const { impBias, urgBias } = getCalibrationBias(db);
   const today = new Date().toISOString().slice(0, 10);
   const systemPrompt = buildSystemPrompt(cfg.capabilities);
@@ -325,9 +564,11 @@ export async function classifyWithDb(db, description, { fetchImpl = globalThis.f
       throw new Error("请先配置决策模型的接口地址（含端口）和模型名称");
     }
     const url = normalizeOpenAiEndpoint(cfg.base_url);
-    const key = getSetting(db, "openai_api_key");
+    const slot = providerKeySlot("openai");
+    const key = resolveApiKey(db, "openai", options);
+    const keyInKeyringOnly = !key && getSetting(db, `${slot}_set`) === "1";
     const headers = { "Content-Type": "application/json" };
-    if (key && key.trim()) headers.Authorization = `Bearer ${key.trim()}`;
+    if (key) headers.Authorization = `Bearer ${key}`;
     const res = await fetchImpl(url, {
       method: "POST",
       headers,
@@ -341,6 +582,9 @@ export async function classifyWithDb(db, description, { fetchImpl = globalThis.f
       }),
     });
     if (!res.ok) {
+      if ((res.status === 401 || res.status === 403) && keyInKeyringOnly) {
+        throw new Error(keyringUnavailableMessage("openai", res.status));
+      }
       const txt = (await res.text().catch(() => "")).slice(0, 300);
       throw new Error(`API 返回错误 ${res.status}: ${txt}`);
     }
@@ -362,12 +606,17 @@ export async function classifyWithDb(db, description, { fetchImpl = globalThis.f
   if (cfg.provider === "anthropic") {
     if (!cfg.model) throw new Error("请先填写 Anthropic 模型名称");
     const url = normalizeAnthropicEndpoint(cfg.base_url || DEFAULT_ANTHROPIC_URL);
-    const key = getSetting(db, "anthropic_api_key");
+    const slot = providerKeySlot("anthropic");
+    const key = resolveApiKey(db, "anthropic", options);
+    const keyInKeyringOnly = !key && getSetting(db, `${slot}_set`) === "1";
+    if (!key && !cfg.base_url && keyInKeyringOnly) {
+      throw new Error(keyringUnavailableMessage("anthropic"));
+    }
     const headers = {
       "Content-Type": "application/json",
       "anthropic-version": "2023-06-01",
     };
-    if (key && key.trim()) headers["x-api-key"] = key.trim();
+    if (key) headers["x-api-key"] = key;
     const res = await fetchImpl(url, {
       method: "POST",
       headers,
@@ -380,6 +629,9 @@ export async function classifyWithDb(db, description, { fetchImpl = globalThis.f
       }),
     });
     if (!res.ok) {
+      if ((res.status === 401 || res.status === 403) && keyInKeyringOnly) {
+        throw new Error(keyringUnavailableMessage("anthropic", res.status));
+      }
       const txt = (await res.text().catch(() => "")).slice(0, 300);
       throw new Error(`Anthropic API 返回错误 ${res.status}: ${txt}`);
     }
@@ -394,15 +646,20 @@ export async function classifyWithDb(db, description, { fetchImpl = globalThis.f
 
   const endpoint = cfg.base_url || DEFAULT_JEVAI_URL;
   const model = cfg.model || DEFAULT_JEVAI_MODEL;
-  const key = getSetting(db, "api_key");
+  const slot = providerKeySlot("jevai");
+  const key = resolveApiKey(db, "jevai", options);
+  const keyInKeyringOnly = !key && getSetting(db, `${slot}_set`) === "1";
   if (!key && !cfg.base_url) {
+    if (keyInKeyringOnly) {
+      throw new Error(keyringUnavailableMessage("jevai"));
+    }
     throw new Error("尚未配置决策模型 API Key 或自定义接口地址");
   }
   const capBlock = cfg.capabilities
     ? `\n\nDecision preferences / model profile:\n${cfg.capabilities}`
     : "";
   const headers = { "Content-Type": "application/json" };
-  if (key && key.trim()) headers.Authorization = `Bearer ${key.trim()}`;
+  if (key) headers.Authorization = `Bearer ${key}`;
   const res = await fetchImpl(endpoint, {
     method: "POST",
     headers,
@@ -416,6 +673,9 @@ export async function classifyWithDb(db, description, { fetchImpl = globalThis.f
     }),
   });
   if (!res.ok) {
+    if ((res.status === 401 || res.status === 403) && keyInKeyringOnly) {
+      throw new Error(keyringUnavailableMessage("jevai", res.status));
+    }
     const txt = (await res.text().catch(() => "")).slice(0, 300);
     throw new Error(`API 返回错误 ${res.status}: ${txt}`);
   }

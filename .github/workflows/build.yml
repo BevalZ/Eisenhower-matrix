@@ -1,10 +1,12 @@
 # Multi-platform desktop builds: runs tests, then builds Windows, Linux, and macOS (arm64 + x64)
 # installers and uploads them as workflow artifacts (Actions run page → Artifacts).
+# Note: main pushes are already covered by ci.yml (tests) and tag pushes by release.yml (packaging),
+# so main is excluded here to prevent macOS runner contention during releases.
 name: Desktop Build
 
 on:
   push:
-    branches: [main, "feat/**", "ci/**"]
+    branches: ["feat/**", "ci/**"]
     paths-ignore: ["**.md", "LICENSE"]
   workflow_dispatch:
 
@@ -93,14 +95,6 @@ jobs:
 
   macos:
     needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            rust_target: aarch64-apple-darwin
-          - arch: x64
-            rust_target: x86_64-apple-darwin
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -109,15 +103,24 @@ jobs:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
       - run: npm install
-      - run: npm run tauri build -- --target ${{ matrix.rust_target }}
+      - name: Build macOS Apple Silicon (arm64)
+        run: npm run tauri build -- --target aarch64-apple-darwin
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ matrix.arch }}
-          path: src-tauri/target/${{ matrix.rust_target }}/release/bundle/dmg/*.dmg
+          name: macos-arm64
+          path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 14
+      - name: Build macOS Intel (x64)
+        run: npm run tauri build -- --target x86_64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-x64
+          path: src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 14

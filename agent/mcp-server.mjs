@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { getBindingStatus } from "./bind.mjs";
 import { EisenhowerBridgeClient } from "./bridge-client.mjs";
-import { fetchLatestRelease } from "./updater.mjs";
+import { fetchLatestRelease, getCurrentVersion } from "./updater.mjs";
 
 const PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = {
   name: "eisenhower-matrix",
-  version: "3.5.3",
+  version: getCurrentVersion(),
 };
 
 const TOOLS = [

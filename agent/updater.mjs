@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,7 +26,97 @@ export function getCurrentVersion() {
   } catch {
     /* fallback */
   }
-  return "3.5.2";
+  return "3.5.3";
+}
+
+export function computeSha256(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex").toLowerCase();
+}
+
+export function parseSha256Sums(text) {
+  const map = new Map();
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
+    if (!match) continue;
+    const hash = match[1].toLowerCase();
+    const rawFile = match[2].trim().replace(/\\/g, "/");
+    const name = path.posix.basename(rawFile);
+    if (name) {
+      map.set(name, hash);
+    }
+  }
+  return map;
+}
+
+function lookupSha256(sums, fileName) {
+  if (!sums || sums.size === 0 || !fileName) return "";
+  const candidates = new Set([fileName]);
+  let decoded = fileName;
+  try {
+    decoded = decodeURIComponent(fileName);
+    candidates.add(decoded);
+  } catch {
+    /* keep raw */
+  }
+  candidates.add(fileName.replace(/\s+/g, "."));
+  candidates.add(decoded.replace(/\s+/g, "."));
+
+  for (const cand of candidates) {
+    if (sums.has(cand)) return sums.get(cand);
+  }
+  // GitHub Release uploads replace spaces with dots, while local SHA256SUMS.txt
+  // may record the original spaced filename (or vice versa).
+  const dotted = decoded.replace(/\s+/g, ".");
+  for (const [key, hash] of sums.entries()) {
+    if (key.replace(/\s+/g, ".") === dotted) {
+      return hash;
+    }
+  }
+  return "";
+}
+
+function makeTempSiblingPath(targetPath) {
+  const dir = path.dirname(targetPath);
+  const base = path.basename(targetPath);
+  return path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+}
+
+function atomicWriteBuffer(targetPath, buf, mode) {
+  const tmpPath = makeTempSiblingPath(targetPath);
+  try {
+    fs.writeFileSync(tmpPath, buf);
+    if (typeof mode === "number") {
+      fs.chmodSync(tmpPath, mode);
+    }
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      /* ignore cleanup error */
+    }
+    throw err;
+  }
+}
+
+function atomicCopyFile(srcPath, targetPath, mode) {
+  const tmpPath = makeTempSiblingPath(targetPath);
+  try {
+    fs.copyFileSync(srcPath, tmpPath);
+    if (typeof mode === "number") {
+      fs.chmodSync(tmpPath, mode);
+    }
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      /* ignore cleanup error */
+    }
+    throw err;
+  }
 }
 
 export function parseSemver(raw) {
@@ -293,6 +384,7 @@ export async function downloadPlatformPackage({
   prefer = "",
   apiUrl = RELEASE_API_URL,
   pageUrl = RELEASE_PAGE_URL,
+  requireChecksum = false,
   fetchImpl = globalThis.fetch,
 } = {}) {
   const target = detectTerminalTarget(platform, arch);
@@ -324,10 +416,73 @@ export async function downloadPlatformPackage({
     throw new Error(`下载安装包失败（HTTP ${res.status}）：${release.download_url}`);
   }
   const buf = Buffer.from(await res.arrayBuffer());
-  fs.writeFileSync(outPath, buf);
-  if (platform === "linux" && safeName.toLowerCase().endsWith(".appimage")) {
-    fs.chmodSync(outPath, 0o755);
+  const actualSha256 = computeSha256(buf);
+
+  let verified = false;
+  let expectedSha256 = "";
+
+  const checksumAsset = Array.isArray(release.assets)
+    ? release.assets.find(
+        (a) =>
+          typeof a?.name === "string" &&
+          path.basename(a.name).toLowerCase() === "sha256sums.txt" &&
+          typeof (a.url || a.browser_download_url) === "string",
+      )
+    : null;
+
+  if (checksumAsset) {
+    const checksumUrl = checksumAsset.url || checksumAsset.browser_download_url;
+    let sumText = "";
+    let fetchError = "";
+    try {
+      const sumRes = await fetchImpl(checksumUrl, {
+        headers: { "User-Agent": `Eisenhower-Matrix/${release.current_version}` },
+        redirect: "follow",
+      });
+      if (!sumRes.ok) {
+        fetchError = `HTTP ${sumRes.status}`;
+      } else {
+        sumText = await sumRes.text();
+      }
+    } catch (err) {
+      fetchError = err?.message || String(err);
+    }
+
+    if (fetchError) {
+      if (requireChecksum) {
+        throw new Error(
+          `拉取 SHA256 校验清单（${checksumAsset.name}）失败（${fetchError}），已中止写入 ${safeName}`,
+        );
+      }
+      verified = false;
+    } else {
+      const sums = parseSha256Sums(sumText);
+      const expected = lookupSha256(sums, safeName);
+      if (expected) {
+        if (expected === actualSha256) {
+          verified = true;
+          expectedSha256 = expected;
+        } else {
+          throw new Error(
+            `安装包 SHA256 校验失败（${safeName}）：预期 ${expected.slice(0, 12)}...，实际 ${actualSha256.slice(0, 12)}...，已中止写入`,
+          );
+        }
+      } else if (requireChecksum) {
+        throw new Error(
+          `校验清单 ${checksumAsset.name} 中未包含 ${safeName} 的 SHA256 摘要，已中止写入`,
+        );
+      } else {
+        verified = false;
+      }
+    }
+  } else if (requireChecksum) {
+    throw new Error(
+      `最新 Release (v${release.latest_version}) 未提供 SHA256SUMS.txt 校验清单，已中止写入 ${safeName}`,
+    );
   }
+
+  const mode = platform === "linux" && safeName.toLowerCase().endsWith(".appimage") ? 0o755 : undefined;
+  atomicWriteBuffer(outPath, buf, mode);
 
   return {
     ok: true,
@@ -337,6 +492,9 @@ export async function downloadPlatformPackage({
     download_url: release.download_url,
     saved_path: outPath,
     bytes: buf.length,
+    sha256: actualSha256,
+    verified,
+    ...(expectedSha256 ? { expected_sha256: expectedSha256 } : {}),
     install_hint: target.install_hint,
   };
 }
@@ -390,6 +548,7 @@ export async function upgradeInstallation({
   platform = process.platform,
   arch = process.arch,
   prefer = "",
+  requireChecksum = false,
   skipGit = false,
   skipBuild = false,
   skipApp = false,
@@ -481,6 +640,7 @@ export async function upgradeInstallation({
         platform,
         arch,
         prefer,
+        requireChecksum,
         fetchImpl,
       });
       report.to_version = dl.version || report.to_version;
@@ -490,6 +650,8 @@ export async function upgradeInstallation({
         asset_name: dl.asset_name,
         saved_path: dl.saved_path,
         bytes: dl.bytes,
+        sha256: dl.sha256,
+        verified: dl.verified,
         download_url: dl.download_url,
       };
 
@@ -498,8 +660,7 @@ export async function upgradeInstallation({
       if (platform === "linux" && lower.endsWith(".appimage")) {
         fs.mkdirSync(binDir, { recursive: true });
         const installedPath = path.join(binDir, "eisenhower-matrix");
-        fs.copyFileSync(dl.saved_path, installedPath);
-        fs.chmodSync(installedPath, 0o755);
+        atomicCopyFile(dl.saved_path, installedPath, 0o755);
         report.installed_bin = installedPath;
         report.app.status = "installed";
         report.app.installed_path = installedPath;
@@ -509,7 +670,7 @@ export async function upgradeInstallation({
       } else if (platform === "win32" && lower.includes("portable") && lower.endsWith(".exe")) {
         fs.mkdirSync(binDir, { recursive: true });
         const installedPath = path.join(binDir, "eisenhower-matrix.exe");
-        fs.copyFileSync(dl.saved_path, installedPath);
+        atomicCopyFile(dl.saved_path, installedPath);
         report.installed_bin = installedPath;
         report.app.status = "installed";
         report.app.installed_path = installedPath;

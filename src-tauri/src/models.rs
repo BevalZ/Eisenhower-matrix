@@ -59,6 +59,14 @@ pub struct ClassificationResult {
     pub urgency_label: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiProviderProfile {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Settings {
     /// The selected AI provider is usable (kept under this name for the wizard).
@@ -71,6 +79,7 @@ pub struct Settings {
     pub ai_model: String,
     /// Natural-language description of model capabilities / decision preferences.
     pub ai_capabilities: String,
+    pub ai_profiles: std::collections::HashMap<String, AiProviderProfile>,
     pub jevai_key_configured: bool,
     pub openai_key_configured: bool,
     pub anthropic_key_configured: bool,
@@ -104,6 +113,7 @@ pub struct AgentAiConfigView {
     pub base_url: String,
     pub model: String,
     pub capabilities: String,
+    pub profiles: std::collections::HashMap<String, AiProviderProfile>,
     pub configured: bool,
     pub api_key_configured: bool,
     pub openai_key_configured: bool,

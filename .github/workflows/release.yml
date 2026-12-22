@@ -11,6 +11,38 @@ on:
         required: true
         type: string
 
+env:
+  RELEASE_BODY: |
+    ## 本次更新（v3.5.4）
+
+    - **打通 Node 独立模式（Standalone）API Key 读取**：
+      - `agent/ai.mjs` 新增 `resolveApiKey` 三级读取链路（SQLite → 环境变量 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `JEVAI_API_KEY` / `EISENHOWER_API_KEY` → OS Keyring 兜底），修复桌面端将 Key 迁移至系统凭据库后纯终端 Standalone 模式读不到 Key 的割裂问题，并在无法读取时给出明确指引
+    - **按 Provider 独立记忆接口地址与模型名**：
+      - Rust 后端、Node Agent 与前端设置页全链路按协议（`openai` / `anthropic` / `jevai`）独立持久化 `base_url` 与 `model`（兼容旧库自动回退），切换协议不再串用旧地址或模型，切回自动恢复
+    - **安装包 SHA256 完整性校验与版本单源化**：
+      - Release 流水线自动汇总所有平台资产生成并上传 `SHA256SUMS.txt`；`agent/updater.mjs` 终端下载/升级自动校验 SHA256 并使用原子写盘，校验失败立即拒写
+      - `agent/mcp-server.mjs` 动态读取 `package.json` 版本号；新增 `npm run release -- <version>` 一键同步 4 处版本号文件
+    - **CI / Release 流水线提速与防抢占**：
+      - `build.yml` 移除 `main` 重复打包，并将 `build.yml` 与 `release.yml` 中 macOS `arm64`/`x64` 合并到单 Runner 串行构建，避免多任务抢占 macOS Runner 导致频繁取消
+
+    任务数据结构与同步协议保持向后兼容，可从 3.4.x / 3.5.x 平滑升级。
+
+    ## 安装
+
+    | 平台 | 文件 |
+    |------|------|
+    | Windows | NSIS 安装版 `.exe` 或便携版 `*_portable.exe`（免安装） |
+    | macOS | `.dmg`（Apple Silicon `aarch64` / Intel `x64`） |
+    | Linux | `.AppImage` 或 `.deb` |
+    | 完整性校验 | `SHA256SUMS.txt`（终端升级自动校验） |
+
+    **终端一键升级（已安装用户）**：
+    ```bash
+    node agent/cli.mjs upgrade
+    ```
+
+    **智能体一键安装**：把 `https://raw.githubusercontent.com/BevalZ/Eisenhower-matrix/main/AGENT_INSTALL.md` 发给任意 Agent 即可按当前终端系统自动拉取软件并绑定 MCP 与 Skill。
+
 jobs:
   build:
     permissions:
@@ -20,16 +52,13 @@ jobs:
       matrix:
         include:
           - platform: "macos-latest"
-            args: "--target aarch64-apple-darwin"
-            rust_target: "aarch64-apple-darwin"
-          - platform: "macos-latest"
-            args: "--target x86_64-apple-darwin"
-            rust_target: "x86_64-apple-darwin"
+            is_macos: true
+            rust_target: "aarch64-apple-darwin,x86_64-apple-darwin"
           - platform: "ubuntu-22.04"
-            args: ""
+            is_macos: false
             rust_target: "x86_64-unknown-linux-gnu"
           - platform: "windows-latest"
-            args: ""
+            is_macos: false
             rust_target: "x86_64-pc-windows-msvc"
 
     runs-on: ${{ matrix.platform }}
@@ -62,7 +91,8 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
-      - name: Build Tauri app
+      - name: Build Tauri app (Linux / Windows)
+        if: ${{ !matrix.is_macos }}
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -71,37 +101,39 @@ jobs:
         with:
           tagName: ${{ github.event.inputs.tag || github.ref_name }}
           releaseName: "Eisenhower Matrix ${{ github.event.inputs.tag || github.ref_name }}"
-          releaseBody: |
-            ## 本次更新（v3.5.3）
-
-            - **更新 / 升级 / 同步绝不冲掉已有 Key**：
-              - `agent/bind.mjs` 与桌面端 `binding.rs` 改为非破坏性合并 `mcpServers["eisenhower-matrix"]`，在终端一键升级或重新绑定时完整保留用户已配置的 `env` 密钥、Token、自定义路径及既有 `EISENHOWER_APP_BIN`
-              - WebDAV / Tailscale 多端同步（`apply_remote_ai` / `adopt_remote_ai`）不再用旧时间戳或未更新载荷覆盖本机已有 API Key；同时统一跨版本升级后的默认 provider 推断规则
-              - 系统凭据库（Keyring）迁移写入后增加回读校验，确认持久化成功才清理 SQLite 中的副本，避免升级或无持久化 Secret Service 环境丢 Key
-            - **Agent 查询项目默认仅输出未完成项目**：
-              - 桌面端 Bridge 与 Node Standalone `/v1/tasks`、MCP 工具 `eisenhower_list_tasks` / `eisenhower_get_context`、资源 `eisenhower://tasks` 及 CLI `list` 默认仅返回未完成任务（`done=false`），除非用户明确提及或暗示（hint）已完成项目（支持 `done=true` / `include_done=true` / `done=all`）
-              - 同步强化 `SKILL.md` 与 MCP 工具描述的 Agent 输出规范，同时保持迷你交互小窗「显示已完成」开关正常工作
-
-            任务数据结构与同步协议保持向后兼容，可从 3.4.x / 3.5.x 平滑升级。
-
-            ## 安装
-
-            | 平台 | 文件 |
-            |------|------|
-            | Windows | NSIS 安装版 `.exe` 或便携版 `*_portable.exe`（免安装） |
-            | macOS | `.dmg`（Apple Silicon `aarch64` / Intel `x64`） |
-            | Linux | `.AppImage` 或 `.deb` |
-
-            **终端一键升级（已安装用户）**：
-            ```bash
-            node agent/cli.mjs upgrade
-            ```
-
-            **智能体一键安装**：把 `https://raw.githubusercontent.com/BevalZ/Eisenhower-matrix/main/AGENT_INSTALL.md` 发给任意 Agent 即可按当前终端系统自动拉取软件并绑定 MCP 与 Skill。
-
+          releaseBody: ${{ env.RELEASE_BODY }}
           releaseDraft: false
           prerelease: false
-          args: ${{ matrix.args }}
+
+      - name: Build Tauri app (macOS Apple Silicon)
+        if: ${{ matrix.is_macos }}
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.event.inputs.tag || github.ref_name }}
+          releaseName: "Eisenhower Matrix ${{ github.event.inputs.tag || github.ref_name }}"
+          releaseBody: ${{ env.RELEASE_BODY }}
+          releaseDraft: false
+          prerelease: false
+          args: "--target aarch64-apple-darwin"
+
+      - name: Build Tauri app (macOS Intel)
+        if: ${{ matrix.is_macos }}
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.event.inputs.tag || github.ref_name }}
+          releaseName: "Eisenhower Matrix ${{ github.event.inputs.tag || github.ref_name }}"
+          releaseBody: ${{ env.RELEASE_BODY }}
+          releaseDraft: false
+          prerelease: false
+          args: "--target x86_64-apple-darwin"
 
       - name: Upload Windows portable .exe
         if: matrix.platform == 'windows-latest'
@@ -112,3 +144,30 @@ jobs:
           gh release upload "$TAG" "Eisenhower Matrix_${TAG}_x64_portable.exe" --clobber
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  checksums:
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Generate and upload SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "$TAG" --repo "$REPO" --dir release-assets --pattern '*'
+          rm -f release-assets/SHA256SUMS.txt release-assets/sha256sums.txt
+          shopt -s nullglob
+          files=(release-assets/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No release assets found to hash" >&2
+            exit 1
+          fi
+          (cd release-assets && LC_ALL=C sha256sum -- * | LC_ALL=C sort -k2) > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --repo "$REPO" --clobber

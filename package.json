@@ -1,7 +1,7 @@
 {
   "name": "eisenhower-matrix",
   "private": true,
-  "version": "3.5.3",
+  "version": "3.5.4",
   "type": "module",
   "description": "Eisenhower Matrix desktop task manager with AI-powered quadrant classification (JevAI / TypeSafe AI)",
   "scripts": {
@@ -20,6 +20,7 @@
     "agent:check-update": "node agent/cli.mjs check-update",
     "agent:fetch-app": "node agent/cli.mjs fetch-app",
     "agent:upgrade": "node agent/cli.mjs upgrade",
+    "release": "node scripts/release.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

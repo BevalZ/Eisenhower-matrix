@@ -11,6 +11,7 @@ mod agent;
 mod updater;
 mod binding;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -113,6 +114,7 @@ fn read_settings(db: &Db) -> Result<Settings, String> {
         ai_base_url: view.base_url,
         ai_model: view.model,
         ai_capabilities: view.capabilities,
+        ai_profiles: view.profiles,
         jevai_key_configured: view.jevai_key_configured,
         openai_key_configured: view.openai_key_configured,
         anthropic_key_configured: view.anthropic_key_configured,
@@ -224,8 +226,42 @@ fn validate_http_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+const AI_PROVIDERS: [&str; 3] = ["openai", "anthropic", "jevai"];
+
+fn ai_profile_base_url_key(provider: &str) -> String {
+    format!("ai_profile_{provider}_base_url")
+}
+
+fn ai_profile_model_key(provider: &str) -> String {
+    format!("ai_profile_{provider}_model")
+}
+
+fn read_ai_profiles(
+    db: &Db,
+    active_provider: &str,
+    active_base_url: &str,
+    active_model: &str,
+) -> Result<HashMap<String, AiProviderProfile>, String> {
+    let mut profiles = HashMap::new();
+    for provider in AI_PROVIDERS {
+        let base_url = match db.get_setting(&ai_profile_base_url_key(provider))? {
+            Some(v) => v,
+            None if provider == active_provider => active_base_url.to_string(),
+            None => String::new(),
+        };
+        let model = match db.get_setting(&ai_profile_model_key(provider))? {
+            Some(v) => v,
+            None if provider == active_provider => active_model.to_string(),
+            None => String::new(),
+        };
+        profiles.insert(provider.to_string(), AiProviderProfile { base_url, model });
+    }
+    Ok(profiles)
+}
+
 pub(crate) fn read_ai_config_view(db: &Db) -> Result<AgentAiConfigView, String> {
     let (provider, base_url, model, capabilities) = ai_settings(db)?;
+    let profiles = read_ai_profiles(db, &provider, &base_url, &model)?;
     let saved_at = db
         .get_setting("ai_saved_at")?
         .and_then(|v| v.parse::<i64>().ok())
@@ -248,6 +284,7 @@ pub(crate) fn read_ai_config_view(db: &Db) -> Result<AgentAiConfigView, String> 
         base_url,
         model,
         capabilities,
+        profiles,
         configured,
         api_key_configured: active_key,
         openai_key_configured: openai_key,
@@ -275,7 +312,20 @@ pub(crate) fn apply_ai_config_patch(
     } else if patch.port.is_some() {
         "openai".into()
     } else {
-        cur_provider
+        cur_provider.clone()
+    };
+
+    let switched = provider != cur_provider;
+    let (fallback_base_url, fallback_model) = if switched {
+        let saved_base = db
+            .get_setting(&ai_profile_base_url_key(&provider))?
+            .unwrap_or_default();
+        let saved_model = db
+            .get_setting(&ai_profile_model_key(&provider))?
+            .unwrap_or_default();
+        (saved_base, saved_model)
+    } else {
+        (cur_base_url.clone(), cur_model.clone())
     };
 
     let base_url = if let Some(ref u) = patch.base_url {
@@ -289,12 +339,12 @@ pub(crate) fn apply_ai_config_patch(
         validate_http_url(&built)?;
         built
     } else {
-        cur_base_url
+        fallback_base_url
     };
 
     let model = match patch.model {
         Some(m) => m.trim().to_string(),
-        None => cur_model,
+        None => fallback_model,
     };
 
     let capabilities = match patch.capabilities {
@@ -320,10 +370,23 @@ pub(crate) fn apply_ai_config_patch(
         _ => return Err("未知的 AI 服务".into()),
     }
 
+    if switched && (!cur_base_url.trim().is_empty() || !cur_model.trim().is_empty()) {
+        let old_base_key = ai_profile_base_url_key(&cur_provider);
+        let old_model_key = ai_profile_model_key(&cur_provider);
+        let old_has_profile =
+            db.get_setting(&old_base_key)?.is_some() || db.get_setting(&old_model_key)?.is_some();
+        if !old_has_profile {
+            db.set_setting(&old_base_key, cur_base_url.trim())?;
+            db.set_setting(&old_model_key, cur_model.trim())?;
+        }
+    }
+
     db.set_setting("ai_provider", &provider)?;
     db.set_setting("ai_base_url", &base_url)?;
     db.set_setting("ai_model", &model)?;
     db.set_setting("ai_capabilities", &capabilities)?;
+    db.set_setting(&ai_profile_base_url_key(&provider), &base_url)?;
+    db.set_setting(&ai_profile_model_key(&provider), &model)?;
 
     let key_slot = secrets::provider_key(&provider);
     if patch.clear_api_key {
@@ -1214,4 +1277,142 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_ai_provider_remembers_independent_profiles_without_leaking() {
+        let db = Db::open_in_memory().unwrap();
+
+        // 1. 配置 openai（本地 11434 + qwen3:8b）
+        let v1 = apply_ai_config_patch(
+            &db,
+            AgentAiConfigPatch {
+                provider: Some("openai".into()),
+                port: Some(11434),
+                model: Some("qwen3:8b".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(v1.provider, "openai");
+        assert_eq!(v1.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(v1.model, "qwen3:8b");
+        assert_eq!(
+            v1.profiles.get("openai"),
+            Some(&AiProviderProfile {
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                model: "qwen3:8b".into(),
+            })
+        );
+
+        // 2. 切到 anthropic（claude-sonnet-5-5），不传 base_url，不能串用 openai 的地址
+        let v2 = apply_ai_config_patch(
+            &db,
+            AgentAiConfigPatch {
+                provider: Some("anthropic".into()),
+                model: Some("claude-sonnet-5-5".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(v2.provider, "anthropic");
+        assert_eq!(v2.base_url, "");
+        assert_eq!(v2.model, "claude-sonnet-5-5");
+        assert_eq!(
+            v2.profiles.get("openai"),
+            Some(&AiProviderProfile {
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                model: "qwen3:8b".into(),
+            })
+        );
+        assert_eq!(
+            v2.profiles.get("anthropic"),
+            Some(&AiProviderProfile {
+                base_url: String::new(),
+                model: "claude-sonnet-5-5".into(),
+            })
+        );
+
+        // 3. 切回 openai（不传 base_url 和 model），自动恢复独立记忆的 URL 和模型
+        let v3 = apply_ai_config_patch(
+            &db,
+            AgentAiConfigPatch {
+                provider: Some("openai".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(v3.provider, "openai");
+        assert_eq!(v3.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(v3.model, "qwen3:8b");
+        assert_eq!(
+            v3.profiles.get("anthropic"),
+            Some(&AiProviderProfile {
+                base_url: String::new(),
+                model: "claude-sonnet-5-5".into(),
+            })
+        );
+
+        // 4. read_settings 也应透出完整 ai_profiles
+        let settings = read_settings(&db).unwrap();
+        assert_eq!(settings.ai_profiles, v3.profiles);
+    }
+
+    #[test]
+    fn legacy_database_without_profile_keys_preserves_old_provider_on_switch() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting("ai_provider", "openai").unwrap();
+        db.set_setting("ai_base_url", "http://127.0.0.1:11434/v1").unwrap();
+        db.set_setting("ai_model", "qwen3:8b").unwrap();
+
+        // 读取时对当前活跃协议做向后兼容回退
+        let initial = read_ai_config_view(&db).unwrap();
+        assert_eq!(
+            initial.profiles.get("openai"),
+            Some(&AiProviderProfile {
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                model: "qwen3:8b".into(),
+            })
+        );
+        assert_eq!(
+            initial.profiles.get("anthropic"),
+            Some(&AiProviderProfile::default())
+        );
+
+        // 切换到 anthropic 时先将旧版 openai 配置落盘到独立 profile
+        let switched = apply_ai_config_patch(
+            &db,
+            AgentAiConfigPatch {
+                provider: Some("anthropic".into()),
+                model: Some("claude-sonnet-5-5".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(switched.base_url, "");
+        assert_eq!(
+            db.get_setting("ai_profile_openai_base_url").unwrap().as_deref(),
+            Some("http://127.0.0.1:11434/v1")
+        );
+        assert_eq!(
+            db.get_setting("ai_profile_openai_model").unwrap().as_deref(),
+            Some("qwen3:8b")
+        );
+
+        // 切回 openai 可完整恢复
+        let back = apply_ai_config_patch(
+            &db,
+            AgentAiConfigPatch {
+                provider: Some("openai".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(back.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(back.model, "qwen3:8b");
+    }
 }

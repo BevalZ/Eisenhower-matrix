@@ -10,6 +10,7 @@ import type {
   AgentBindingsOverview,
   AgentBridgeStatus,
   AiProvider,
+  AiProviderProfile,
   ClassificationResult,
   PeerSyncStatus,
   TailscaleStatus,
@@ -243,14 +244,40 @@ const ai = reactive<{
   capabilities: "",
   api_key: "",
 });
+const aiProfiles = reactive<Record<AiProvider, AiProviderProfile>>({
+  openai: { base_url: "", model: "" },
+  anthropic: { base_url: "", model: "" },
+  jevai: { base_url: "", model: "" },
+});
 const aiMsg = ref("");
 const aiTesting = ref(false);
 
 function syncAiFormFromSettings() {
-  ai.provider = settings.value.ai_provider ?? "openai";
-  ai.base_url = settings.value.ai_base_url ?? "";
-  ai.model = settings.value.ai_model ?? "";
+  const provider: AiProvider = settings.value.ai_provider ?? "openai";
+  const savedProfiles = settings.value.ai_profiles;
+  for (const p of ["openai", "anthropic", "jevai"] as const) {
+    const profile = savedProfiles?.[p];
+    aiProfiles[p] = {
+      base_url: profile?.base_url ?? (p === provider ? (settings.value.ai_base_url ?? "") : ""),
+      model: profile?.model ?? (p === provider ? (settings.value.ai_model ?? "") : ""),
+    };
+  }
+  ai.provider = provider;
+  ai.base_url = aiProfiles[provider].base_url;
+  ai.model = aiProfiles[provider].model;
   ai.capabilities = settings.value.ai_capabilities ?? "";
+}
+
+function switchAiProvider(next: AiProvider) {
+  if (ai.provider === next) return;
+  aiProfiles[ai.provider] = {
+    base_url: ai.base_url,
+    model: ai.model,
+  };
+  ai.provider = next;
+  ai.base_url = aiProfiles[next].base_url;
+  ai.model = aiProfiles[next].model;
+  ai.api_key = "";
 }
 
 useAppEvent("settings-changed", () => {
@@ -261,6 +288,10 @@ async function saveAi() {
   aiMsg.value = "";
   try {
     await saveAiConfig({ ...ai });
+    aiProfiles[ai.provider] = {
+      base_url: ai.base_url.trim(),
+      model: ai.model.trim(),
+    };
     ai.api_key = "";
     flash(aiMsg, "已保存");
   } catch (err) {
@@ -273,6 +304,10 @@ async function testAiModel() {
   aiMsg.value = "";
   try {
     await saveAiConfig({ ...ai });
+    aiProfiles[ai.provider] = {
+      base_url: ai.base_url.trim(),
+      model: ai.model.trim(),
+    };
     ai.api_key = "";
     const res = await invoke<ClassificationResult>("classify_task", {
       description: "测试任务：明天上午发布核心服务安全补丁",
@@ -286,7 +321,7 @@ async function testAiModel() {
 }
 
 function useOllama() {
-  ai.provider = "openai";
+  switchAiProvider("openai");
   ai.base_url = "http://127.0.0.1:11434/v1";
   if (!ai.model) ai.model = "qwen3:8b";
 }
@@ -556,9 +591,9 @@ async function doRestore() {
           <div class="section">
             <label class="section-label">AI 决策模型协议（无硬编码，支持 Agent 自然语言配置）</label>
             <div class="theme-row" role="radiogroup" aria-label="AI 服务">
-              <button class="theme-btn" :class="{ active: ai.provider === 'openai' }" role="radio" :aria-checked="ai.provider === 'openai'" @click="ai.provider = 'openai'">OpenAI 兼容 / 本地端口</button>
-              <button class="theme-btn" :class="{ active: ai.provider === 'anthropic' }" role="radio" :aria-checked="ai.provider === 'anthropic'" @click="ai.provider = 'anthropic'">Anthropic / Claude</button>
-              <button class="theme-btn" :class="{ active: ai.provider === 'jevai' }" role="radio" :aria-checked="ai.provider === 'jevai'" @click="ai.provider = 'jevai'">SystemOne (JevAI)</button>
+              <button class="theme-btn" :class="{ active: ai.provider === 'openai' }" role="radio" :aria-checked="ai.provider === 'openai'" @click="switchAiProvider('openai')">OpenAI 兼容 / 本地端口</button>
+              <button class="theme-btn" :class="{ active: ai.provider === 'anthropic' }" role="radio" :aria-checked="ai.provider === 'anthropic'" @click="switchAiProvider('anthropic')">Anthropic / Claude</button>
+              <button class="theme-btn" :class="{ active: ai.provider === 'jevai' }" role="radio" :aria-checked="ai.provider === 'jevai'" @click="switchAiProvider('jevai')">SystemOne (JevAI)</button>
             </div>
             <p class="hint">你也可以直接用自然语言对 Agent 说“把四象限模型改成本地 11434 端口的 qwen3:8b”或指定任意接口、模型和偏好。</p>
           </div>

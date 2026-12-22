@@ -950,6 +950,32 @@ impl Db {
         if !remote.capabilities.trim().is_empty() || !remote.provider.trim().is_empty() {
             self.set_setting("ai_capabilities", remote.capabilities.trim())?;
         }
+        let target_provider = if !remote.provider.trim().is_empty() {
+            remote.provider.trim().to_string()
+        } else {
+            self.ai_config_snapshot()?.0
+        };
+        let normalized_provider = match target_provider.to_lowercase().as_str() {
+            "openai" | "openai-compatible" | "openai_compatible" | "ollama" | "deepseek"
+            | "vllm" | "local" | "custom" => Some("openai"),
+            "anthropic" | "claude" => Some("anthropic"),
+            "jevai" | "typesafe" | "systemone" => Some("jevai"),
+            _ => None,
+        };
+        if let Some(provider) = normalized_provider {
+            if !remote.base_url.trim().is_empty() || !remote.provider.trim().is_empty() {
+                self.set_setting(
+                    &format!("ai_profile_{provider}_base_url"),
+                    remote.base_url.trim(),
+                )?;
+            }
+            if !remote.model.trim().is_empty() || !remote.provider.trim().is_empty() {
+                self.set_setting(
+                    &format!("ai_profile_{provider}_model"),
+                    remote.model.trim(),
+                )?;
+            }
+        }
         if remote.saved_at > 0 {
             self.set_setting("ai_saved_at", &remote.saved_at.to_string())?;
         }
@@ -1865,6 +1891,14 @@ mod tests {
         let (provider, base_url, model, saved_at) = db.ai_config_snapshot().unwrap();
         assert_eq!((provider.as_str(), base_url.as_str(), model.as_str(), saved_at),
                    ("openai", "http://localhost:11434/v1", "qwen2.5:7b", 1000));
+        assert_eq!(
+            db.get_setting("ai_profile_openai_base_url").unwrap().as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+        assert_eq!(
+            db.get_setting("ai_profile_openai_model").unwrap().as_deref(),
+            Some("qwen2.5:7b")
+        );
 
         // 对端更旧：不动本机
         assert!(!db.adopt_remote_ai(&SyncAiSettings {
