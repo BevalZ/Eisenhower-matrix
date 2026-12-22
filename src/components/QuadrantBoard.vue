@@ -10,6 +10,7 @@ import { useBoardDrag } from "../composables/useBoardDrag";
 import { useDueReminders } from "../composables/useDueReminders";
 import { clampIndex, naturalIndex, planDrop, type TaskMove } from "../ordering";
 
+const props = defineProps<{ filterFn?: ((task: Task) => boolean) | null }>();
 const emit = defineEmits<{ "new-task": [] }>();
 
 const { tasks, tasksLoaded, toggleTaskDone, deleteTask, reorderTasks, holdRemoteRefresh, tasksByQuadrant } = useTasks();
@@ -42,13 +43,19 @@ const { dragging, slot, outside, settling, ghostSize, ghostEl, setZone, setBody,
 // Rebuilt only when the drag starts or ends, not on every pointer frame.
 const rows = computed(() => {
   const drag = dragging.value;
+  const fn = props.filterFn;
   const out = {} as Record<Quadrant, Task[]>;
   for (const q of quadrants) {
-    const list = tasksByQuadrant(q);
+    let list = tasksByQuadrant(q);
+    if (fn) list = list.filter(fn);
     out[q] = drag && drag.quadrant === q ? list.filter((t) => t.id !== drag.id) : list;
   }
   return out;
 });
+
+function onCardPointerDown(e: PointerEvent, task: Task) {
+  if (!props.filterFn) onPointerDown(e, task);
+}
 
 // Track which quadrants contain tasks with deadlines so minute ticks skip undated columns.
 const hasDueByQuadrant = computed(() => {
@@ -151,7 +158,7 @@ function nudge(task: Task, delta: -1 | 1) {
               <span class="q-sub">{{ QUADRANT_META[q].subtitle }}</span>
             </div>
             <kbd class="q-key" :title="`选中卡片后按 ${q} 移到这里`">{{ q }}</kbd>
-            <span class="q-count">{{ tasksByQuadrant(q).length }}</span>
+            <span class="q-count">{{ filterFn ? `${rows[q].length}/${tasksByQuadrant(q).length}` : tasksByQuadrant(q).length }}</span>
           </div>
           <QuadrantColumn
             :quadrant="q"
@@ -162,7 +169,7 @@ function nudge(task: Task, delta: -1 | 1) {
             @ready="registerColumn"
             @toggle="toggleTaskDone"
             @remove="deleteTask"
-            @pointer-down="onPointerDown"
+            @pointer-down="onCardPointerDown"
             @move-to="moveToQuadrant"
             @nudge="nudge"
             @edit="editing = $event"

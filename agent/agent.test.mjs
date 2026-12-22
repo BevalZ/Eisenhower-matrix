@@ -19,7 +19,12 @@ import {
 } from "./ai.mjs";
 import { bindAgentTargets, getBindingStatus, unbindAgentTargets } from "./bind.mjs";
 import { EisenhowerBridgeClient } from "./bridge-client.mjs";
-import { AgentTaskDb } from "./db.mjs";
+import {
+  AgentTaskDb,
+  deterministicRecurrenceUid,
+  nextRecurrenceDueAt,
+  normalizeRecurrence,
+} from "./db.mjs";
 import { executeTool, handleRpcMessage } from "./mcp-server.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
 import {
@@ -1186,6 +1191,90 @@ test("downloadPlatformPackage verifies SHA256SUMS.txt, rejects tampering, and sc
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("Recurring tasks validate, clamp month-end, spawn deterministically once, and expose next_task via HTTP/MCP", async () => {
+  // 1. Validation & normalization.
+  assert.equal(normalizeRecurrence(null), null);
+  assert.equal(normalizeRecurrence("  "), null);
+  assert.equal(normalizeRecurrence("DAILY"), "daily");
+  assert.equal(normalizeRecurrence("every:14"), "every:14");
+  assert.throws(() => normalizeRecurrence("every:0"));
+  assert.throws(() => normalizeRecurrence("every:366"));
+  assert.throws(() => normalizeRecurrence("hourly"));
+
+  // 2. Month-end clamping (Jan 31 -> Feb 28 in non-leap year 2025) & far-overdue skip.
+  const jan31 = new Date(2025, 0, 31, 18, 0, 0, 0).getTime();
+  const febNow = new Date(2025, 0, 31, 12, 0, 0, 0).getTime();
+  const nextMonth = nextRecurrenceDueAt(jan31, "monthly", febNow);
+  const d = new Date(nextMonth);
+  assert.equal(d.getFullYear(), 2025);
+  assert.equal(d.getMonth(), 1);
+  assert.equal(d.getDate(), 28);
+  assert.equal(d.getHours(), 18);
+
+  const longAgo = new Date(2024, 0, 1, 9, 0, 0, 0).getTime();
+  const now2026 = new Date(2026, 5, 10, 12, 0, 0, 0).getTime();
+  const skipped = nextRecurrenceDueAt(longAgo, "daily", now2026);
+  assert.ok(skipped > now2026);
+
+  // 3. Deterministic UID keeps stable root across generations.
+  const uid1 = deterministicRecurrenceUid("root-abc", 1700000000000);
+  const uid2 = deterministicRecurrenceUid(uid1, 1700086400000);
+  assert.equal(uid1, "rec:root-abc:1700000000000");
+  assert.equal(uid2, "rec:root-abc:1700086400000");
+
+  // 4. End-to-end MCP + Standalone HTTP spawning + idempotency on done -> undone -> done.
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  try {
+    const ep = await client.ensureConnected();
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ep.token}`,
+    };
+
+    const due = Date.now() + 3600_000;
+    const created = await executeTool(client, "eisenhower_create_tasks", {
+      tasks: [{ title: "每周复盘", quadrant: 2, due_at: due, recurrence: "weekly" }],
+    });
+    const t1 = created.created[0];
+    assert.equal(t1.recurrence, "weekly");
+
+    // Toggle done via HTTP -> spawns next_task.
+    const tog1 = await (
+      await fetch(`${ep.url}/v1/tasks/${t1.id}/toggle`, { method: "POST", headers })
+    ).json();
+    assert.equal(tog1.task.done, true);
+    assert.ok(tog1.next_task);
+    assert.equal(tog1.next_task.title, "每周复盘");
+    assert.equal(tog1.next_task.recurrence, "weekly");
+    assert.equal(tog1.next_task.done, false);
+    assert.ok(tog1.next_task.due_at > due);
+
+    // Uncheck via PATCH -> does NOT delete child; re-check -> idempotent, no duplicate spawn!
+    const uncheck = await executeTool(client, "eisenhower_update_task", { id: t1.id, done: false });
+    assert.equal(uncheck.task.done, false);
+    assert.equal(uncheck.next_task, null);
+
+    const recheck = await executeTool(client, "eisenhower_update_task", { id: t1.id, done: true });
+    assert.equal(recheck.task.done, true);
+    assert.equal(recheck.next_task, null);
+
+    const all = await executeTool(client, "eisenhower_list_tasks", { include_done: true });
+    assert.equal(all.count, 2);
+
+    // Clear recurrence via PATCH null.
+    const cleared = await executeTool(client, "eisenhower_update_task", {
+      id: tog1.next_task.id,
+      recurrence: null,
+    });
+    assert.equal(cleared.task.recurrence, null);
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 test("AgentTaskDb configures WAL/busy_timeout/PRAGMAs, creates performance indexes, and caches deviceId/statements", () => {
   const { dir, dbPath } = tempDbPath();

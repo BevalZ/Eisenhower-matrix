@@ -606,6 +606,7 @@ export class StandaloneAgentServer {
             importance_score: p.importance_score ?? null,
             urgency_score: p.urgency_score ?? null,
             due_at: p.due_at ?? null,
+            recurrence: p.recurrence ?? null,
             done: p.done ?? null,
             reason: p.reason ?? "",
           }))
@@ -767,8 +768,8 @@ export class StandaloneAgentServer {
       const rest = pathname.slice("/v1/tasks/".length);
       if (method === "POST" && rest.endsWith("/toggle")) {
         const id = Number(rest.slice(0, -"/toggle".length));
-        const task = this.db.toggleDone(id);
-        return { ok: true, task };
+        const { task, next_task } = this.db.toggleDoneWithNext(id);
+        return { ok: true, task, next_task };
       }
       const id = Number(rest);
       if (Number.isInteger(id)) {
@@ -783,8 +784,8 @@ export class StandaloneAgentServer {
         }
         if (method === "PATCH" || method === "PUT") {
           const patch = await readJsonBody(req);
-          const task = this.db.patchTask(id, patch);
-          return { task };
+          const { task, next_task } = this.db.patchTaskWithNext(id, patch);
+          return { task, next_task };
         }
         if (method === "DELETE") {
           this.db.deleteTask(id);

@@ -73,6 +73,10 @@ const TOOLS = [
               importance_score: { type: "number", description: "重要性评分 0-4（>=2.5 视为重要）" },
               urgency_score: { type: "number", description: "紧急性评分 0-4（>=2.5 视为紧急）" },
               due_at: { type: "integer", description: "截止时间（Unix 毫秒时间戳）" },
+              recurrence: {
+                type: ["string", "null"],
+                description: "可选重复周期：daily / weekly / monthly / every:N（1-365天），完成后自动生成下一次实例",
+              },
             },
           },
         },
@@ -81,7 +85,7 @@ const TOOLS = [
   },
   {
     name: "eisenhower_update_task",
-    description: "局部更新指定任务（标题、描述、象限、优先级、截止时间或完成状态）。",
+    description: "局部更新指定任务（标题、描述、象限、优先级、截止时间、重复周期或完成状态）。",
     inputSchema: {
       type: "object",
       required: ["id"],
@@ -92,6 +96,10 @@ const TOOLS = [
         quadrant: { type: "integer", enum: [1, 2, 3, 4] },
         priority: { type: "number" },
         due_at: { type: ["integer", "null"], description: "截止时间 Unix ms，传 null 清除截止时间" },
+        recurrence: {
+          type: ["string", "null"],
+          description: "重复周期：daily / weekly / monthly / every:N，传 null 清除重复",
+        },
         done: { type: "boolean", description: "设置完成或未完成" },
       },
     },
@@ -188,6 +196,10 @@ const TOOLS = [
               quadrant: { type: "integer", enum: [1, 2, 3, 4] },
               priority: { type: "number" },
               due_at: { type: "integer" },
+              recurrence: {
+                type: ["string", "null"],
+                description: "重复周期：daily / weekly / monthly / every:N",
+              },
               done: { type: "boolean" },
               reason: { type: "string", description: "向用户展示的象限分类/修改理由" },
             },

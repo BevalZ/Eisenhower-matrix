@@ -6,15 +6,17 @@ const TaskWizard = defineAsyncComponent(() => import("./components/TaskWizard.vu
 const StatsPanel = defineAsyncComponent(() => import("./components/StatsPanel.vue"));
 const SettingsDialog = defineAsyncComponent(() => import("./components/SettingsDialog.vue"));
 const UpdateNoticeModal = defineAsyncComponent(() => import("./components/UpdateNoticeModal.vue"));
+const BoardFilterBar = defineAsyncComponent(() => import("./components/BoardFilterBar.vue"));
+const DailyTriageModal = defineAsyncComponent(() => import("./components/DailyTriageModal.vue"));
 import ToastHost from "./components/ToastHost.vue";
 import { useTasks } from "./composables/useTasks";
 import { useToast } from "./composables/useToast";
 import { usePlatform } from "./composables/usePlatform";
 import { useAppEvent } from "./composables/useAppEvent";
-import type { UpdateInfo } from "./types";
+import type { Task, UpdateInfo } from "./types";
 
 const { tasks, loadTasks, loadSettings, clearDone, loading, applyTheme, settings } = useTasks();
-const { showError } = useToast();
+const { show, showError } = useToast();
 let remoteRefreshPending = false;
 function refreshRemoteTasks() {
   remoteRefreshPending = true;
@@ -32,6 +34,10 @@ const { isMobile } = usePlatform();
 const view = ref<"board" | "stats">("board");
 const showWizard = ref(false);
 const showSettings = ref(false);
+const showTriage = ref(false);
+const showFilter = ref(false);
+const filterFn = ref<((task: Task) => boolean) | null>(null);
+const filterBar = ref<{ focusInput: () => void } | null>(null);
 const pendingUpdate = ref<UpdateInfo | null>(null);
 // Only the very first load shows the skeleton; later reloads keep the board on screen.
 const showSkeleton = computed(() => loading.value && !tasks.value.length);
@@ -41,16 +47,33 @@ function openSettingsFromWizard() {
   showSettings.value = true;
 }
 
+function toggleFilter() {
+  if (view.value !== "board") view.value = "board";
+  if (showFilter.value) {
+    showFilter.value = false;
+    filterFn.value = null;
+  } else {
+    showFilter.value = true;
+  }
+}
+
 function onGlobalKeyDown(e: KeyboardEvent) {
   if (e.isComposing) return;
-  if (e.key === "Escape" && (showWizard.value || showSettings.value || pendingUpdate.value)) {
+  const key = e.key.toLowerCase();
+  if (e.key === "Escape" && (showWizard.value || showSettings.value || showTriage.value || pendingUpdate.value)) {
     e.preventDefault();
     showWizard.value = false;
     showSettings.value = false;
+    showTriage.value = false;
     pendingUpdate.value = null;
-  } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "n") {
+  } else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === "n") {
     e.preventDefault();
     if (!showSettings.value) showWizard.value = true;
+  } else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === "k") {
+    e.preventDefault();
+    if (view.value !== "board") view.value = "board";
+    if (showFilter.value) filterBar.value?.focusInput();
+    else showFilter.value = true;
   }
 }
 
@@ -103,6 +126,17 @@ onMounted(async () => {
       if (info && info.has_update) pendingUpdate.value = info;
     })
     .catch(() => {});
+  // Gentle daily triage prompt on first open of the day (lazy-loaded).
+  if (tasksResult.status === "fulfilled" && settings.value.daily_triage_prompt !== false) {
+    void import("./triage").then(({ shouldPromptDailyTriage, markDailyTriagePrompted }) => {
+      const b = shouldPromptDailyTriage(tasks.value, true);
+      if (!b) return;
+      markDailyTriagePrompted();
+      show(`今日有 ${b.totalActionable} 项临近截止或逾期任务`, {
+        action: { label: "今日聚焦", run: () => { showTriage.value = true; } },
+      });
+    }).catch(() => {});
+  }
 });
 </script>
 
@@ -139,6 +173,15 @@ onMounted(async () => {
         </button>
       </nav>
       <div class="actions">
+        <button class="icon-btn" :class="{ active: showFilter }" @click="toggleFilter" title="搜索与过滤（Ctrl+K）">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <circle cx="7" cy="7" r="4.8"/>
+            <path d="M10.8 10.8L14 14"/>
+          </svg>
+        </button>
+        <button class="btn btn-ghost btn-sm" @click="showTriage = true" title="梳理临近截止与逾期任务">
+          今日聚焦
+        </button>
         <button class="btn btn-ghost btn-sm" @click="clearDone">
           清除已完成
         </button>
@@ -166,6 +209,14 @@ onMounted(async () => {
       </div>
     </header>
 
+    <!-- Quick search & filter bar -->
+    <BoardFilterBar
+      v-if="showFilter && view === 'board'"
+      ref="filterBar"
+      @change="filterFn = $event"
+      @close="showFilter = false; filterFn = null"
+    />
+
     <!-- Content -->
     <main class="content">
       <!-- Loading skeleton -->
@@ -177,7 +228,7 @@ onMounted(async () => {
       </div>
 
       <transition v-else name="view-fade" mode="out-in">
-        <QuadrantBoard v-if="view === 'board'" key="board" @new-task="showWizard = true" />
+        <QuadrantBoard v-if="view === 'board'" key="board" :filter-fn="filterFn" @new-task="showWizard = true" />
         <StatsPanel v-else key="stats" />
       </transition>
     </main>
@@ -185,6 +236,7 @@ onMounted(async () => {
     <!-- Modals -->
     <TaskWizard v-if="showWizard" @close="showWizard = false" @open-settings="openSettingsFromWizard" />
     <SettingsDialog v-if="showSettings" @close="showSettings = false" />
+    <DailyTriageModal v-if="showTriage" @close="showTriage = false" />
     <UpdateNoticeModal v-if="pendingUpdate" :update="pendingUpdate" @close="pendingUpdate = null" />
     <ToastHost />
   </div>
@@ -267,6 +319,10 @@ onMounted(async () => {
 .icon-btn:hover {
   background: var(--surface-2);
   color: var(--text);
+}
+.icon-btn.active {
+  background: var(--primary-light);
+  color: var(--primary);
 }
 .plus {
   font-size: 16px;

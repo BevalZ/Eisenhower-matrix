@@ -3,6 +3,7 @@ import { ref, onMounted, reactive, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { buildMcpConfigSnippet } from "../agentBridge";
 import { useTasks } from "../composables/useTasks";
+import { useSettingsActions } from "../composables/useSettingsActions";
 import { errorText } from "../composables/useToast";
 import { usePlatform } from "../composables/usePlatform";
 import { useAppEvent } from "../composables/useAppEvent";
@@ -22,13 +23,14 @@ import type {
 const emit = defineEmits<{ close: [] }>();
 // 手机端没有 `tailscale` 命令，列不出其他设备，所以那边改成手动填对端地址
 const { isMobile } = usePlatform();
+const { settings, loadSettings, importData } = useTasks();
 const {
-  settings, saveAiConfig, loadSettings,
-  setTheme, exportToFile, importData,
+  saveAiConfig, setTheme, exportToFile,
   saveWebdav, getWebdavConfig, syncToWebdav, restoreFromWebdav,
   getTailscaleStatus, getPeerSyncStatus, savePeerSyncConfig,
   setPeerSyncListening, syncWithPeer, syncAllPeers, revealSyncSecret, setSyncAiKey,
-} = useTasks();
+  setDailyTriagePrompt,
+} = useSettingsActions();
 
 /** Inline status text that clears itself unless a newer message replaced it first. */
 function flash(target: { value: string }, text: string, ms = 2000) {
@@ -679,6 +681,17 @@ async function doRestore() {
             </div>
           </div>
 
+          <div class="section">
+            <label class="section-label">每日聚焦</label>
+            <label class="save-opt">
+              <input
+                type="checkbox"
+                :checked="settings.daily_triage_prompt !== false"
+                @change="setDailyTriagePrompt(($event.target as HTMLInputElement).checked)"
+              />
+              每日首次打开时，若有临近截止或逾期任务则轻提醒进入「今日聚焦」
+            </label>
+          </div>
           <div class="section">
             <label class="section-label">自动更新</label>
             <p class="hint">

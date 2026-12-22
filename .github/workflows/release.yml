@@ -13,21 +13,23 @@ on:
 
 env:
   RELEASE_BODY: |
-    ## 本次更新（v3.5.5）
+    ## 本次更新（v3.6.0）
 
-    - **Rust 后端与 SQLite 深度性能优化**：
-      - SQLite 启用 `WAL`、`synchronous=NORMAL`、`temp_store=MEMORY` 与 `16MB` 页缓存；新增 `idx_tasks_updated_at`、`idx_tasks_overdue`、`idx_feedback_created_at` 等查询索引，`EXPLAIN QUERY PLAN` 全链路命中索引
-      - 新增 `prepare_cached` 语句缓存、`device_id` 进程内缓存、`get_all_settings` / `set_settings_batch` 配置批读写、`create_tasks_batch` / `get_tasks_by_ids` / `get_pending_tasks` 批处理与精准查询；`get_learning_stats` 单趟聚合计算
-      - 系统凭据库（OS Keyring）增加进程内只读缓存，避免反复触发系统凭据读取；WebDAV 恢复改为单次 JSON 反序列化；`updater` 复用无重定向 HTTP Client；Agent 弹窗等待队列自动清理超时关闭的 waiter
-      - Release 构建启用 `lto = "thin"`、`codegen-units = 1`、`strip = "symbols"` 缩减产物体积并提升运行效率
-    - **Node Agent / Standalone 服务性能升级**：
-      - `AgentTaskDb` 同步启用 WAL / PRAGMA / 索引与语句缓存；任务过滤下推 SQL、统计聚合直出 SQL，支持批量创建与按 ID 批量读取
-      - `resolveApiKey` 增加 Keyring TTL 缓存与设置快照批读写；`EisenhowerBridgeClient` 跳过冗余 `/v1/health` 探测并在连接断开时自动重连；`StandaloneAgentServer` 静态资源缓存（`stat` 重校验）与批处理 DB 调用
-    - **前端渲染与交互流畅度优化**：
-      - `useTasks` 按象限维持数组引用稳定，无变化象限跳过重渲染；`QuadrantBoard` / `QuadrantColumn` / `TaskCard` 消除冗余计算并复用 `Intl.DateTimeFormat`
-      - `useBoardDrag` 缓存各象限列 `DOMRect`，大幅降低万级任务拖拽时的布局回流读取；`StatsPanel` / `AgentPopup` / `agentBridge` 在页面隐藏时自动暂停轮询并在切回前台时即时恢复
+    - **主看板快捷搜索与过滤栏（`Ctrl/Cmd+K`）**：
+      - 按 `Ctrl/Cmd+K` 或点击顶栏搜索图标唤起轻量筛选栏（按需懒加载，不增加首屏体积），支持空格多关键词 AND 匹配（标题与描述）、「只看未完成」、「今日或逾期」与 Q1–Q4 单象限快筛
+      - 筛选激活时各象限角标展示 `匹配数/总数`，自动暂停指针拖拽避免破坏全局排序，同时完整保留键盘移动（`1–4`、`Alt+↑↓`），按 `Esc` 一键清空并关闭
+    - **紧急性自动演进 / 每日聚焦（Daily Triage）**：
+      - 新增顶栏「今日聚焦」入口与可选的每日首次打开轻量 Toast 提醒（每天最多提示一次，可在「设置 → 常规」开关）
+      - 自动归集临近截止建议升级（Q2→Q1、Q4→Q3）、已逾期、今日截止与 Q1 Top 5 焦点任务；支持单条或「全部升级」、顺延到明天/下周、一键完成，并可直接唤起 Agent 迷你窗协同梳理
+    - **周期性重复任务（Recurring Tasks）**：
+      - 新增可选重复周期字段（每天 `daily` / 每周 `weekly` / 每月 `monthly` / 自定义每 N 天 `every:N`，1–365 天）；新建向导、编辑弹窗与任务卡片全面支持
+      - 勾选完成任务时在单事务内自动生成下一次实例并演进截止时间（保留本地时间点、安全处理月末日期并跳过长期逾期周期），通过确定性 UID 去重确保反复勾选与多端并发完成均幂等不重复；Node Agent / MCP / Standalone 接口同步支持
+    - **跨设备增量同步（Delta Sync）与对端并行探测**：
+      - Tailscale / 局域网同步升级为基于水位线（watermark）与 `sync_peers` 游标的增量交换，新增鉴权 `GET /v1/health` 端点，对旧版本对端自动回退全量同步且不覆盖本地 `recurrence`
+      - `sync_all_peers` 与后台自动同步改为 3 秒短超时并行探测 + 有界并发增量交换，离线设备不再拖慢整轮同步，自动同步增加防重入锁
+      - WebDAV 同步支持 `ETag` / `If-None-Match`（304 跳过传输）与 `If-Match` 412 冲突自动重试，无本地变更时跳过冗余上传
 
-    任务数据结构与同步协议保持向后兼容，可从 3.4.x / 3.5.x 平滑升级。
+    任务数据结构与同步协议保持向后兼容（`SYNC_SCHEMA` 升级为 2），可从 3.4.x / 3.5.x 平滑升级。
 
     ## 安装
 

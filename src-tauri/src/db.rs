@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use chrono::{Local, TimeZone, Utc};
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 
 use crate::models::*;
 
@@ -12,7 +12,7 @@ const TASK_ORDER: &str = "ORDER BY done ASC, priority DESC, id ASC";
 
 const TASK_COLUMNS: &str = "id, title, description, quadrant, priority,
                             importance_score, urgency_score, done,
-                            created_at, completed_at, due_at";
+                            created_at, completed_at, due_at, recurrence";
 
 pub fn read_task(row: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -27,6 +27,7 @@ pub fn read_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         created_at: row.get(8)?,
         completed_at: row.get(9)?,
         due_at: row.get(10)?,
+        recurrence: row.get(11)?,
     })
 }
 
@@ -166,6 +167,18 @@ impl Db {
         )
         .map_err(|e| e.to_string())?;
 
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS sync_peers (
+                device_id TEXT PRIMARY KEY,
+                last_local_watermark INTEGER NOT NULL DEFAULT 0,
+                last_remote_watermark INTEGER NOT NULL DEFAULT 0,
+                last_local_generation INTEGER NOT NULL DEFAULT 0,
+                last_sync_at INTEGER NOT NULL DEFAULT 0
+            )",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
         ensure_sync_columns(&conn)?;
         prune_tombstones(&conn)?;
         // Rows loaded from disk may carry stamps from an earlier run or another device.
@@ -294,6 +307,7 @@ impl Db {
             validate_quadrant(task.quadrant)?;
             validate_priority(task.priority)?;
             validate_due(task.due_at)?;
+            normalize_recurrence(task.recurrence.as_deref())?;
             validate_import_times(task)?;
             validate_unit_score("重要性", task.importance_score)?;
             validate_unit_score("紧急性", task.urgency_score)?;
@@ -303,11 +317,12 @@ impl Db {
         let device = self.device_id_with_conn(&tx)?;
         let now = Utc::now().timestamp_millis();
         tx.execute("DELETE FROM tasks", params![]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM sync_peers", params![]).map_err(|e| e.to_string())?;
         let mut insert = tx.prepare_cached(
             "INSERT INTO tasks (id, title, description, quadrant, priority,
              importance_score, urgency_score, done, created_at, completed_at,
-             uid, updated_at, updated_by, deleted_at, due_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+             uid, updated_at, updated_by, deleted_at, due_at, recurrence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
         ).map_err(|e| e.to_string())?;
         for t in &backup.tasks {
             let uid = if t.uid.trim().is_empty() {
@@ -317,12 +332,13 @@ impl Db {
             };
             let updated_at = if t.updated_at > 0 { t.updated_at } else { now };
             let updated_by = if t.updated_by.trim().is_empty() { device } else { t.updated_by.as_str() };
+            let recurrence = normalize_recurrence(t.recurrence.as_deref())?;
             insert.execute(
                 params![
                     t.id, t.title, t.description, t.quadrant, t.priority,
                     t.importance_score, t.urgency_score, t.done as i64,
                     t.created_at, t.completed_at, uid, updated_at, updated_by, t.deleted_at,
-                    t.due_at
+                    t.due_at, recurrence
                 ],
 
             )
@@ -436,7 +452,7 @@ impl Db {
     }
 
     pub fn create_task(&self, input: &TaskInput) -> Result<Task, String> {
-        let title = validate_task_input(input)?;
+        let (title, recurrence) = validate_task_input(input)?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
         let uid = uuid::Uuid::new_v4().to_string();
@@ -444,8 +460,8 @@ impl Db {
         conn.prepare_cached(
             "INSERT INTO tasks
                 (title, description, quadrant, priority, importance_score, urgency_score, done, created_at,
-                 uid, updated_at, updated_by, due_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11)",
+                 uid, updated_at, updated_by, due_at, recurrence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .map_err(|e| e.to_string())?
         .execute(params![
@@ -459,7 +475,8 @@ impl Db {
             uid,
             now,
             device,
-            input.due_at
+            input.due_at,
+            recurrence
         ])
         .map_err(|e| e.to_string())?;
         let id = conn.last_insert_rowid();
@@ -475,6 +492,7 @@ impl Db {
             created_at: now,
             completed_at: None,
             due_at: input.due_at,
+            recurrence,
         })
     }
 
@@ -484,9 +502,9 @@ impl Db {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut trimmed_titles = Vec::with_capacity(inputs.len());
+        let mut validated = Vec::with_capacity(inputs.len());
         for input in inputs {
-            trimmed_titles.push(validate_task_input(input)?);
+            validated.push(validate_task_input(input)?);
         }
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -496,12 +514,12 @@ impl Db {
             .prepare_cached(
                 "INSERT INTO tasks
                     (title, description, quadrant, priority, importance_score, urgency_score, done, created_at,
-                     uid, updated_at, updated_by, due_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11)",
+                     uid, updated_at, updated_by, due_at, recurrence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12)",
             )
             .map_err(|e| e.to_string())?;
         let mut created = Vec::with_capacity(inputs.len());
-        for (input, title) in inputs.iter().zip(trimmed_titles.into_iter()) {
+        for (input, (title, recurrence)) in inputs.iter().zip(validated.into_iter()) {
             let now = self.next_stamp(base_now);
             let uid = uuid::Uuid::new_v4().to_string();
             insert
@@ -516,7 +534,8 @@ impl Db {
                     uid,
                     now,
                     device,
-                    input.due_at
+                    input.due_at,
+                    recurrence
                 ])
                 .map_err(|e| e.to_string())?;
             let id = tx.last_insert_rowid();
@@ -532,6 +551,7 @@ impl Db {
                 created_at: now,
                 completed_at: None,
                 due_at: input.due_at,
+                recurrence,
             });
         }
         drop(insert);
@@ -548,6 +568,7 @@ impl Db {
         validate_quadrant(input.quadrant)?;
         validate_priority(input.priority)?;
         validate_due(input.due_at)?;
+        let recurrence = normalize_recurrence(input.recurrence.as_deref())?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
         let device = self.device_id_with_conn(&conn)?;
@@ -555,9 +576,9 @@ impl Db {
             .execute(
                 "UPDATE tasks
                  SET title = ?1, description = ?2, quadrant = ?3, priority = ?4, due_at = ?5,
-                     updated_at = ?6, updated_by = ?7
-                 WHERE id = ?8 AND deleted_at IS NULL",
-                params![title, input.description, input.quadrant, input.priority, input.due_at, now, device, input.id],
+                     recurrence = ?6, updated_at = ?7, updated_by = ?8
+                 WHERE id = ?9 AND deleted_at IS NULL",
+                params![title, input.description, input.quadrant, input.priority, input.due_at, recurrence, now, device, input.id],
 
             )
             .map_err(|e| e.to_string())?;
@@ -567,30 +588,10 @@ impl Db {
         Ok(())
     }
 
-    pub fn toggle_done(&self, id: i64) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let done: i64 = conn
-            .query_row(
-                "SELECT done FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-            .ok_or("任务不存在或已被删除")?;
-        let new_done = 1 - done;
-        let now = self.next_stamp(Utc::now().timestamp_millis());
-        let completed_at = if new_done == 1 { Some(now) } else { None };
-        let device = self.device_id_with_conn(&conn)?;
-        conn.execute(
-            "UPDATE tasks
-             SET done = ?1, completed_at = ?2,
-                 updated_at = ?3, updated_by = ?4
-             WHERE id = ?5 AND deleted_at IS NULL",
-            params![new_done, completed_at, now, device, id],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
+    /// Flip a task's completion status. When transitioning `false -> true` on a recurring task,
+    /// atomically creates the next occurrence (deduplicated via a deterministic uid) and returns it.
+    pub fn toggle_done(&self, id: i64) -> Result<Option<Task>, String> {
+        self.set_done_inner(id, None)
     }
 
     pub fn get_task(&self, id: i64) -> Result<Option<Task>, String> {
@@ -603,33 +604,130 @@ impl Db {
             .map_err(|e| e.to_string())
     }
 
-    pub fn set_done(&self, id: i64, done: bool) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let current: i64 = conn
+    /// Idempotently set a task's completion status. Returns the newly generated next occurrence
+    /// if a recurring task transitioned `false -> true` and no duplicate occurrence exists yet.
+    pub fn set_done(&self, id: i64, done: bool) -> Result<Option<Task>, String> {
+        self.set_done_inner(id, Some(done))
+    }
+
+    fn set_done_inner(&self, id: i64, explicit_target: Option<bool>) -> Result<Option<Task>, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let parent: (
+            String,
+            String,
+            i64,
+            f64,
+            f64,
+            f64,
+            i64,
+            String,
+            Option<i64>,
+            Option<String>,
+        ) = tx
             .query_row(
-                "SELECT done FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+                "SELECT title, description, quadrant, priority, importance_score, urgency_score,
+                        done, uid, due_at, recurrence
+                 FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
-                |r| r.get(0),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| e.to_string())?
             .ok_or("任务不存在或已被删除")?;
-        let target = if done { 1 } else { 0 };
-        if current == target {
-            return Ok(());
+
+        let current_done = parent.6 != 0;
+        let target_done = explicit_target.unwrap_or(!current_done);
+        if current_done == target_done {
+            return Ok(None);
         }
-        let now = self.next_stamp(Utc::now().timestamp_millis());
-        let completed_at = if target == 1 { Some(now) } else { None };
-        let device = self.device_id_with_conn(&conn)?;
-        conn.execute(
+
+        let target_i64 = if target_done { 1i64 } else { 0i64 };
+        let wall_now = Utc::now().timestamp_millis();
+        let now = self.next_stamp(wall_now);
+        let completed_at = if target_done { Some(now) } else { None };
+        let device = self.device_id_with_conn(&tx)?;
+        tx.execute(
             "UPDATE tasks
              SET done = ?1, completed_at = ?2,
                  updated_at = ?3, updated_by = ?4
              WHERE id = ?5 AND deleted_at IS NULL",
-            params![target, completed_at, now, device, id],
+            params![target_i64, completed_at, now, device, id],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+
+        let mut next_task = None;
+        if !current_done && target_done {
+            if let Ok(Some(rec)) = normalize_recurrence(parent.9.as_deref()) {
+                if let Some(next_due_at) = next_recurrence_due_at(parent.8, &rec, wall_now) {
+                    let next_uid = deterministic_recurrence_uid(&parent.7, next_due_at);
+                    let exists: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM tasks WHERE uid = ?1 LIMIT 1",
+                            params![next_uid],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    if exists.is_none() {
+                        let next_stamp = self.next_stamp(wall_now);
+                        tx.prepare_cached(
+                            "INSERT INTO tasks
+                                (title, description, quadrant, priority, importance_score, urgency_score,
+                                 done, created_at, uid, updated_at, updated_by, due_at, recurrence)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        )
+                        .map_err(|e| e.to_string())?
+                        .execute(params![
+                            parent.0,
+                            parent.1,
+                            parent.2,
+                            parent.3,
+                            parent.4,
+                            parent.5,
+                            next_stamp,
+                            next_uid,
+                            next_stamp,
+                            device,
+                            Some(next_due_at),
+                            Some(rec.clone())
+                        ])
+                        .map_err(|e| e.to_string())?;
+                        let next_id = tx.last_insert_rowid();
+                        next_task = Some(Task {
+                            id: next_id,
+                            title: parent.0,
+                            description: parent.1,
+                            quadrant: parent.2,
+                            priority: parent.3,
+                            importance_score: parent.4,
+                            urgency_score: parent.5,
+                            done: false,
+                            created_at: next_stamp,
+                            completed_at: None,
+                            due_at: Some(next_due_at),
+                            recurrence: Some(rec),
+                        });
+                    }
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(next_task)
     }
 
     pub fn delete_task(&self, id: i64) -> Result<(), String> {
@@ -1096,8 +1194,80 @@ impl Db {
         sync_tasks(&conn)
     }
 
+    /// Incremental sync slice: every task (including tombstones) with `updated_at > since`.
+    pub fn sync_snapshot_since(&self, since: i64) -> Result<Vec<SyncTask>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        sync_tasks_since(&conn, since)
+    }
+
+    pub fn sync_watermark(&self) -> Result<i64, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        watermark_of(&conn)
+    }
+
+    pub fn sync_generation(&self) -> u64 {
+        self.generation()
+    }
+
+    pub fn tombstone_pruned_before(&self) -> Result<i64, String> {
+        Ok(self
+            .get_setting("tombstone_pruned_before")?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0))
+    }
+
+    pub fn get_peer_cursor(&self, peer_device_id: &str) -> Result<Option<SyncPeerCursor>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT device_id, last_local_watermark, last_remote_watermark,
+                        last_local_generation, last_sync_at
+                 FROM sync_peers WHERE device_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_row(params![peer_device_id], |row| {
+            Ok(SyncPeerCursor {
+                device_id: row.get(0)?,
+                last_local_watermark: row.get(1)?,
+                last_remote_watermark: row.get(2)?,
+                last_local_generation: row.get::<_, i64>(3)?.max(0) as u64,
+                last_sync_at: row.get(4)?,
+            })
+        })
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn save_peer_cursor(&self, cursor: &SyncPeerCursor) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO sync_peers
+                    (device_id, last_local_watermark, last_remote_watermark,
+                     last_local_generation, last_sync_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                    last_local_watermark = excluded.last_local_watermark,
+                    last_remote_watermark = excluded.last_remote_watermark,
+                    last_local_generation = excluded.last_local_generation,
+                    last_sync_at = excluded.last_sync_at",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.execute(params![
+            cursor.device_id,
+            cursor.last_local_watermark,
+            cursor.last_remote_watermark,
+            cursor.last_local_generation as i64,
+            cursor.last_sync_at
+        ])
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// `remote_schema` < 1 means the peer predates due dates and sends none, so an
     /// update from it must not clear the local `due_at`.
+    /// `remote_schema` < 2 means the peer predates recurring tasks, so it must not
+    /// clear the local `recurrence`.
     ///
     /// The payload is merged in slices: a long history (thousands of tombstones) used to be
     /// rejected outright, which left two devices unable to sync at all, and one transaction
@@ -1110,6 +1280,7 @@ impl Db {
         const MERGE_CHUNK: usize = 2_000;
 
         let keep_local_due = remote_schema < 1;
+        let keep_local_recurrence = remote_schema < 2;
         if incoming.len() > MAX_INCOMING {
             return Err(format!("一次同步的任务不能超过 {MAX_INCOMING} 条"));
         }
@@ -1136,18 +1307,19 @@ impl Db {
                     (remote.updated_at, remote.updated_by.as_str()) <= (*at, by.as_str())) {
                     continue;
                 }
+                let normalized_rec = normalize_recurrence(remote.recurrence.as_deref())?;
                 if local.is_none() {
                     tx.prepare_cached(
                         "INSERT INTO tasks
                             (title, description, quadrant, priority, importance_score, urgency_score,
-                             done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+                             done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
                     ).map_err(|e| e.to_string())?.execute(
                         params![
                             remote.title, remote.description, remote.quadrant, remote.priority,
                             remote.importance_score, remote.urgency_score, remote.done as i64,
                             remote.created_at, remote.completed_at, remote.uid, remote.updated_at,
-                            remote.updated_by, remote.deleted_at, remote.due_at
+                            remote.updated_by, remote.deleted_at, remote.due_at, normalized_rec
                         ],
                     )
                     .map_err(|e| e.to_string())?;
@@ -1158,7 +1330,8 @@ impl Db {
                              importance_score = ?5, urgency_score = ?6, done = ?7,
                              created_at = ?8, completed_at = ?9, updated_at = ?10,
                              updated_by = ?11, deleted_at = ?12,
-                             due_at = CASE WHEN ?14 THEN due_at ELSE ?15 END
+                             due_at = CASE WHEN ?14 THEN due_at ELSE ?15 END,
+                             recurrence = CASE WHEN ?16 THEN recurrence ELSE ?17 END
                          WHERE uid = ?13"
                     ).map_err(|e| e.to_string())?.execute(
                         params![
@@ -1166,7 +1339,7 @@ impl Db {
                             remote.importance_score, remote.urgency_score, remote.done as i64,
                             remote.created_at, remote.completed_at, remote.updated_at,
                             remote.updated_by, remote.deleted_at, remote.uid,
-                            keep_local_due, remote.due_at
+                            keep_local_due, remote.due_at, keep_local_recurrence, normalized_rec
                         ],
 
                     )
@@ -1240,6 +1413,7 @@ fn ensure_sync_columns(conn: &Connection) -> Result<(), String> {
         ("updated_by", "updated_by TEXT NOT NULL DEFAULT ''"),
         ("deleted_at", "deleted_at INTEGER"),
         ("due_at", "due_at INTEGER"),
+        ("recurrence", "recurrence TEXT"),
     ] {
         if !columns.contains(column) {
             conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {ddl}"), [])
@@ -1327,11 +1501,31 @@ const TOMBSTONE_RETENTION_DAYS: i64 = 180;
 
 fn prune_tombstones(conn: &Connection) -> Result<(), String> {
     let cutoff = Utc::now().timestamp_millis() - TOMBSTONE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-    conn.execute(
-        "DELETE FROM tasks WHERE done = 0 AND deleted_at IS NOT NULL AND deleted_at < ?1",
-        params![cutoff],
-    )
-    .map_err(|e| e.to_string())?;
+    let deleted = conn
+        .execute(
+            "DELETE FROM tasks WHERE done = 0 AND deleted_at IS NOT NULL AND deleted_at < ?1",
+            params![cutoff],
+        )
+        .map_err(|e| e.to_string())?;
+    if deleted > 0 {
+        let prev: i64 = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'tombstone_pruned_before'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let next_bound = prev.max(cutoff);
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('tombstone_pruned_before', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![next_bound.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1425,7 +1619,7 @@ fn ai_config_snapshot_from_map(map: &HashMap<String, String>) -> (String, String
     (provider, base_url, model, saved_at)
 }
 
-fn validate_task_input<'a>(input: &'a TaskInput) -> Result<&'a str, String> {
+fn validate_task_input<'a>(input: &'a TaskInput) -> Result<(&'a str, Option<String>), String> {
     let title = input.title.trim();
     if title.is_empty() {
         return Err("任务标题不能为空".into());
@@ -1434,9 +1628,10 @@ fn validate_task_input<'a>(input: &'a TaskInput) -> Result<&'a str, String> {
     validate_quadrant(input.quadrant)?;
     validate_priority(input.priority)?;
     validate_due(input.due_at)?;
+    let recurrence = normalize_recurrence(input.recurrence.as_deref())?;
     validate_unit_score("重要性", input.importance_score)?;
     validate_unit_score("紧急性", input.urgency_score)?;
-    Ok(title)
+    Ok((title, recurrence))
 }
 
 fn device_id_locked(conn: &Connection) -> Result<String, String> {
@@ -1474,11 +1669,11 @@ fn parse_sync_port(value: &str) -> Result<u16, String> {
 fn backup_tasks(conn: &Connection, include_deleted: bool) -> Result<Vec<BackupTask>, String> {
     let sql = if include_deleted {
         "SELECT id, title, description, quadrant, priority, importance_score, urgency_score,
-                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at
+                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence
          FROM tasks"
     } else {
         "SELECT id, title, description, quadrant, priority, importance_score, urgency_score,
-                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at
+                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence
          FROM tasks WHERE deleted_at IS NULL"
     };
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -1500,6 +1695,7 @@ fn backup_tasks(conn: &Connection, include_deleted: bool) -> Result<Vec<BackupTa
                 updated_by: row.get(12)?,
                 deleted_at: row.get(13)?,
                 due_at: row.get(14)?,
+                recurrence: row.get(15)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1508,13 +1704,29 @@ fn backup_tasks(conn: &Connection, include_deleted: bool) -> Result<Vec<BackupTa
 
 fn sync_tasks(conn: &Connection) -> Result<Vec<SyncTask>, String> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT uid, title, description, quadrant, priority, importance_score, urgency_score,
-                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at
+                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence
              FROM tasks",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], read_sync_task).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+fn sync_tasks_since(conn: &Connection, since: i64) -> Result<Vec<SyncTask>, String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT uid, title, description, quadrant, priority, importance_score, urgency_score,
+                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence
+             FROM tasks
+             WHERE updated_at > ?1
+             ORDER BY updated_at ASC, id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![since], read_sync_task)
+        .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
@@ -1545,6 +1757,7 @@ pub fn parse_webdav_backup(json: &str) -> Result<(BackupData, Option<SyncAiSetti
                     updated_by: t.updated_by,
                     deleted_at: t.deleted_at,
                     due_at: t.due_at,
+                    recurrence: t.recurrence,
                 })
                 .collect(),
         };
@@ -1589,6 +1802,7 @@ pub fn parse_webdav_payload(
             updated_by: t.updated_by,
             deleted_at: t.deleted_at,
             due_at: t.due_at,
+            recurrence: t.recurrence,
         })
         .collect();
     Ok((tasks, 0, None))
@@ -1610,6 +1824,7 @@ fn read_sync_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncTask> {
         updated_by: row.get(11)?,
         deleted_at: row.get(12)?,
         due_at: row.get(13)?,
+        recurrence: row.get(14)?,
     })
 }
 
@@ -1669,6 +1884,7 @@ fn validate_sync_task(task: &SyncTask) -> Result<(), String> {
     {
         return Err("同步时间无效".into());
     }
+    normalize_recurrence(task.recurrence.as_deref())?;
     Ok(())
 }
 
@@ -1727,6 +1943,151 @@ fn validate_due(due_at: Option<i64>) -> Result<(), String> {
     Ok(())
 }
 
+/// Normalize and validate an optional recurrence rule.
+/// Allowed forms: `"daily"`, `"weekly"`, `"monthly"`, or `"every:N"` (`1..=365`).
+pub fn normalize_recurrence(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.as_str() {
+        "daily" | "weekly" | "monthly" => Ok(Some(trimmed)),
+        other => {
+            if let Some(rest) = other.strip_prefix("every:") {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(days) = rest.parse::<u32>() {
+                        if (1..=365).contains(&days) {
+                            return Ok(Some(format!("every:{days}")));
+                        }
+                    }
+                }
+            }
+            Err("无效的重复周期，支持 daily / weekly / monthly / every:N（1-365天）".into())
+        }
+    }
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (next_y, next_m) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let first_of_next = NaiveDate::from_ymd_opt(next_y, next_m, 1)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(year, 12, 31).unwrap());
+    (first_of_next - Duration::days(1)).day()
+}
+
+fn local_datetime_ms(date: NaiveDate, time: NaiveTime) -> Option<i64> {
+    let ndt = date.and_time(time);
+    Local
+        .from_local_datetime(&ndt)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&ndt).latest())
+        .map(|dt| dt.timestamp_millis())
+}
+
+/// Compute the next occurrence deadline in unix ms.
+/// Preserves the local time-of-day of `current_due_at` (or defaults to 23:59 local when unset),
+/// clamps month-end dates (e.g. Jan 31 -> Feb 28), and always advances past `now_ms`.
+pub fn next_recurrence_due_at(
+    current_due_at: Option<i64>,
+    recurrence: &str,
+    now_ms: i64,
+) -> Option<i64> {
+    let now_dt = Local.timestamp_millis_opt(now_ms).single()?;
+    let (anchor_date, time) = match current_due_at.and_then(|ms| Local.timestamp_millis_opt(ms).single()) {
+        Some(due_dt) => (due_dt.date_naive(), due_dt.time()),
+        None => (now_dt.date_naive(), NaiveTime::from_hms_opt(23, 59, 0)?),
+    };
+
+    if recurrence == "monthly" {
+        let anchor_day = anchor_date.day();
+        let mut year = anchor_date.year();
+        let mut month = anchor_date.month();
+        // Fast-forward whole months if the task is far overdue.
+        let now_date = now_dt.date_naive();
+        if now_date > anchor_date {
+            let month_diff = (now_date.year() - year) * 12 + (now_date.month() as i32 - month as i32);
+            if month_diff > 1 {
+                let total = year * 12 + (month as i32 - 1) + (month_diff - 1);
+                year = total.div_euclid(12);
+                month = (total.rem_euclid(12) + 1) as u32;
+            }
+        }
+        for _ in 0..24 {
+            if month == 12 {
+                year += 1;
+                month = 1;
+            } else {
+                month += 1;
+            }
+            let clamped = anchor_day.min(days_in_month(year, month));
+            let next_date = NaiveDate::from_ymd_opt(year, month, clamped)?;
+            if let Some(ts) = local_datetime_ms(next_date, time) {
+                if ts > now_ms {
+                    return Some(ts);
+                }
+            }
+        }
+        return None;
+    }
+
+    let step_days: i64 = match recurrence {
+        "daily" => 1,
+        "weekly" => 7,
+        other => other.strip_prefix("every:")?.parse::<i64>().ok()?,
+    };
+    if step_days < 1 {
+        return None;
+    }
+
+    let mut next_date = anchor_date + Duration::days(step_days);
+    let now_date = now_dt.date_naive();
+    if next_date < now_date {
+        let behind = (now_date - next_date).num_days();
+        let jumps = behind / step_days;
+        if jumps > 0 {
+            next_date = next_date + Duration::days(jumps * step_days);
+        }
+    }
+    for _ in 0..8 {
+        if let Some(ts) = local_datetime_ms(next_date, time) {
+            if ts > now_ms {
+                return Some(ts);
+            }
+        }
+        next_date = next_date + Duration::days(step_days);
+    }
+    None
+}
+
+/// Deterministic uid for the next occurrence of a recurring task, preventing duplicate spawns
+/// on `done -> undone -> done` as well as concurrent completions across synced devices.
+pub fn deterministic_recurrence_uid(parent_uid: &str, next_due_at: i64) -> String {
+    let trimmed = parent_uid.trim();
+    let root = if let Some(rest) = trimmed.strip_prefix("rec:") {
+        match rest.rfind(':') {
+            Some(pos) if !rest[..pos].is_empty() && rest[pos + 1..].bytes().all(|b| b.is_ascii_digit()) => {
+                &rest[..pos]
+            }
+            _ => trimmed,
+        }
+    } else {
+        trimmed
+    };
+    let candidate = format!("rec:{root}:{next_due_at}");
+    if candidate.len() <= 80 {
+        return candidate;
+    }
+    // Keep uid within the 80-char sync limit while staying deterministic across devices.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in root.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("rec:{hash:016x}:{next_due_at}")
+}
+
 fn validate_quadrant(quadrant: i64) -> Result<(), String> {
     if (1..=4).contains(&quadrant) {
         Ok(())
@@ -1773,6 +2134,7 @@ mod tests {
             importance_score: 3.0,
             urgency_score: 3.0,
             due_at: None,
+            recurrence: None,
         }
     }
 
@@ -1815,6 +2177,7 @@ mod tests {
             quadrant,
             priority: 42.0,
             due_at: Some(1_900_000_000_000),
+            recurrence: Some("weekly".into()),
         };
         db.update_task(&edit("  new  ", 3)).unwrap();
         let got = find(&db, t.id);
@@ -1941,6 +2304,7 @@ mod tests {
             updated_by: "peer-device".into(),
             deleted_at: None,
             due_at: None,
+            recurrence: None,
         }
     }
 
@@ -1980,6 +2344,7 @@ mod tests {
             quadrant: 1,
             priority: 40.0,
             due_at: None,
+            recurrence: None,
         };
         db.update_task(&edit("b2")).unwrap();
         db.update_task(&edit("b3")).unwrap();
@@ -2056,6 +2421,7 @@ mod tests {
                 updated_by: "peer-device".into(),
                 deleted_at: None,
                 due_at: None,
+                recurrence: None,
             })
             .collect();
         assert_eq!(db.merge_remote(&incoming, SYNC_SCHEMA).unwrap(), incoming.len());
@@ -2250,6 +2616,10 @@ mod tests {
             tasks: db.sync_snapshot().unwrap(),
             schema: SYNC_SCHEMA,
             ai: None,
+            watermark: db.sync_watermark().unwrap(),
+            since: None,
+            full: true,
+            delta_supported: true,
         };
         *file = Some(serde_json::to_string(&envelope).unwrap());
         applied
@@ -2522,6 +2892,147 @@ mod tests {
         assert!(!first.is_empty());
         assert_eq!(db.device_id().unwrap(), first);
         assert_eq!(db.get_setting("device_id").unwrap().as_deref(), Some(first.as_str()));
+    }
+
+    #[test]
+    fn normalize_recurrence_validates_and_normalizes() {
+        assert_eq!(normalize_recurrence(None).unwrap(), None);
+        assert_eq!(normalize_recurrence(Some("   ")).unwrap(), None);
+        assert_eq!(normalize_recurrence(Some("DAILY")).unwrap().as_deref(), Some("daily"));
+        assert_eq!(normalize_recurrence(Some("weekly")).unwrap().as_deref(), Some("weekly"));
+        assert_eq!(normalize_recurrence(Some("Monthly")).unwrap().as_deref(), Some("monthly"));
+        assert_eq!(normalize_recurrence(Some("every:07")).unwrap().as_deref(), Some("every:7"));
+        assert_eq!(normalize_recurrence(Some("every:365")).unwrap().as_deref(), Some("every:365"));
+        assert!(normalize_recurrence(Some("every:0")).is_err());
+        assert!(normalize_recurrence(Some("every:366")).is_err());
+        assert!(normalize_recurrence(Some("yearly")).is_err());
+    }
+
+    #[test]
+    fn next_recurrence_due_at_handles_month_end_and_far_overdue() {
+        // Jan 31 -> Feb 28 (non-leap year 2025) preserving local time.
+        let jan31 = local_datetime_ms(
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+            NaiveTime::from_hms_opt(18, 30, 0).unwrap(),
+        )
+        .unwrap();
+        let now = jan31 + 1000;
+        let next = next_recurrence_due_at(Some(jan31), "monthly", now).unwrap();
+        let next_dt = Local.timestamp_millis_opt(next).single().unwrap();
+        assert_eq!(next_dt.date_naive(), NaiveDate::from_ymd_opt(2025, 2, 28).unwrap());
+        assert_eq!(next_dt.time(), NaiveTime::from_hms_opt(18, 30, 0).unwrap());
+
+        // Far overdue daily task skips past missed cycles into the future.
+        let old_due = local_datetime_ms(
+            NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+            NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+        )
+        .unwrap();
+        let far_now = local_datetime_ms(
+            NaiveDate::from_ymd_opt(2025, 6, 15).unwrap(),
+            NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
+        )
+        .unwrap();
+        let next_daily = next_recurrence_due_at(Some(old_due), "daily", far_now).unwrap();
+        assert!(next_daily > far_now);
+        let ndt = Local.timestamp_millis_opt(next_daily).single().unwrap();
+        assert_eq!(ndt.date_naive(), NaiveDate::from_ymd_opt(2025, 6, 16).unwrap());
+        assert_eq!(ndt.time(), NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+
+        // No due_at defaults to local 23:59 of next period.
+        let no_due_next = next_recurrence_due_at(None, "every:3", far_now).unwrap();
+        assert!(no_due_next > far_now);
+        let ndt2 = Local.timestamp_millis_opt(no_due_next).single().unwrap();
+        assert_eq!(ndt2.date_naive(), NaiveDate::from_ymd_opt(2025, 6, 18).unwrap());
+        assert_eq!(ndt2.time(), NaiveTime::from_hms_opt(23, 59, 0).unwrap());
+    }
+
+    #[test]
+    fn completing_recurring_task_spawns_once_and_is_idempotent() {
+        let db = Db::open_in_memory().unwrap();
+        let mut t_in = input("写周报", 2, 70.0);
+        t_in.recurrence = Some("weekly".into());
+        let future_due = Utc::now().timestamp_millis() + 3_600_000;
+        t_in.due_at = Some(future_due);
+        let parent = db.create_task(&t_in).unwrap();
+        assert_eq!(parent.recurrence.as_deref(), Some("weekly"));
+
+        // Completing generates the next occurrence in one transaction.
+        let spawned = db.toggle_done(parent.id).unwrap().expect("should spawn next task");
+        assert_ne!(spawned.id, parent.id);
+        assert!(!spawned.done);
+        assert_eq!(spawned.title, "写周报");
+        assert_eq!(spawned.quadrant, 2);
+        assert_eq!(spawned.recurrence.as_deref(), Some("weekly"));
+        assert!(spawned.due_at.unwrap() > future_due);
+        assert_eq!(db.get_tasks().unwrap().len(), 2);
+
+        // Undoing parent must not delete the spawned occurrence.
+        assert!(db.set_done(parent.id, false).unwrap().is_none());
+        assert_eq!(db.get_tasks().unwrap().len(), 2);
+
+        // Re-completing parent must not spawn a duplicate (deterministic uid check).
+        assert!(db.set_done(parent.id, true).unwrap().is_none());
+        assert_eq!(db.get_tasks().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn old_peers_do_not_clear_recurrence() {
+        let db = Db::open_in_memory().unwrap();
+        let mut rec = input("每月复盘", 2, 60.0);
+        rec.recurrence = Some("monthly".into());
+        db.create_task(&rec).unwrap();
+
+        let mut remote = db.sync_snapshot().unwrap().remove(0);
+        remote.title = "老端改名".into();
+        remote.recurrence = None;
+        remote.updated_at += 10;
+        // Schema 1 peer predates recurrence and must preserve local recurrence.
+        db.merge_remote(std::slice::from_ref(&remote), 1).unwrap();
+        let got = db.get_tasks().unwrap().remove(0);
+        assert_eq!(got.title, "老端改名");
+        assert_eq!(got.recurrence.as_deref(), Some("monthly"));
+
+        // Schema 2 peer clearing recurrence does clear it.
+        remote.updated_at += 10;
+        db.merge_remote(&[remote], SYNC_SCHEMA).unwrap();
+        assert_eq!(db.get_tasks().unwrap()[0].recurrence, None);
+    }
+
+    #[test]
+    fn delta_sync_snapshot_since_and_peer_cursors() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.create_task(&input("a", 1, 50.0)).unwrap();
+        let wm1 = db.sync_watermark().unwrap();
+        let b = db.create_task(&input("b", 2, 60.0)).unwrap();
+        let wm2 = db.sync_watermark().unwrap();
+        assert!(wm2 > wm1);
+
+        let slice = db.sync_snapshot_since(wm1).unwrap();
+        assert_eq!(slice.len(), 1);
+        assert_eq!(slice[0].title, "b");
+
+        // Deleting a task shows up as a tombstone in the delta slice.
+        db.delete_task(a.id).unwrap();
+        let del_slice = db.sync_snapshot_since(wm2).unwrap();
+        assert_eq!(del_slice.len(), 1);
+        assert!(del_slice[0].deleted_at.is_some());
+        let _ = b;
+
+        // Peer cursor persistence and reset on full restore.
+        let cursor = SyncPeerCursor {
+            device_id: "peer-1".into(),
+            last_local_watermark: wm2,
+            last_remote_watermark: 12345,
+            last_local_generation: db.sync_generation(),
+            last_sync_at: 99999,
+        };
+        db.save_peer_cursor(&cursor).unwrap();
+        assert_eq!(db.get_peer_cursor("peer-1").unwrap(), Some(cursor));
+
+        let backup = db.export_all().unwrap();
+        db.import_all(&backup).unwrap();
+        assert_eq!(db.get_peer_cursor("peer-1").unwrap(), None);
     }
 
 }

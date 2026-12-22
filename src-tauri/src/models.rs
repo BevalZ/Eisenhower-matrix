@@ -15,6 +15,9 @@ pub struct Task {
     /// Deadline (unix ms), if any.
     #[serde(default)]
     pub due_at: Option<i64>,
+    /// Optional recurrence rule: "daily" | "weekly" | "monthly" | "every:N" (1..=365).
+    #[serde(default)]
+    pub recurrence: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -27,6 +30,8 @@ pub struct TaskInput {
     pub urgency_score: f64,
     #[serde(default)]
     pub due_at: Option<i64>,
+    #[serde(default)]
+    pub recurrence: Option<String>,
 }
 
 /// Fields editable after creation.
@@ -39,6 +44,8 @@ pub struct TaskUpdate {
     pub priority: f64,
     #[serde(default)]
     pub due_at: Option<i64>,
+    #[serde(default)]
+    pub recurrence: Option<String>,
 }
 
 /// One row of a drag-and-drop reorder: the task's new quadrant and priority.
@@ -87,6 +94,13 @@ pub struct Settings {
     pub secrets_stored_in_plaintext: bool,
     /// Whether the AI config (including the API key) travels with WebDAV / peer sync.
     pub sync_ai_key: bool,
+    /// Whether to gently remind about Daily Triage on the first open each day.
+    #[serde(default = "default_true")]
+    pub daily_triage_prompt: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -190,6 +204,8 @@ pub struct BackupTask {
     pub deleted_at: Option<i64>,
     #[serde(default)]
     pub due_at: Option<i64>,
+    #[serde(default)]
+    pub recurrence: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -217,10 +233,13 @@ pub struct SyncTask {
     /// Missing from peers older than schema 1; see SyncEnvelope::schema.
     #[serde(default)]
     pub due_at: Option<i64>,
+    /// Missing from peers older than schema 2; see SyncEnvelope::schema.
+    #[serde(default)]
+    pub recurrence: Option<String>,
 }
 
-/// Sync payload schema. 0 = before due dates (field absent), 1 = has `due_at`.
-pub const SYNC_SCHEMA: u32 = 1;
+/// Sync payload schema. 0 = before due dates, 1 = has `due_at`, 2 = has `recurrence`.
+pub const SYNC_SCHEMA: u32 = 2;
 
 /// AI 配置随同步一起走，这样换设备不必重新填一遍 Key。
 /// `api_key` 只在用户允许「同步 AI 密钥」时才有值，且是**明文**，会落在 WebDAV 文件里。
@@ -251,6 +270,40 @@ pub struct SyncEnvelope {
     /// AI 配置（含可选密钥）；旧版本对端不发送，解析为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<SyncAiSettings>,
+    /// Largest `updated_at` in the sender's task table when this envelope was produced.
+    #[serde(default)]
+    pub watermark: i64,
+    /// Peer watermark already observed by the sender; receiver may return only `updated_at > since`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    /// Whether `tasks` is a complete snapshot (true) or a delta slice (false).
+    #[serde(default)]
+    pub full: bool,
+    /// True for peers that understand watermark delta exchange; older peers deserialize as false.
+    #[serde(default)]
+    pub delta_supported: bool,
+}
+
+/// Lightweight health & watermark response for `GET /v1/health` peer probing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncHealth {
+    pub device_id: String,
+    pub schema: u32,
+    pub watermark: i64,
+    #[serde(default)]
+    pub delta_supported: bool,
+    #[serde(default)]
+    pub ai_saved_at: i64,
+}
+
+/// Per-peer persisted delta sync cursor stored in SQLite `sync_peers`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncPeerCursor {
+    pub device_id: String,
+    pub last_local_watermark: i64,
+    pub last_remote_watermark: i64,
+    pub last_local_generation: u64,
+    pub last_sync_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -388,6 +441,8 @@ pub struct AgentTaskCreate {
     pub urgency_score: Option<f64>,
     #[serde(default)]
     pub due_at: Option<i64>,
+    #[serde(default)]
+    pub recurrence: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -403,6 +458,9 @@ pub struct AgentTaskPatch {
     /// Outer Option = whether field was provided; inner Option = Some(ts) or None to clear.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub due_at: Option<Option<i64>>,
+    /// Outer Option = whether field was provided; inner Option = Some(rule) or None to clear.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub recurrence: Option<Option<String>>,
     #[serde(default)]
     pub done: Option<bool>,
 }
@@ -440,6 +498,8 @@ pub struct AgentProposal {
     pub urgency_score: Option<f64>,
     #[serde(default)]
     pub due_at: Option<i64>,
+    #[serde(default)]
+    pub recurrence: Option<String>,
     #[serde(default)]
     pub done: Option<bool>,
     #[serde(default)]

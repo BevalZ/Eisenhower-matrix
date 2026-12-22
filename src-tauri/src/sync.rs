@@ -1,18 +1,25 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use chrono::Utc;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::db::Db;
 use crate::models::*;
 
 const AUTO_SYNC_FIRST: Duration = Duration::from_secs(3);
 const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(45);
+/// Short timeout for parallel peer liveness & watermark probing so offline peers never stall a round.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum concurrent peer exchanges to cap memory spikes on large full snapshots.
+const EXCHANGE_CONCURRENCY: usize = 3;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
@@ -37,6 +44,7 @@ const TOO_LARGE: &str = "同步数据过大（超过 16MB）。请先用「清�
 pub struct SyncControl {
     running: std::sync::Mutex<Option<Running>>,
     last_error: Arc<std::sync::Mutex<String>>,
+    auto_sync_busy: Arc<AtomicBool>,
 }
 
 struct Running {
@@ -45,11 +53,20 @@ struct Running {
     done: oneshot::Receiver<()>,
 }
 
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl SyncControl {
     pub fn new() -> Self {
         Self {
             running: std::sync::Mutex::new(None),
             last_error: Arc::new(std::sync::Mutex::new(String::new())),
+            auto_sync_busy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -101,6 +118,7 @@ impl SyncControl {
         let auto_db = db;
         let mut auto_stop = stop_tx.subscribe();
         let auto_error = Arc::clone(&self.last_error);
+        let auto_busy = Arc::clone(&self.auto_sync_busy);
         tokio::spawn(async move {
             let mut delay = AUTO_SYNC_FIRST;
             loop {
@@ -115,7 +133,14 @@ impl SyncControl {
                         if *auto_stop.borrow() {
                             break;
                         }
-                        let result = sync_online(&auto_db).await;
+                        if auto_busy
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let _guard = BusyGuard(Arc::clone(&auto_busy));
+                        let result = sync_online(Arc::clone(&auto_db)).await;
                         if *auto_stop.borrow() {
                             break;
                         }
@@ -214,17 +239,141 @@ pub async fn tailscale_status() -> TailscaleStatus {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum ProbeResult {
+    /// Peer speaks the new delta-capable health endpoint.
+    Reachable(SyncHealth),
+    /// Peer is reachable and alive but runs an older version without `/v1/health`; fall back to full sync.
+    Legacy,
+    /// Shared secret rejected.
+    AuthError(String),
+    /// Timed out or connection refused.
+    Unreachable(String),
+}
+
+pub async fn probe_peer(ip: &str, port: u16, secret: &str) -> ProbeResult {
+    if !is_tailscale_ipv4(ip) {
+        return ProbeResult::Unreachable("只能同步 Tailscale 设备地址".into());
+    }
+    let client = match crate::http::client_no_redirect() {
+        Ok(c) => c,
+        Err(e) => return ProbeResult::Unreachable(e),
+    };
+    let url = format!("http://{ip}:{port}/v1/health");
+    let resp = match client
+        .get(&url)
+        .timeout(PROBE_TIMEOUT)
+        .bearer_auth(secret)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return ProbeResult::Unreachable(format!(
+                "无法连接 {ip}:{port}。请确认对方已开始接受同步，且 Tailscale 在线。"
+            ));
+        }
+    };
+    let status = resp.status();
+    if status.as_u16() == 401 {
+        return ProbeResult::AuthError("同步密钥不匹配，或对方还没设置密钥".into());
+    }
+    if status.is_success() {
+        if let Ok(health) = resp.json::<SyncHealth>().await {
+            return ProbeResult::Reachable(health);
+        }
+        return ProbeResult::Legacy;
+    }
+    // Older peers reject `GET /v1/health` with 400 / 404 / 405; treat them as alive legacy peers.
+    if matches!(status.as_u16(), 400 | 404 | 405) {
+        return ProbeResult::Legacy;
+    }
+    ProbeResult::Unreachable(format!("对端探测返回 {status}"))
+}
+
 pub async fn exchange(db: &Db, ip: &str, port: u16) -> Result<usize, String> {
     if !is_tailscale_ipv4(ip) {
         return Err("只能同步 Tailscale 设备地址".into());
     }
     let secret = db.require_sync_secret()?;
-    let envelope = SyncEnvelope {
-        device_id: db.device_id()?,
-        tasks: db.sync_snapshot()?,
-        schema: SYNC_SCHEMA,
-        ai: Some(crate::secrets::ai_sync_snapshot(db)?),
+    let probe = probe_peer(ip, port, &secret).await;
+    exchange_with_probe(db, ip, port, &secret, probe).await
+}
+
+async fn exchange_with_probe(
+    db: &Db,
+    ip: &str,
+    port: u16,
+    secret: &str,
+    probe: ProbeResult,
+) -> Result<usize, String> {
+    let health = match probe {
+        ProbeResult::Reachable(h) => Some(h),
+        ProbeResult::Legacy => None,
+        ProbeResult::AuthError(err) | ProbeResult::Unreachable(err) => return Err(err),
     };
+
+    let local_device = db.device_id()?;
+    let local_wm = db.sync_watermark()?;
+    let local_gen = db.sync_generation();
+    let tombstone_bound = db.tombstone_pruned_before()?;
+    let local_ai = crate::secrets::ai_sync_snapshot(db)?;
+
+    let cursor = match health.as_ref().filter(|h| h.delta_supported && !h.device_id.is_empty()) {
+        Some(h) => db.get_peer_cursor(&h.device_id)?,
+        None => None,
+    };
+
+    // Fast path: neither peer has written any task or newer AI config since our last sync.
+    if let (Some(h), Some(c)) = (health.as_ref().filter(|h| h.delta_supported), cursor.as_ref()) {
+        let local_unchanged = c.last_local_generation == local_gen
+            && c.last_local_watermark > 0
+            && c.last_local_watermark > tombstone_bound
+            && local_wm <= c.last_local_watermark;
+        let remote_unchanged = h.watermark <= c.last_remote_watermark
+            && h.watermark >= 0
+            && (c.last_remote_watermark == 0 || h.watermark == c.last_remote_watermark);
+        let ai_unchanged = local_ai.saved_at == h.ai_saved_at;
+        if local_unchanged && remote_unchanged && ai_unchanged {
+            return Ok(0);
+        }
+    }
+
+    let send_delta = health.as_ref().is_some_and(|h| h.delta_supported)
+        && cursor.as_ref().is_some_and(|c| {
+            c.last_local_generation == local_gen
+                && c.last_local_watermark > 0
+                && c.last_local_watermark > tombstone_bound
+                && c.last_local_watermark <= local_wm
+        });
+
+    let tasks = if send_delta {
+        db.sync_snapshot_since(cursor.as_ref().unwrap().last_local_watermark)?
+    } else {
+        db.sync_snapshot()?
+    };
+
+    let request_since = health.as_ref().filter(|h| h.delta_supported).and_then(|h| {
+        cursor.as_ref().and_then(|c| {
+            if c.last_remote_watermark > 0 && h.watermark >= c.last_remote_watermark {
+                Some(c.last_remote_watermark)
+            } else {
+                None
+            }
+        })
+    });
+
+    let envelope = SyncEnvelope {
+        device_id: local_device,
+        tasks,
+        schema: SYNC_SCHEMA,
+        ai: Some(local_ai),
+        watermark: local_wm,
+        since: request_since,
+        full: !send_delta,
+        delta_supported: true,
+    };
+
     // Report an oversized history locally instead of letting the peer answer 400.
     let body = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
     if body.len() > MAX_BODY {
@@ -259,13 +408,96 @@ pub async fn exchange(db: &Db, ip: &str, port: u16) -> Result<usize, String> {
     if let Some(ai) = remote.ai.as_ref() {
         crate::secrets::apply_remote_ai(db, ai)?;
     }
+
+    // Persist per-peer delta cursor only after the exchange & merge succeeded.
+    if remote.delta_supported && !remote.device_id.is_empty() {
+        let remote_wm = remote
+            .watermark
+            .max(health.as_ref().map(|h| h.watermark).unwrap_or(0));
+        let after_local_wm = db.sync_watermark()?;
+        let after_local_gen = db.sync_generation();
+        let _ = db.save_peer_cursor(&SyncPeerCursor {
+            device_id: remote.device_id.clone(),
+            last_local_watermark: after_local_wm,
+            last_remote_watermark: remote_wm,
+            last_local_generation: after_local_gen,
+            last_sync_at: Utc::now().timestamp_millis(),
+        });
+    }
+
     if applied > 0 {
         notify_tasks_changed();
     }
     Ok(applied)
 }
 
-async fn sync_online(db: &Db) -> Result<(), String> {
+/// Probe all online peers concurrently with a short timeout, then sync reachable peers
+/// with bounded concurrency so offline devices never drag down the whole round.
+pub async fn sync_peers_parallel(
+    db: Arc<Db>,
+    peers: Vec<TailscalePeer>,
+    port: u16,
+) -> Result<Vec<(TailscalePeer, Result<usize, String>)>, String> {
+    if peers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let secret = db.require_sync_secret()?;
+
+    // Phase 1: short-timeout parallel probing.
+    let mut probe_set = JoinSet::new();
+    for (idx, peer) in peers.iter().enumerate() {
+        let ip = peer.ip.clone();
+        let sec = secret.clone();
+        probe_set.spawn(async move { (idx, probe_peer(&ip, port, &sec).await) });
+    }
+    let mut probes: Vec<Option<ProbeResult>> = vec![None; peers.len()];
+    while let Some(joined) = probe_set.join_next().await {
+        if let Ok((idx, res)) = joined {
+            probes[idx] = Some(res);
+        }
+    }
+
+    // Phase 2: bounded-concurrency delta exchange for reachable peers.
+    let sem = Arc::new(Semaphore::new(EXCHANGE_CONCURRENCY));
+    let mut sync_set = JoinSet::new();
+    let mut outcomes: Vec<Option<Result<usize, String>>> = (0..peers.len()).map(|_| None).collect();
+
+    for (idx, peer) in peers.iter().enumerate() {
+        let probe = probes[idx]
+            .take()
+            .unwrap_or_else(|| ProbeResult::Unreachable("探测任务中断".into()));
+        match probe {
+            ProbeResult::Unreachable(err) | ProbeResult::AuthError(err) => {
+                outcomes[idx] = Some(Err(err));
+            }
+            alive => {
+                let db = Arc::clone(&db);
+                let sem = Arc::clone(&sem);
+                let ip = peer.ip.clone();
+                let sec = secret.clone();
+                sync_set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    let res = exchange_with_probe(&db, &ip, port, &sec, alive).await;
+                    (idx, res)
+                });
+            }
+        }
+    }
+
+    while let Some(joined) = sync_set.join_next().await {
+        if let Ok((idx, res)) = joined {
+            outcomes[idx] = Some(res);
+        }
+    }
+
+    Ok(peers
+        .into_iter()
+        .zip(outcomes.into_iter())
+        .map(|(peer, res)| (peer, res.unwrap_or_else(|| Err("同步任务中断".into()))))
+        .collect())
+}
+
+async fn sync_online(db: Arc<Db>) -> Result<(), String> {
     let status = tailscale_status().await;
     if !status.running {
         return Err(if status.message.is_empty() {
@@ -279,9 +511,10 @@ async fn sync_online(db: &Db) -> Result<(), String> {
         return Ok(());
     }
     let port = db.sync_port()?;
+    let results = sync_peers_parallel(db, peers, port).await?;
     let mut errors = Vec::new();
-    for peer in peers {
-        if let Err(err) = exchange(db, &peer.ip, port).await {
+    for (peer, res) in results {
+        if let Err(err) = res {
             errors.push(format!("{}：{err}", peer.hostname));
         }
     }
@@ -474,9 +707,6 @@ async fn handle_socket(mut socket: tokio::net::TcpStream, db: Arc<Db>) -> Result
 }
 
 async fn dispatch(db: &Db, request: &HttpRequest) -> Result<String, String> {
-    if request.method != "POST" || request.path != "/v1/sync" {
-        return Err("只接受 POST /v1/sync".into());
-    }
     let secret = db.require_sync_secret().map_err(|_| "unauthorized".to_string())?;
     let presented = request
         .authorization
@@ -485,8 +715,27 @@ async fn dispatch(db: &Db, request: &HttpRequest) -> Result<String, String> {
     if !secrets_match(presented.trim(), &secret) {
         return Err("unauthorized".into());
     }
+
+    if request.method == "GET" && request.path == "/v1/health" {
+        let (_, _, _, ai_saved_at) = db.ai_config_snapshot()?;
+        let health = SyncHealth {
+            device_id: db.device_id()?,
+            schema: SYNC_SCHEMA,
+            watermark: db.sync_watermark()?,
+            delta_supported: true,
+            ai_saved_at,
+        };
+        return serde_json::to_string(&health).map_err(|e| e.to_string());
+    }
+
+    if request.method != "POST" || request.path != "/v1/sync" {
+        return Err("只接受 GET /v1/health 或 POST /v1/sync".into());
+    }
+
     let envelope: SyncEnvelope = serde_json::from_slice(&request.body)
         .map_err(|e| format!("JSON 解析失败: {e}"))?;
+    let pre_wm = db.sync_watermark()?;
+    let tombstone_bound = db.tombstone_pruned_before()?;
     let applied = db.merge_remote(&envelope.tasks, envelope.schema)?;
     if let Some(ai) = envelope.ai.as_ref() {
         crate::secrets::apply_remote_ai(db, ai)?;
@@ -494,11 +743,35 @@ async fn dispatch(db: &Db, request: &HttpRequest) -> Result<String, String> {
     if applied > 0 {
         notify_tasks_changed();
     }
+
+    let can_reply_delta = envelope.delta_supported
+        && envelope
+            .since
+            .is_some_and(|s| s > 0 && s > tombstone_bound && s <= pre_wm);
+
+    let (tasks, full) = if can_reply_delta {
+        let since = envelope.since.unwrap();
+        let mut slice = db.sync_snapshot_since(since)?;
+        // Avoid echoing back rows that the caller just pushed to us.
+        if !envelope.device_id.is_empty() {
+            slice.retain(|t| {
+                t.updated_by != envelope.device_id || t.updated_at > envelope.watermark
+            });
+        }
+        (slice, false)
+    } else {
+        (db.sync_snapshot()?, true)
+    };
+
     let response = SyncEnvelope {
         device_id: db.device_id()?,
-        tasks: db.sync_snapshot()?,
+        tasks,
         schema: SYNC_SCHEMA,
         ai: Some(crate::secrets::ai_sync_snapshot(db)?),
+        watermark: db.sync_watermark()?,
+        since: None,
+        full,
+        delta_supported: true,
     };
 
     serde_json::to_string(&response).map_err(|e| e.to_string())
@@ -602,5 +875,82 @@ fn secrets_match(left: &str, right: &str) -> bool {
         diff |= a ^ b;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_input(title: &str) -> TaskInput {
+        TaskInput {
+            title: title.into(),
+            description: String::new(),
+            quadrant: 1,
+            priority: 60.0,
+            importance_score: 3.0,
+            urgency_score: 3.0,
+            due_at: None,
+            recurrence: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_serves_health_and_delta_sync_with_legacy_fallback() {
+        let db = Db::open_in_memory().unwrap();
+        db.save_sync_config("super-secret-token", 47321).unwrap();
+        db.create_task(&sample_input("t1")).unwrap();
+        let wm1 = db.sync_watermark().unwrap();
+        db.create_task(&sample_input("t2")).unwrap();
+
+        // 1) GET /v1/health returns watermark & delta_supported.
+        let health_req = HttpRequest {
+            method: "GET".into(),
+            path: "/v1/health".into(),
+            authorization: "Bearer super-secret-token".into(),
+            body: Vec::new(),
+        };
+        let health_json = dispatch(&db, &health_req).await.unwrap();
+        let health: SyncHealth = serde_json::from_str(&health_json).unwrap();
+        assert!(health.delta_supported);
+        assert_eq!(health.schema, SYNC_SCHEMA);
+        assert!(health.watermark > wm1);
+
+        // 2) Delta POST /v1/sync with `since = wm1` returns only t2 (`full = false`).
+        let delta_body = serde_json::to_vec(&SyncEnvelope {
+            device_id: "peer-remote".into(),
+            tasks: Vec::new(),
+            schema: SYNC_SCHEMA,
+            ai: None,
+            watermark: 0,
+            since: Some(wm1),
+            full: false,
+            delta_supported: true,
+        })
+        .unwrap();
+        let delta_req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/sync".into(),
+            authorization: "Bearer super-secret-token".into(),
+            body: delta_body,
+        };
+        let delta_resp: SyncEnvelope =
+            serde_json::from_str(&dispatch(&db, &delta_req).await.unwrap()).unwrap();
+        assert!(!delta_resp.full);
+        assert_eq!(delta_resp.tasks.len(), 1);
+        assert_eq!(delta_resp.tasks[0].title, "t2");
+
+        // 3) Legacy peer (`delta_supported = false`, no `since`) receives full snapshot.
+        let legacy_body = br#"{"device_id":"old-peer","tasks":[],"schema":1}"#.to_vec();
+        let legacy_req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/sync".into(),
+            authorization: "Bearer super-secret-token".into(),
+            body: legacy_body,
+        };
+        let legacy_resp: SyncEnvelope =
+            serde_json::from_str(&dispatch(&db, &legacy_req).await.unwrap()).unwrap();
+        assert!(legacy_resp.full);
+        assert_eq!(legacy_resp.tasks.len(), 2);
+    }
 }
 

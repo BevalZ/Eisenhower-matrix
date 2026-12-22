@@ -80,4 +80,17 @@ describe("task store", () => {
     expect(invoke).toHaveBeenCalledWith("import_data", { json: "{}" });
     expect(invoke).toHaveBeenLastCalledWith("get_tasks_delta", { generation: null, watermark: null });
   });
+
+  it("appends the spawned recurring occurrence when toggle_task_done returns one", async () => {
+    const store = (await import("./useTasks")).useTasks();
+    const t1 = { ...task(1), recurrence: "daily" };
+    const t2 = { ...task(2), recurrence: "daily", due_at: 9999 };
+    store.tasks.value = [t1];
+    vi.mocked(invoke).mockResolvedValueOnce(t2);
+
+    await store.toggleTaskDone(1);
+    expect(store.tasks.value.map((t) => t.id)).toEqual([1, 2]);
+    expect(store.tasks.value[0].done).toBe(true);
+    expect(store.tasks.value[1].done).toBe(false);
+  });
 });

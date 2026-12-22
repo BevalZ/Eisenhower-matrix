@@ -12,6 +12,7 @@ export interface Task {
   created_at: number; // unix timestamp (ms)
   completed_at: number | null;
   due_at: number | null; // deadline, unix ms
+  recurrence?: string | null; // "daily" | "weekly" | "monthly" | "every:N"
 }
 
 export interface TaskInput {
@@ -22,6 +23,7 @@ export interface TaskInput {
   importance_score: number;
   urgency_score: number;
   due_at?: number | null;
+  recurrence?: string | null;
 }
 
 export interface TaskUpdate {
@@ -31,6 +33,7 @@ export interface TaskUpdate {
   quadrant: Quadrant;
   priority: number;
   due_at: number | null;
+  recurrence?: string | null;
 }
 
 
@@ -66,6 +69,8 @@ export interface Settings {
   secrets_stored_in_plaintext?: boolean;
   /** Whether the AI config (including the API key) travels with WebDAV / peer sync. */
   sync_ai_key?: boolean;
+  /** Whether to show a gentle daily triage prompt on the first open of the day. */
+  daily_triage_prompt?: boolean;
 }
 
 export interface AiConfig {
@@ -180,6 +185,7 @@ export interface AgentProposal {
   importance_score?: number | null;
   urgency_score?: number | null;
   due_at?: number | null;
+  recurrence?: string | null;
   done?: boolean | null;
   reason: string;
 }

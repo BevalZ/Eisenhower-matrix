@@ -34,6 +34,100 @@ function validQuadrant(q) {
   return Number.isInteger(n) && n >= 1 && n <= 4 ? n : null;
 }
 
+export function normalizeRecurrence(raw) {
+  if (raw === undefined || raw === null) return null;
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return null;
+  if (s === "daily" || s === "weekly" || s === "monthly") return s;
+  if (s.startsWith("every:")) {
+    const rest = s.slice(6);
+    if (/^\d+$/.test(rest)) {
+      const n = Number(rest);
+      if (Number.isInteger(n) && n >= 1 && n <= 365) {
+        return `every:${n}`;
+      }
+    }
+  }
+  throw new Error("重复周期仅支持 daily / weekly / monthly / every:N（1-365天）");
+}
+
+function daysInMonth(year, month1Based) {
+  return new Date(year, month1Based, 0).getDate();
+}
+
+export function nextRecurrenceDueAt(dueAt, recurrence, nowMs = Date.now()) {
+  const norm = normalizeRecurrence(recurrence);
+  if (!norm) return null;
+
+  let base;
+  if (dueAt !== null && dueAt !== undefined && Number.isFinite(Number(dueAt)) && Number(dueAt) > 0) {
+    base = new Date(Math.trunc(Number(dueAt)));
+  } else {
+    const today = new Date(nowMs);
+    base = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 23, 59, 59, 999);
+  }
+
+  const h = base.getHours();
+  const min = base.getMinutes();
+  const s = base.getSeconds();
+  const ms = base.getMilliseconds();
+
+  if (norm === "monthly") {
+    const origDay = base.getDate();
+    let totalMonths = base.getFullYear() * 12 + base.getMonth();
+    for (let i = 0; i < 2000; i++) {
+      totalMonths += 1;
+      const ny = Math.floor(totalMonths / 12);
+      const nm0 = totalMonths % 12;
+      const day = Math.min(origDay, daysInMonth(ny, nm0 + 1));
+      const candidate = new Date(ny, nm0, day, h, min, s, ms).getTime();
+      if (candidate > nowMs) return candidate;
+    }
+    const ny = Math.floor(totalMonths / 12);
+    const nm0 = totalMonths % 12;
+    return new Date(ny, nm0, Math.min(origDay, daysInMonth(ny, nm0 + 1)), h, min, s, ms).getTime();
+  }
+
+  const stepDays = norm === "daily" ? 1 : norm === "weekly" ? 7 : Number(norm.slice(6));
+  let y = base.getFullYear();
+  let m0 = base.getMonth();
+  let d = base.getDate();
+  for (let i = 0; i < 2000; i++) {
+    d += stepDays;
+    const candidateDate = new Date(y, m0, d, h, min, s, ms);
+    y = candidateDate.getFullYear();
+    m0 = candidateDate.getMonth();
+    d = candidateDate.getDate();
+    const ts = candidateDate.getTime();
+    if (ts > nowMs) return ts;
+  }
+  return new Date(y, m0, d, h, min, s, ms).getTime();
+}
+
+export function deterministicRecurrenceUid(parentUid, nextDueAt) {
+  let root = String(parentUid || "");
+  if (root.startsWith("rec:")) {
+    const rest = root.slice(4);
+    const idx = rest.lastIndexOf(":");
+    if (idx > 0 && /^\d+$/.test(rest.slice(idx + 1))) {
+      root = rest.slice(0, idx);
+    } else {
+      root = rest;
+    }
+  }
+  const direct = `rec:${root}:${nextDueAt}`;
+  if (direct.length <= 80) return direct;
+  let h = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  const buf = Buffer.from(root, "utf8");
+  for (const b of buf) {
+    h ^= BigInt(b);
+    h = (h * prime) & mask;
+  }
+  return `rec:${h.toString(16).padStart(16, "0")}:${nextDueAt}`;
+}
+
 export function normalizeCreateInput(raw) {
   const title = String(raw?.title ?? "").trim();
   if (!title) throw new Error("任务标题不能为空");
@@ -95,6 +189,8 @@ export function normalizeCreateInput(raw) {
     dueAt = Math.trunc(d);
   }
 
+  const recurrence = normalizeRecurrence(raw?.recurrence);
+
   return {
     title,
     description,
@@ -103,6 +199,7 @@ export function normalizeCreateInput(raw) {
     importance_score: importance,
     urgency_score: urgency,
     due_at: dueAt,
+    recurrence,
   };
 }
 
@@ -119,6 +216,7 @@ function rowToTask(row) {
     created_at: Number(row.created_at),
     completed_at: row.completed_at === null || row.completed_at === undefined ? null : Number(row.completed_at),
     due_at: row.due_at === null || row.due_at === undefined ? null : Number(row.due_at),
+    recurrence: row.recurrence ? String(row.recurrence) : null,
   };
 }
 
@@ -213,6 +311,7 @@ export class AgentTaskDb {
       ["updated_by", "updated_by TEXT NOT NULL DEFAULT ''"],
       ["deleted_at", "deleted_at INTEGER"],
       ["due_at", "due_at INTEGER"],
+      ["recurrence", "recurrence TEXT"],
     ];
     for (const [col, ddl] of additions) {
       if (!cols.has(col)) {
@@ -309,7 +408,7 @@ export class AgentTaskDb {
     const rows = this.stmt(
       `SELECT id, title, description, quadrant, priority,
               importance_score, urgency_score, done,
-              created_at, completed_at, due_at
+              created_at, completed_at, due_at, recurrence
        FROM tasks
        WHERE deleted_at IS NULL
        ORDER BY done ASC, priority DESC, id ASC`,
@@ -403,7 +502,7 @@ export class AgentTaskDb {
 
     let sql = `SELECT id, title, description, quadrant, priority,
                       importance_score, urgency_score, done,
-                      created_at, completed_at, due_at
+                      created_at, completed_at, due_at, recurrence
                FROM tasks
                WHERE ${conditions.join(" AND ")}
                ORDER BY done ASC, priority DESC, id ASC`;
@@ -435,7 +534,7 @@ export class AgentTaskDb {
     const row = this.stmt(
       `SELECT id, title, description, quadrant, priority,
               importance_score, urgency_score, done,
-              created_at, completed_at, due_at
+              created_at, completed_at, due_at, recurrence
        FROM tasks WHERE id = ? AND deleted_at IS NULL`,
     ).get(Number(id));
     return row ? rowToTask(row) : null;
@@ -462,7 +561,7 @@ export class AgentTaskDb {
         .prepare(
           `SELECT id, title, description, quadrant, priority,
                   importance_score, urgency_score, done,
-                  created_at, completed_at, due_at
+                  created_at, completed_at, due_at, recurrence
            FROM tasks
            WHERE deleted_at IS NULL AND id IN (${placeholders})`,
         )
@@ -489,8 +588,8 @@ export class AgentTaskDb {
     const info = this.stmt(
       `INSERT INTO tasks
          (title, description, quadrant, priority, importance_score, urgency_score,
-          done, created_at, uid, updated_at, updated_by, due_at)
-       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+          done, created_at, uid, updated_at, updated_by, due_at, recurrence)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
     ).run(
       input.title,
       input.description,
@@ -503,6 +602,7 @@ export class AgentTaskDb {
       now,
       device,
       input.due_at,
+      input.recurrence,
     );
     return {
       id: Number(info.lastInsertRowid),
@@ -520,8 +620,8 @@ export class AgentTaskDb {
     const insert = this.stmt(
       `INSERT INTO tasks
          (title, description, quadrant, priority, importance_score, urgency_score,
-          done, created_at, uid, updated_at, updated_by, due_at)
-       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+          done, created_at, uid, updated_at, updated_by, due_at, recurrence)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
     );
     const created = [];
     this.conn.exec("BEGIN");
@@ -541,6 +641,7 @@ export class AgentTaskDb {
           now,
           device,
           input.due_at,
+          input.recurrence,
         );
         created.push({
           id: Number(info.lastInsertRowid),
@@ -558,7 +659,7 @@ export class AgentTaskDb {
     }
   }
 
-  patchTask(id, patch) {
+  patchTaskWithNext(id, patch) {
     const existing = this.getTask(id);
     if (!existing) throw new Error("任务不存在或已被删除");
     const title = patch.title !== undefined ? String(patch.title).trim() : existing.title;
@@ -576,41 +677,133 @@ export class AgentTaskDb {
           ? null
           : Math.trunc(Number(patch.due_at))
         : existing.due_at;
+    const recurrence =
+      Object.prototype.hasOwnProperty.call(patch, "recurrence")
+        ? normalizeRecurrence(patch.recurrence)
+        : existing.recurrence;
 
     const now = this.nextStamp();
     const device = this.deviceId();
     this.stmt(
       `UPDATE tasks
-       SET title = ?, description = ?, quadrant = ?, priority = ?, due_at = ?,
+       SET title = ?, description = ?, quadrant = ?, priority = ?, due_at = ?, recurrence = ?,
            updated_at = ?, updated_by = ?
        WHERE id = ? AND deleted_at IS NULL`,
-    ).run(title, description, quadrant, priority, dueAt, now, device, Number(id));
+    ).run(title, description, quadrant, priority, dueAt, recurrence, now, device, Number(id));
 
+    let nextTask = null;
     if (typeof patch.done === "boolean") {
-      this.setDone(id, patch.done);
+      const res = this.setDoneWithNext(id, patch.done);
+      nextTask = res.next_task;
     }
-    return this.getTask(id);
+    return { task: this.getTask(id), next_task: nextTask };
+  }
+
+  patchTask(id, patch) {
+    return this.patchTaskWithNext(id, patch).task;
+  }
+
+  toggleDoneWithNext(id) {
+    const task = this.getTask(id);
+    if (!task) throw new Error("任务不存在或已被删除");
+    return this.setDoneWithNext(id, !task.done);
   }
 
   toggleDone(id) {
-    const task = this.getTask(id);
-    if (!task) throw new Error("任务不存在或已被删除");
-    return this.setDone(id, !task.done);
+    return this.toggleDoneWithNext(id).task;
+  }
+
+  setDoneWithNext(id, done) {
+    const targetDone = Boolean(done);
+    const numId = Number(id);
+    const device = this.deviceId();
+
+    this.conn.exec("BEGIN");
+    try {
+      const row = this.stmt(
+        `SELECT id, uid, title, description, quadrant, priority,
+                importance_score, urgency_score, done, created_at,
+                completed_at, due_at, recurrence
+         FROM tasks WHERE id = ? AND deleted_at IS NULL`,
+      ).get(numId);
+      if (!row) throw new Error("任务不存在或已被删除");
+      const wasDone = Number(row.done) !== 0;
+      if (wasDone === targetDone) {
+        this.conn.exec("COMMIT");
+        return { task: rowToTask(row), next_task: null };
+      }
+
+      const now = this.nextStamp();
+      const completedAt = targetDone ? now : null;
+      this.stmt(
+        `UPDATE tasks
+         SET done = ?, completed_at = ?, updated_at = ?, updated_by = ?
+         WHERE id = ? AND deleted_at IS NULL`,
+      ).run(targetDone ? 1 : 0, completedAt, now, device, numId);
+
+      let nextTask = null;
+      if (targetDone && row.recurrence) {
+        let normRec = null;
+        try {
+          normRec = normalizeRecurrence(row.recurrence);
+        } catch {
+          normRec = null;
+        }
+        if (normRec) {
+          const nextDue = nextRecurrenceDueAt(row.due_at, normRec, now);
+          if (nextDue !== null) {
+            const childUid = deterministicRecurrenceUid(row.uid, nextDue);
+            const exists = this.stmt("SELECT 1 AS hit FROM tasks WHERE uid = ? LIMIT 1").get(childUid);
+            if (!exists) {
+              const nextNow = this.nextStamp();
+              const info = this.stmt(
+                `INSERT INTO tasks
+                   (title, description, quadrant, priority, importance_score, urgency_score,
+                    done, created_at, uid, updated_at, updated_by, due_at, recurrence)
+                 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+              ).run(
+                row.title,
+                row.description ?? "",
+                Number(row.quadrant),
+                Number(row.priority),
+                Number(row.importance_score),
+                Number(row.urgency_score),
+                nextNow,
+                childUid,
+                nextNow,
+                device,
+                nextDue,
+                normRec,
+              );
+              nextTask = {
+                id: Number(info.lastInsertRowid),
+                title: String(row.title),
+                description: String(row.description ?? ""),
+                quadrant: Number(row.quadrant),
+                priority: Number(row.priority),
+                importance_score: Number(row.importance_score),
+                urgency_score: Number(row.urgency_score),
+                done: false,
+                created_at: nextNow,
+                completed_at: null,
+                due_at: nextDue,
+                recurrence: normRec,
+              };
+            }
+          }
+        }
+      }
+
+      this.conn.exec("COMMIT");
+      return { task: this.getTask(numId), next_task: nextTask };
+    } catch (err) {
+      this.conn.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   setDone(id, done) {
-    const existing = this.getTask(id);
-    if (!existing) throw new Error("任务不存在或已被删除");
-    if (existing.done === done) return existing;
-    const now = this.nextStamp();
-    const device = this.deviceId();
-    const completedAt = done ? now : null;
-    this.stmt(
-      `UPDATE tasks
-       SET done = ?, completed_at = ?, updated_at = ?, updated_by = ?
-       WHERE id = ? AND deleted_at IS NULL`,
-    ).run(done ? 1 : 0, completedAt, now, device, Number(id));
-    return this.getTask(id);
+    return this.setDoneWithNext(id, done).task;
   }
 
   deleteTask(id) {
@@ -667,6 +860,7 @@ export class AgentTaskDb {
             ? { priority: proposal.priority }
             : {}),
           ...(proposal.due_at !== undefined ? { due_at: proposal.due_at } : {}),
+          ...(proposal.recurrence !== undefined ? { recurrence: proposal.recurrence } : {}),
           ...(typeof proposal.done === "boolean" ? { done: proposal.done } : {}),
         };
         return this.patchTask(id, patch);
@@ -777,7 +971,7 @@ export class AgentTaskDb {
       const rows = this.stmt(
         `SELECT id, title, description, quadrant, priority,
                 importance_score, urgency_score, done,
-                created_at, completed_at, due_at
+                created_at, completed_at, due_at, recurrence
          FROM tasks
          WHERE deleted_at IS NULL
          ORDER BY done ASC, priority DESC, id ASC`,
@@ -801,7 +995,7 @@ export class AgentTaskDb {
       const rows = this.stmt(
         `SELECT id, title, description, quadrant, priority,
                 importance_score, urgency_score, done,
-                created_at, completed_at, due_at
+                created_at, completed_at, due_at, recurrence
          FROM tasks
          WHERE deleted_at IS NULL AND done = 0
          ORDER BY done ASC, priority DESC, id ASC`,

@@ -6,10 +6,9 @@ import {
   isUnscored,
   quadrantFromScores,
   scoresForQuadrant,
-  type AiConfig, type Task, type TaskInput, type TaskUpdate,
- type ClassificationResult, type StatsSummary, type Settings,
-  type Quadrant, type WebdavConfig, type WebdavInfo, type SyncResult, type LearningStats,
-  type TailscaleStatus, type PeerSyncStatus,
+  type Task, type TaskInput, type TaskUpdate,
+  type ClassificationResult, type StatsSummary, type Settings,
+  type Quadrant,
 } from "../types";
 import { compareTasks, type TaskMove } from "../ordering";
 import { useToast } from "./useToast";
@@ -97,22 +96,6 @@ async function loadSettings() {
   settings.value = await invoke<Settings>("get_settings");
 }
 
-async function saveApiKey(key: string) {
-  await invoke("set_api_key", { key });
-  await loadSettings();
-}
-
-async function saveAiConfig(config: AiConfig) {
-  await invoke("save_ai_config", { config });
-  await loadSettings();
-}
-
-/** 是否让 AI 配置（含 API Key）跟着 WebDAV / 多端同步一起走。 */
-async function setSyncAiKey(enabled: boolean) {
-  await invoke("set_sync_ai_key", { enabled });
-  await loadSettings();
-}
-
 async function classifyTask(description: string): Promise<ClassificationResult> {
   return await invoke<ClassificationResult>("classify_task", { description });
 }
@@ -132,7 +115,11 @@ async function toggleTaskDone(id: number) {
   task.done = !task.done;
   task.completed_at = task.done ? Date.now() : null;
   try {
-    await writeTasks("toggle_task_done", { id });
+    const nextTask = await writeTasks<Task | null | undefined>("toggle_task_done", { id });
+    if (nextTask && !taskIndex.value.has(nextTask.id)) {
+      tasks.value = [...tasks.value, nextTask];
+      toast.show(`已生成下一次「${shortTitle(nextTask.title)}」`);
+    }
   } catch (err) {
     task.done = prevDone;
     task.completed_at = prevCompleted;
@@ -228,6 +215,7 @@ async function updateTask(input: TaskUpdate) {
     quadrant: task.quadrant,
     priority: task.priority,
     due_at: task.due_at,
+    recurrence: task.recurrence ?? null,
   };
   Object.assign(task, { ...input, title: input.title.trim() });
   try {
@@ -242,10 +230,6 @@ async function updateTask(input: TaskUpdate) {
 // Remote sync refreshes are deferred while a card is being dragged,
 // otherwise a reload could swap the list out from under the pointer.
 const holdRemoteRefresh = refresh.pause;
-
-async function getLearningStats(): Promise<LearningStats> {
-  return await invoke<LearningStats>("get_learning_stats");
-}
 
 async function clearDone() {
   if (!tasks.value.some((t) => t.done)) {
@@ -270,11 +254,6 @@ async function getStats(): Promise<StatsSummary> {
   return await invoke<StatsSummary>("get_stats");
 }
 
-async function setTheme(theme: string) {
-  await invoke("set_theme", { theme });
-  applyTheme(theme);
-}
-
 function applyTheme(theme: string) {
   document.documentElement.setAttribute("data-theme", theme);
   // main.ts reads this before mounting, so dark-theme users don't see a light flash on start.
@@ -285,74 +264,10 @@ function applyTheme(theme: string) {
   }
 }
 
-async function exportData(): Promise<string> {
-  return await invoke<string>("export_data");
-}
-
-/** Native save dialog; resolves to the saved path, or null if cancelled. */
-async function exportToFile(): Promise<string | null> {
-  return await invoke<string | null>("export_to_file");
-}
-
 async function importData(json: string): Promise<number> {
   const count = await writeTasks<number>("import_data", { json });
   await reloadTasksFully();
   return count;
-}
-
-async function saveWebdav(config: WebdavConfig) {
-  await invoke("save_webdav", { config });
-  await loadSettings();
-}
-
-async function getWebdavConfig(): Promise<WebdavInfo> {
-  return await invoke<WebdavInfo>("get_webdav_config");
-}
-
-async function syncToWebdav(): Promise<SyncResult> {
-  const result = await invoke<SyncResult>("sync_to_webdav");
-  // 同步可能带回 AI 配置（含 Key），所以设置也要重读
-  await Promise.all([reloadTasksFully(), loadSettings()]);
-  return result;
-}
-
-async function restoreFromWebdav(): Promise<SyncResult> {
-  const result = await invoke<SyncResult>("restore_from_webdav");
-  await Promise.all([reloadTasksFully(), loadSettings()]);
-  return result;
-}
-
-async function getTailscaleStatus(): Promise<TailscaleStatus> {
-  return await invoke<TailscaleStatus>("tailscale_status");
-}
-
-async function getPeerSyncStatus(): Promise<PeerSyncStatus> {
-  return await invoke<PeerSyncStatus>("peer_sync_status");
-}
-
-async function savePeerSyncConfig(secret: string, port: number) {
-  await invoke("save_peer_sync", { config: { secret, port } });
-}
-
-/** Read the saved shared secret back; the settings page asks for it on demand only. */
-async function revealSyncSecret(): Promise<string> {
-  return await invoke<string>("reveal_sync_secret");
-}
-
-async function setPeerSyncListening(enabled: boolean): Promise<string> {
-  return await invoke<string>("set_peer_sync_listening", { enabled });
-}
-
-async function syncWithPeer(ip: string): Promise<SyncResult> {
-  const result = await invoke<SyncResult>("sync_with_peer", { ip });
-  await Promise.all([reloadTasksFully(), loadSettings()]);
-  return result;
-}
-
-async function syncAllPeers(): Promise<SyncResult> {
-  const result = await invoke<SyncResult>("sync_all_peers");
-  await Promise.all([reloadTasksFully(), loadSettings()]);
-  return result;
 }
 
 function sameListRef(a: Task[] | undefined, b: Task[]): boolean {
@@ -384,10 +299,8 @@ export function useTasks() {
     loading,
     settings,
     loadTasks,
+    reloadTasksFully,
     loadSettings,
-    saveApiKey,
-    saveAiConfig,
-    setSyncAiKey,
     classifyTask,
     createTask,
     updateTask,
@@ -397,25 +310,10 @@ export function useTasks() {
     reorderTasks,
     holdRemoteRefresh,
     recordQuadrantCorrection,
-    getLearningStats,
     clearDone,
     getStats,
-    setTheme,
     applyTheme,
-    exportData,
-    exportToFile,
     importData,
-    saveWebdav,
-    getWebdavConfig,
-    syncToWebdav,
-    restoreFromWebdav,
-    getTailscaleStatus,
-    getPeerSyncStatus,
-    savePeerSyncConfig,
-    revealSyncSecret,
-    setPeerSyncListening,
-    syncWithPeer,
-    syncAllPeers,
     tasksByQuadrant,
   };
 }

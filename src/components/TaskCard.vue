@@ -21,6 +21,11 @@ function onDblClick(e: MouseEvent) {
 }
 
 const meta = computed(() => QUADRANT_META[props.task.quadrant]);
+const REC_LABELS: Record<string, string> = { daily: "每天", weekly: "每周", monthly: "每月" };
+const recText = computed(() => {
+  const r = props.task.recurrence;
+  return !r ? "" : REC_LABELS[r] ?? (r.startsWith("every:") ? `每${r.slice(6)}天` : "");
+});
 const dueTitle = computed(() =>
   props.task.due_at == null ? "" : dateTimeFmt.format(props.task.due_at),
 );
@@ -140,6 +145,7 @@ function onKeyDown(e: KeyboardEvent) {
           <span class="dot"></span>{{ meta.name }}
         </span>
         <span v-if="due" class="due" :class="due.state" :title="dueTitle">⏰ {{ due.label }}</span>
+        <span v-if="recText" class="rec" :title="`重复：${recText}`">↻ {{ recText }}</span>
         <button
           v-if="due?.target"
           class="due-move"
@@ -255,6 +261,7 @@ function onKeyDown(e: KeyboardEvent) {
 .tag .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--q-color); }
 .score { font-size: 11px; color: var(--text-muted); margin-left: auto; }
 .due { font-size: 11px; color: var(--text-muted); margin-left: 8px; white-space: nowrap; }
+.rec { font-size: 11px; color: var(--text-muted); margin-left: 6px; white-space: nowrap; }
 .due.soon { color: var(--warning); font-weight: 600; }
 .due.overdue { color: var(--danger); font-weight: 600; }
 .due-move {

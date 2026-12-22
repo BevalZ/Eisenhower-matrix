@@ -4,7 +4,7 @@ import type { Task } from "./types";
 export const TASK_FIELDS = Object.keys({
   id: true, title: true, description: true, quadrant: true, priority: true,
   importance_score: true, urgency_score: true, done: true, created_at: true,
-  completed_at: true, due_at: true,
+  completed_at: true, due_at: true, recurrence: true,
 } satisfies Record<keyof Task, true>) as (keyof Task)[];
 
 /** True when any field of `next` differs from `current`; keeps object identity cheap to check. */

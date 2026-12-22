@@ -61,7 +61,7 @@ async fn create_task(input: TaskInput, state: tauri::State<'_, AppState>) -> Res
 }
 
 #[tauri::command]
-async fn toggle_task_done(id: i64, state: tauri::State<'_, AppState>) -> Result<(), String> {
+async fn toggle_task_done(id: i64, state: tauri::State<'_, AppState>) -> Result<Option<Task>, String> {
     run_db(state, move |db| db.toggle_done(id)).await
 }
 
@@ -121,7 +121,20 @@ fn read_settings(db: &Db) -> Result<Settings, String> {
         anthropic_key_configured: view.anthropic_key_configured,
         secrets_stored_in_plaintext: secrets::stored_in_plaintext_from_map(&map),
         sync_ai_key: map.get("sync_ai_key").map(String::as_str) != Some("0"),
+        daily_triage_prompt: map.get("daily_triage_prompt").map(String::as_str) != Some("0"),
     })
+}
+
+/// 是否在每日首次打开应用时轻提示「今日聚焦（Daily Triage）」。
+#[tauri::command]
+async fn set_daily_triage_prompt(
+    enabled: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    run_db(state, move |db| {
+        db.set_setting("daily_triage_prompt", if enabled { "1" } else { "0" })
+    })
+    .await
 }
 
 /// 是否把 AI 配置（含 API Key）一起同步到 WebDAV / 对端。
@@ -872,36 +885,135 @@ fn webdav_credentials(state: &AppState) -> Result<(String, String, String), Stri
 #[tauri::command]
 async fn sync_to_webdav(state: tauri::State<'_, AppState>) -> Result<SyncResult, String> {
     let (url, username, password) = webdav_credentials(&state)?;
-    // Download → merge by uid (last write wins) → upload the merged result, so two
-    // devices sharing one WebDAV file don't overwrite each other.
-    let remote = webdav::download(&url, &username, &password).await?;
-    let (incoming, schema, remote_ai) = db::parse_webdav_payload(remote.as_deref())?;
-    let applied = state.db.merge_remote(&incoming, schema)?;
-    // AI 配置（含可选密钥）也一起合并：对端更晚保存的配置会覆盖本机。
-    let ai_changed = match remote_ai.as_ref() {
-        Some(ai) => secrets::apply_remote_ai(&state.db, ai)?,
-        None => false,
-    };
-    let tasks = state.db.sync_snapshot()?;
-    let uploaded = tasks.iter().filter(|t| t.deleted_at.is_none()).count();
-    let envelope = SyncEnvelope {
-        device_id: state.db.device_id()?,
-        tasks,
-        schema: SYNC_SCHEMA,
-        ai: Some(secrets::ai_sync_snapshot(&state.db)?),
-    };
-    let body = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
-    webdav::upload(&url, &username, &password, body).await?;
-    let ai_note = if ai_changed { "，并更新了 AI 配置" } else { "" };
-    Ok(SyncResult {
-        success: true,
-        message: if remote.is_none() {
-            format!("WebDAV 上还没有数据，已上传 {uploaded} 个任务")
+    let last_etag = state.db.get_setting("webdav_last_etag")?;
+    let last_wm = state
+        .db
+        .get_setting("webdav_last_watermark")?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let last_ai_at = state
+        .db
+        .get_setting("webdav_last_ai_saved_at")?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+
+    let local_wm_before = state.db.sync_watermark()?;
+    let local_ai_before = secrets::ai_sync_snapshot(&state.db)?;
+    let has_local_changes =
+        last_wm == 0 || local_wm_before > last_wm || local_ai_before.saved_at > last_ai_at;
+
+    // If nothing changed locally and we have a cached ETag, probe with If-None-Match first.
+    let mut attempt = 0u8;
+    loop {
+        let probe_etag = if attempt == 0 && !has_local_changes {
+            last_etag.as_deref()
         } else {
-            format!("同步完成：本机更新了 {applied} 条{ai_note}，上传了 {uploaded} 个任务")
-        },
-        task_count: applied,
-    })
+            None
+        };
+        let download = webdav::download_with_etag(&url, &username, &password, probe_etag).await?;
+        let (remote_body, remote_etag) = match download {
+            webdav::WebdavDownload::NotModified => {
+                return Ok(SyncResult {
+                    success: true,
+                    message: "WebDAV 已是最新，无需传输".into(),
+                    task_count: 0,
+                });
+            }
+            webdav::WebdavDownload::NotFound => (None, None),
+            webdav::WebdavDownload::Found { body, etag } => (Some(body), etag),
+        };
+
+        let (incoming, schema, remote_ai) = db::parse_webdav_payload(remote_body.as_deref())?;
+        let applied = state.db.merge_remote(&incoming, schema)?;
+        // AI 配置（含可选密钥）也一起合并：对端更晚保存的配置会覆盖本机。
+        let ai_changed = match remote_ai.as_ref() {
+            Some(ai) => secrets::apply_remote_ai(&state.db, ai)?,
+            None => false,
+        };
+
+        let after_wm = state.db.sync_watermark()?;
+        let after_ai = secrets::ai_sync_snapshot(&state.db)?;
+        let remote_ai_at = remote_ai.as_ref().map(|a| a.saved_at).unwrap_or(0);
+        let remote_missing = remote_body.is_none();
+        let needs_upload = remote_missing
+            || has_local_changes
+            || schema < SYNC_SCHEMA
+            || after_ai.saved_at > remote_ai_at;
+
+        if !needs_upload {
+            let mut pairs: Vec<(&str, String)> = vec![
+                ("webdav_last_watermark", after_wm.to_string()),
+                ("webdav_last_ai_saved_at", after_ai.saved_at.to_string()),
+            ];
+            if let Some(tag) = remote_etag {
+                pairs.push(("webdav_last_etag", tag));
+            }
+            let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let _ = state.db.set_settings_batch(&refs);
+            let ai_note = if ai_changed { "，并更新了 AI 配置" } else { "" };
+            return Ok(SyncResult {
+                success: true,
+                message: if applied == 0 && !ai_changed {
+                    "WebDAV 已是最新，无需上传".into()
+                } else {
+                    format!("同步完成：本机更新了 {applied} 条{ai_note}（远端无需重写）")
+                },
+                task_count: applied,
+            });
+        }
+
+        let tasks = state.db.sync_snapshot()?;
+        let uploaded = tasks.iter().filter(|t| t.deleted_at.is_none()).count();
+        let envelope = SyncEnvelope {
+            device_id: state.db.device_id()?,
+            tasks,
+            schema: SYNC_SCHEMA,
+            ai: Some(after_ai.clone()),
+            watermark: after_wm,
+            since: None,
+            full: true,
+            delta_supported: true,
+        };
+        let body = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
+        // Conditional PUT when the server returned an ETag; retry once on 412 conflict.
+        let if_match = if attempt == 0 {
+            remote_etag.as_deref()
+        } else {
+            None
+        };
+        match webdav::upload_with_etag(&url, &username, &password, body, if_match).await? {
+            webdav::WebdavUpload::PreconditionFailed if attempt == 0 => {
+                attempt += 1;
+                continue;
+            }
+            webdav::WebdavUpload::PreconditionFailed => {
+                return Err("WebDAV 文件在同步期间被其他设备修改，请重试".into());
+            }
+            webdav::WebdavUpload::Uploaded { etag: new_etag } => {
+                let mut pairs: Vec<(&str, String)> = vec![
+                    ("webdav_last_watermark", after_wm.to_string()),
+                    ("webdav_last_ai_saved_at", after_ai.saved_at.to_string()),
+                ];
+                if let Some(tag) = new_etag {
+                    pairs.push(("webdav_last_etag", tag));
+                } else {
+                    let _ = state.db.delete_setting("webdav_last_etag");
+                }
+                let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let _ = state.db.set_settings_batch(&refs);
+                let ai_note = if ai_changed { "，并更新了 AI 配置" } else { "" };
+                return Ok(SyncResult {
+                    success: true,
+                    message: if remote_missing {
+                        format!("WebDAV 上还没有数据，已上传 {uploaded} 个任务")
+                    } else {
+                        format!("同步完成：本机更新了 {applied} 条{ai_note}，上传了 {uploaded} 个任务")
+                    },
+                    task_count: applied,
+                });
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -1004,11 +1116,13 @@ async fn sync_all_peers(state: tauri::State<'_, AppState>) -> Result<SyncResult,
     if peers.is_empty() {
         return Err("没有其他在线的 Tailscale 设备".into());
     }
+    let port = state.db.sync_port()?;
+    let results = sync::sync_peers_parallel(Arc::clone(&state.db), peers, port).await?;
     let mut lines = Vec::new();
     let mut total = 0usize;
     let mut failures = 0usize;
-    for peer in peers {
-        match sync_one(&state, &peer.ip, &status).await {
+    for (peer, outcome) in results {
+        match outcome {
             Ok(count) => {
                 total += count;
                 lines.push(format!("{}：本机更新 {} 条", peer.hostname, count));
@@ -1163,6 +1277,7 @@ pub fn run() {
             set_api_key,
             save_ai_config,
             set_sync_ai_key,
+            set_daily_triage_prompt,
             set_theme,
             save_webdav,
             get_webdav_config,

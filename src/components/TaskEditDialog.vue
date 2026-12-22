@@ -2,18 +2,26 @@
 import { onMounted, reactive, ref } from "vue";
 import { QUADRANT_META, type Quadrant, type Task } from "../types";
 import { fromLocalInput, toLocalInput } from "../due";
+import {
+  RECURRENCE_OPTIONS,
+  buildRecurrenceValue,
+  parseRecurrenceState,
+} from "../recurrence";
 import { useTasks } from "../composables/useTasks";
 
 const props = defineProps<{ task: Task }>();
 const emit = defineEmits<{ close: [] }>();
 const { updateTask } = useTasks();
 
+const recInit = parseRecurrenceState(props.task.recurrence);
 const form = reactive({
   title: props.task.title,
   description: props.task.description,
   quadrant: props.task.quadrant as Quadrant,
   priority: Math.round(props.task.priority * 10) / 10,
   due: toLocalInput(props.task.due_at),
+  recPreset: recInit.preset,
+  recDays: recInit.customDays,
 });
 const error = ref("");
 const saving = ref(false);
@@ -45,6 +53,7 @@ async function save() {
       quadrant: form.quadrant,
       priority,
       due_at: fromLocalInput(form.due),
+      recurrence: buildRecurrenceValue(form.recPreset, form.recDays),
     });
     emit("close");
   } catch (err) {
@@ -97,6 +106,26 @@ async function save() {
         <div class="due-row">
           <input v-model="form.due" type="datetime-local" />
           <button v-if="form.due" type="button" class="btn btn-ghost btn-sm" @click="form.due = ''">清除</button>
+        </div>
+      </label>
+      <label class="field">
+        <span>重复周期（完成后自动生成下一次实例）</span>
+        <div class="due-row">
+          <select v-model="form.recPreset">
+            <option v-for="opt in RECURRENCE_OPTIONS" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
+          </select>
+          <input
+            v-if="form.recPreset === 'custom'"
+            v-model.number="form.recDays"
+            type="number"
+            min="1"
+            max="365"
+            class="days-input"
+            aria-label="间隔天数"
+          />
+          <span v-if="form.recPreset === 'custom'" class="unit">天</span>
         </div>
       </label>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
@@ -159,6 +188,8 @@ legend { margin-bottom: 6px; }
 .pick-sub { font-size: 11px; color: var(--text-muted); }
 .error { font-size: 12px; color: var(--danger); }
 .due-row { display: flex; gap: 8px; align-items: center; }
+.days-input { width: 84px; }
+.unit { font-size: 12px; color: var(--text-secondary); }
 
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 </style>

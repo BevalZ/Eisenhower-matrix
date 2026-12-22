@@ -31,43 +31,99 @@ fn status_error(status: reqwest::StatusCode) -> String {
     format!("WebDAV 返回错误: {}{}", status, hint)
 }
 
-/// Upload a sync payload to the WebDAV server.
-pub async fn upload(url: &str, username: &str, password: &str, body: String) -> Result<(), String> {
+pub enum WebdavDownload {
+    NotFound,
+    NotModified,
+    Found { body: String, etag: Option<String> },
+}
+
+pub enum WebdavUpload {
+    Uploaded { etag: Option<String> },
+    PreconditionFailed,
+}
+
+fn extract_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Upload a sync payload with optional `If-Match` concurrency protection.
+/// Servers that don't support ETag simply get an unconditional PUT when `if_match` is `None`.
+pub async fn upload_with_etag(
+    url: &str,
+    username: &str,
+    password: &str,
+    body: String,
+    if_match: Option<&str>,
+) -> Result<WebdavUpload, String> {
     validate_url(url)?;
     let client = client()?;
-    let resp = client
+    let mut req = client
         .put(url.trim())
         .timeout(TIMEOUT)
         .basic_auth(username, Some(password))
-        .header("Content-Type", "application/json")
+        .header("Content-Type", "application/json");
+    if let Some(tag) = if_match.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(reqwest::header::IF_MATCH, tag);
+    }
+    let resp = req
         .body(body)
         .send()
         .await
         .map_err(|e| format!("WebDAV 连接失败: {}", e))?;
 
+    if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+        return Ok(WebdavUpload::PreconditionFailed);
+    }
     if !resp.status().is_success() {
         return Err(status_error(resp.status()));
     }
-    Ok(())
+    let etag = extract_etag(resp.headers());
+    Ok(WebdavUpload::Uploaded { etag })
 }
 
-/// Download the payload from the WebDAV server; `None` if the file doesn't exist yet.
-pub async fn download(url: &str, username: &str, password: &str) -> Result<Option<String>, String> {
+/// Download the payload from the WebDAV server with optional `If-None-Match` fast-path.
+pub async fn download_with_etag(
+    url: &str,
+    username: &str,
+    password: &str,
+    if_none_match: Option<&str>,
+) -> Result<WebdavDownload, String> {
     validate_url(url)?;
     let client = client()?;
-    let resp = client
+    let mut req = client
         .get(url.trim())
         .timeout(TIMEOUT)
-        .basic_auth(username, Some(password))
+        .basic_auth(username, Some(password));
+    if let Some(tag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("WebDAV 连接失败: {}", e))?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
+        return Ok(WebdavDownload::NotFound);
+    }
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(WebdavDownload::NotModified);
     }
     if !resp.status().is_success() {
         return Err(status_error(resp.status()));
     }
-    resp.text().await.map(Some).map_err(|e| e.to_string())
+    let etag = extract_etag(resp.headers());
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    Ok(WebdavDownload::Found { body, etag })
+}
+
+/// Download the payload from the WebDAV server; `None` if the file doesn't exist yet.
+pub async fn download(url: &str, username: &str, password: &str) -> Result<Option<String>, String> {
+    match download_with_etag(url, username, password, None).await? {
+        WebdavDownload::Found { body, .. } => Ok(Some(body)),
+        WebdavDownload::NotFound | WebdavDownload::NotModified => Ok(None),
+    }
 }

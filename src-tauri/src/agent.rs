@@ -108,6 +108,7 @@ pub fn normalize_create_input(raw: &AgentTaskCreate) -> TaskInput {
         importance_score: importance,
         urgency_score: urgency,
         due_at: raw.due_at,
+        recurrence: raw.recurrence.clone(),
     }
 }
 
@@ -653,6 +654,7 @@ fn apply_proposal(db: &Db, proposal: &AgentProposal) -> Result<Option<Task>, Str
                 importance_score: proposal.importance_score,
                 urgency_score: proposal.urgency_score,
                 due_at: proposal.due_at,
+                recurrence: proposal.recurrence.clone(),
             });
             let created = db.create_task(&input)?;
             Ok(Some(created))
@@ -677,6 +679,7 @@ fn apply_proposal(db: &Db, proposal: &AgentProposal) -> Result<Option<Task>, Str
             };
             let priority = proposal.priority.unwrap_or(existing.priority);
             let due_at = proposal.due_at.or(existing.due_at);
+            let recurrence = proposal.recurrence.clone().or(existing.recurrence);
             db.update_task(&TaskUpdate {
                 id,
                 title,
@@ -684,16 +687,17 @@ fn apply_proposal(db: &Db, proposal: &AgentProposal) -> Result<Option<Task>, Str
                 quadrant,
                 priority,
                 due_at,
+                recurrence,
             })?;
             if let Some(done) = proposal.done {
-                db.set_done(id, done)?;
+                let _ = db.set_done(id, done)?;
             }
             db.get_task(id)
         }
         "complete" => {
             let id = proposal.task_id.ok_or("缺少 task_id")?;
             let target_done = proposal.done.unwrap_or(true);
-            db.set_done(id, target_done)?;
+            let _ = db.set_done(id, target_done)?;
             db.get_task(id)
         }
         "delete" => {
@@ -1217,10 +1221,10 @@ async fn dispatch_dynamic_route(
         if let Some(id_str) = rest.strip_suffix("/toggle") {
             if method == "POST" {
                 let id = id_str.parse::<i64>().map_err(|_| err_400("无效的任务 id"))?;
-                db.toggle_done(id).map_err(err_400)?;
+                let next_task = db.toggle_done(id).map_err(err_400)?;
                 notify_tasks_changed();
                 let task = db.get_task(id).map_err(err_500)?;
-                return Ok(json!({ "ok": true, "task": task }));
+                return Ok(json!({ "ok": true, "task": task, "next_task": next_task }));
             }
         }
         if let Ok(id) = rest.parse::<i64>() {
@@ -1243,7 +1247,8 @@ async fn dispatch_dynamic_route(
                         || patch.description.is_some()
                         || patch.quadrant.is_some()
                         || patch.priority.is_some()
-                        || patch.due_at.is_some();
+                        || patch.due_at.is_some()
+                        || patch.recurrence.is_some();
                     if needs_update {
                         db.update_task(&TaskUpdate {
                             id,
@@ -1252,15 +1257,18 @@ async fn dispatch_dynamic_route(
                             quadrant: patch.quadrant.unwrap_or(existing.quadrant),
                             priority: patch.priority.unwrap_or(existing.priority),
                             due_at: patch.due_at.unwrap_or(existing.due_at),
+                            recurrence: patch.recurrence.unwrap_or(existing.recurrence),
                         })
                         .map_err(err_400)?;
                     }
-                    if let Some(done) = patch.done {
-                        db.set_done(id, done).map_err(err_400)?;
-                    }
+                    let next_task = if let Some(done) = patch.done {
+                        db.set_done(id, done).map_err(err_400)?
+                    } else {
+                        None
+                    };
                     notify_tasks_changed();
                     let updated = db.get_task(id).map_err(err_500)?;
-                    return Ok(json!({ "task": updated }));
+                    return Ok(json!({ "task": updated, "next_task": next_task }));
                 }
                 "DELETE" => {
                     db.delete_task(id).map_err(err_400)?;
@@ -1549,6 +1557,7 @@ mod tests {
             importance_score: Some(3.8),
             urgency_score: Some(3.6),
             due_at: None,
+            recurrence: None,
         });
         assert_eq!(input.quadrant, 1);
         assert!(input.priority > 80.0);
@@ -1591,6 +1600,7 @@ mod tests {
                         importance_score: None,
                         urgency_score: None,
                         due_at: None,
+                        recurrence: None,
                         done: None,
                         reason: "明天评审".into(),
                     }],
@@ -1619,6 +1629,7 @@ mod tests {
             importance_score: 3.5,
             urgency_score: 3.5,
             due_at: Some(past),
+            recurrence: None,
         })
         .unwrap();
         let agent = AgentControl::new(PathBuf::from("."));
@@ -1643,6 +1654,7 @@ mod tests {
                 created_at: 1,
                 completed_at: None,
                 due_at: None,
+                recurrence: None,
             },
             Task {
                 id: 2,
@@ -1656,6 +1668,7 @@ mod tests {
                 created_at: 2,
                 completed_at: Some(3),
                 due_at: None,
+                recurrence: None,
             },
         ];
 

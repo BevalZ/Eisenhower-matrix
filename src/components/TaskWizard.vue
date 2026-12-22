@@ -10,6 +10,7 @@ import {
   type ClassificationResult,
 } from "../types";
 import { fromLocalInput, quickDue, toLocalInput, dueLabel, parseDueText, type QuickDue } from "../due";
+import { RECURRENCE_OPTIONS, buildRecurrenceValue, type RecurrencePreset } from "../recurrence";
 import { errorText } from "../composables/useToast";
 import {
   IMPACT_CHOICES,
@@ -70,6 +71,8 @@ const aiClassified = ref(false);
 const manualQuadrant = ref<Quadrant>(1);
 const manualPriority = ref(50);
 const dueInput = ref("");
+const recPreset = ref<RecurrencePreset>("");
+const recDays = ref(3);
 
 const QUESTIONS: Partial<Record<Step, string>> = {
   impact: "做好这件事，影响有多大？",
@@ -244,6 +247,7 @@ async function save() {
       importance_score: ai?.importance_score ?? UNSCORED,
       urgency_score: ai?.urgency_score ?? UNSCORED,
       due_at: fromLocalInput(dueInput.value),
+      recurrence: buildRecurrenceValue(recPreset.value, recDays.value),
     });
   } catch (err) {
     pushMsg("ai", `保存失败：${err}`);
@@ -389,6 +393,24 @@ function submit() {
           <input type="range" min="0" max="100" step="1" v-model.number="manualPriority" />
           <label>截止时间</label>
           <input type="datetime-local" v-model="dueInput" />
+          <label>重复周期（可选）</label>
+          <div class="rec-row">
+            <select v-model="recPreset">
+              <option v-for="opt in RECURRENCE_OPTIONS" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+            </select>
+            <input
+              v-if="recPreset === 'custom'"
+              v-model.number="recDays"
+              type="number"
+              min="1"
+              max="365"
+              class="rec-days"
+              aria-label="间隔天数"
+            />
+            <span v-if="recPreset === 'custom'" class="rec-unit">天</span>
+          </div>
         </div>
 
         <div class="actions">
@@ -676,6 +698,18 @@ h3 {
 .adjust label {
   font-size: 12px;
   font-weight: 500;
+  color: var(--text-secondary);
+}
+.rec-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rec-days {
+  width: 84px;
+}
+.rec-unit {
+  font-size: 12px;
   color: var(--text-secondary);
 }
 .actions {

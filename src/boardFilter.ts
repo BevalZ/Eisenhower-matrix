@@ -1,0 +1,64 @@
+import type { Quadrant, Task } from "./types";
+
+export interface BoardFilter {
+  query: string;
+  onlyUndone: boolean;
+  dueTodayOrOverdue: boolean;
+  quadrant: Quadrant | null;
+}
+
+export function emptyBoardFilter(): BoardFilter {
+  return {
+    query: "",
+    onlyUndone: false,
+    dueTodayOrOverdue: false,
+    quadrant: null,
+  };
+}
+
+export function isBoardFilterActive(filter: BoardFilter): boolean {
+  return (
+    filter.query.trim().length > 0 ||
+    filter.onlyUndone ||
+    filter.dueTodayOrOverdue ||
+    filter.quadrant !== null
+  );
+}
+
+export function endOfLocalDay(nowMs: number): number {
+  const d = new Date(nowMs);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59, 999).getTime();
+}
+
+export function buildBoardFilterPredicate(
+  filter: BoardFilter,
+  nowMs = Date.now(),
+): ((task: Task) => boolean) | null {
+  if (!isBoardFilterActive(filter)) return null;
+  const terms = filter.query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const dayEnd = filter.dueTodayOrOverdue ? endOfLocalDay(nowMs) : 0;
+
+  return (task: Task) => {
+    if (filter.quadrant !== null && task.quadrant !== filter.quadrant) return false;
+    if (filter.onlyUndone && task.done) return false;
+    if (filter.dueTodayOrOverdue) {
+      if (task.done || task.due_at == null || task.due_at > dayEnd) return false;
+    }
+    if (terms.length > 0) {
+      const hay = `${task.title} ${task.description}`.toLowerCase();
+      for (const term of terms) {
+        if (!hay.includes(term)) return false;
+      }
+    }
+    return true;
+  };
+}
+
+export function matchesBoardFilter(task: Task, filter: BoardFilter, nowMs = Date.now()): boolean {
+  const pred = buildBoardFilterPredicate(filter, nowMs);
+  return pred ? pred(task) : true;
+}
