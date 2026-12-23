@@ -24,21 +24,23 @@ on:
 
 env:
   RELEASE_BODY: |
-    ## 本次更新（v3.9.0）
+    ## 本次更新（v3.10.0）
 
-    本次版本保持前端四象限零增重，专注升级 **Agent 数据供给、深度多维统计分析与 MCP / CLI 协同能力**（桌面端 Rust Bridge 与 Node Standalone 100% 对等）：
+    保持前端四象限零 UI 增重与主包体积零增长（`main` JS 维持 `142,857 B`），继续深化 **无感标签聚合、隐式拖延行为追踪、原子批量写操作与高信噪比 Digest 简报**（桌面端 Rust Bridge 与 Node Standalone 100% 对等）：
 
-    - **深度多维效率统计（`GET /v1/analytics` / MCP `eisenhower_get_analytics` / CLI `analytics`）**：
-      - 支持自定义统计窗口（`days=1..365`，默认 30 天）与积压判定阈值（`stale_days`，默认 7 天）
-      - 一次返回新增/完成/净积压变化及上一周期环比、完整逐日新增与完成序列（`daily_series`）、周期耗时均值/中位数及各象限平均耗时、按时完成率（`on_time_rate`）、当前与最长连续完成天数（`streak`）、周一至周日高产分布（`weekday_completed`）、周期性任务活跃/完成数、长期积压任务 Top 20（`stale_tasks`）与回收站计数
-    - **用户分类学习画像全面开放（`GET /v1/learning` / MCP `eisenhower_get_learning_stats` / CLI `learning`）**：
-      - 完整暴露历史纠偏次数、AI 命中率、重要性/紧急性偏差及最近 10 条纠偏明细，并在 `GET /v1/context` 中内嵌精简 `learning` 摘要，让 Agent 自动贴合你的个人优先级标准
-    - **多维任务切片查询与排序（`GET /v1/tasks` / MCP `eisenhower_list_tasks` / CLI `list`）**：
-      - 新增 `has_due`、`recurring`、`due_within_hours`、`due_after` / `due_before`、`created_after` / `created_before`、`completed_after` / `completed_before`（按完成区间复盘时自动查已完成项）、`deleted_only` / `include_deleted` 以及排序 `sort`（`priority` / `due_asc` / `created_desc` / `created_asc` / `completed_desc`）
-    - **回收站查询与一键恢复（`POST /v1/tasks/restore` / MCP `eisenhower_restore_tasks` / CLI `restore`）**：
-      - Agent 可查看软删除回收站并在误删时批量恢复任务，桌面端即时同步刷新
-    - **更丰富的 MCP Resources、Prompts 与 Skill 协同**：
-      - 新增 `eisenhower://analytics`、`eisenhower://triage`、`eisenhower://learning` 三个只读资源与 `analytics-review`（效率复盘）、`stale-cleanup`（积压断舍离）两个内置 Prompt，并全面更新 `agent/skill/SKILL.md`
+    - **零 Schema 破坏的 `#标签` 无感提取与项目/主题统计**：
+      - 自动从任务标题与描述中提取 `#项目`、`#支付` 等标签（自动过滤 `#q1`–`#q4`、纯数字 `#123` 与 URL `#fragment`），保持导出与跨设备同步协议完全向后兼容
+      - Agent 创建/更新/批量写入均支持结构化 `tags: string[]`（自动将缺失的 `#标签` 追加至标题，与桌面端搜索无感统一）
+      - `GET /v1/tasks`、MCP `eisenhower_list_tasks` 与 CLI `list` 支持 `--tag` / `--tags` 精准筛选；`GET /v1/analytics` 新增 `by_tag`（Top 30 标签的待办/逾期/新增/完成/平均周期耗时）
+    - **隐式行为轨迹追踪与拖延诊断（`task_events`）**：
+      - 本地 SQLite 自动记录截止时间顺延（`due_postponed`）、跨象限移动（`quadrant_moved`）与完成后重启（`reopened`），保留 180 天并自动滚动清理
+      - `GET /v1/analytics` 新增 `postpone_events_in_window`、`q2_to_q1_escalations_in_window`、`reopen_events_in_window` 以及按拖延权重排序的 `procrastination_tasks` Top 15
+      - 新增单任务轨迹查询 `GET /v1/tasks/:id/events` / MCP `eisenhower_get_task_history` / CLI `history <id>`
+    - **原子批量混合写操作（`POST /v1/tasks/batch` / MCP `eisenhower_batch_mutate` / CLI `batch`）**：
+      - 单次 SQLite 事务内最多执行 100 条混合指令（`create` / `update` / `move` / `complete` / `delete` / `restore`），任一校验失败整批自动回滚，支持周期任务完成自动衍生下期任务与行为轨迹记录
+    - **Token 友好的浓缩晨报/周报 Digest（`GET /v1/digest` / MCP `eisenhower_get_digest` / CLI `digest`）**：
+      - 一次调用返回核心指标（`summary`）、焦点任务 Top 5（`focus_top`）、周期完成亮点 Top 15（`completed_highlights`）、风险雷达（`risk_watch`：积压/拖延/待升级）、热门标签 Top 8（`top_tags`）与学习画像（`learning`），大幅节省定时自动化与多轮对话的上下文开销
+      - 新增 MCP 资源 `eisenhower://digest/daily`、`eisenhower://digest/weekly` 与内置 Prompt `weekly-digest`
 
     数据结构与同步协议完全向后兼容，可从 3.x 任意版本平滑升级。
 

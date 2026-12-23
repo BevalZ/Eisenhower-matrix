@@ -70,6 +70,8 @@ const TOOLS = [
           description: "排序方式：priority(默认)/due_asc(按截止时间升序)/created_desc(最新创建)/created_asc(最早创建)/completed_desc(最近完成)",
         },
         q: { type: "string", description: "标题/描述关键词搜索" },
+        tag: { type: "string", description: "按单个 #标签 过滤（如 支付 或 #支付，大小写不敏感）" },
+        tags: { type: "array", items: { type: "string" }, description: "按多个 #标签 过滤（命中任一即返回）" },
         ids: { type: "array", items: { type: "integer" }, description: "按任务 ID 过滤" },
         limit: { type: "integer", description: "最多返回条数" },
       },
@@ -101,6 +103,11 @@ const TOOLS = [
                 type: ["string", "null"],
                 description: "可选重复周期：daily / weekly / monthly / every:N（1-365天），完成后自动生成下一次实例",
               },
+              tags: {
+                type: "array",
+                items: { type: "string" },
+                description: "可选 #标签 列表（如 [\"支付\", \"核心\"]），若标题/描述中尚未包含会自动以 #tag 追加到标题末尾",
+              },
             },
           },
         },
@@ -125,6 +132,11 @@ const TOOLS = [
           description: "重复周期：daily / weekly / monthly / every:N，传 null 清除重复",
         },
         done: { type: "boolean", description: "设置完成或未完成" },
+        tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选补充 #标签 列表，若标题/描述中尚未包含会自动以 #tag 追加到标题末尾",
+        },
       },
     },
   },
@@ -169,7 +181,7 @@ const TOOLS = [
   {
     name: "eisenhower_get_analytics",
     description:
-      "获取深度多维度统计分析：支持自定义时间窗口（默认 30 天）的新增/完成/净积压变化与上一周期环比、逐日新增与完成时间序列、总周期耗时均值/中位数及各象限平均耗时、按时完成率、当前与历史最长连续完成天数（streak）、按星期分布（周一到周日）、周期性任务活跃/完成数、长期积压（stale）任务 Top 20 及回收站数量。做周报、月报、效率诊断或清理积压时优先调用。",
+      "获取深度多维度统计分析：支持自定义时间窗口（默认 30 天）的新增/完成/净积压变化与上一周期环比、逐日新增与完成时间序列、总周期耗时均值/中位数及各象限平均耗时、按 #标签/项目维度分布（by_tag）、按时完成率、当前与历史最长连续完成天数（streak）、按星期分布（周一到周日）、周期性任务活跃/完成数、行为轨迹洞察（窗口内延期次数、Q2→Q1 救火升级次数、返工重开次数与拖延黑洞任务 procrastination_tasks）、长期积压（stale）任务 Top 20 及回收站数量。做周报、月报、效率诊断或清理积压时优先调用。",
     inputSchema: {
       type: "object",
       properties: {
@@ -184,6 +196,77 @@ const TOOLS = [
           minimum: 1,
           maximum: 365,
           description: "判定为长期积压未动任务的天数阈值，默认 7",
+        },
+      },
+    },
+  },
+  {
+    name: "eisenhower_get_digest",
+    description:
+      "获取高浓缩、省 Token 的日报或周报摘要（单次调用合并关键指标、环比、Top 5 焦点、已完成战果、积压与拖延风险预警、Top 8 #标签分布和学习画像），适合早晚报、周报生成或定时自动汇总。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        period: {
+          type: "string",
+          enum: ["daily", "weekly"],
+          description: "摘要周期：daily（默认，1天）或 weekly（7天）",
+        },
+        days: {
+          type: "integer",
+          minimum: 1,
+          maximum: 365,
+          description: "可选自定义统计窗口天数，覆盖 period 默认天数",
+        },
+      },
+    },
+  },
+  {
+    name: "eisenhower_get_task_history",
+    description:
+      "查询单个任务的隐形行为轨迹（截止日期延期 due_postponed、跨象限迁移 quadrant_moved、完成返工重开 reopened），用于诊断反复拖延或救火原因。",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "integer", description: "任务 ID" },
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "最多返回条数，默认 50" },
+      },
+    },
+  },
+  {
+    name: "eisenhower_batch_mutate",
+    description:
+      "在单个原子事务中批量执行最多 100 条混合操作（create / update / move / complete / delete / restore）。任意一条校验失败则整批回滚，大幅减少多轮工具调用并保证一致性。",
+    inputSchema: {
+      type: "object",
+      required: ["ops"],
+      properties: {
+        ops: {
+          type: "array",
+          minItems: 1,
+          maxItems: 100,
+          items: {
+            type: "object",
+            required: ["action"],
+            properties: {
+              action: {
+                type: "string",
+                enum: ["create", "update", "move", "complete", "delete", "restore"],
+              },
+              id: { type: "integer", description: "update/move/complete/delete/restore 时的目标任务 ID" },
+              title: { type: "string" },
+              description: { type: "string" },
+              quadrant: { type: "integer", enum: [1, 2, 3, 4] },
+              priority: { type: "number" },
+              importance_score: { type: "number" },
+              urgency_score: { type: "number" },
+              due_at: { type: ["integer", "null"] },
+              recurrence: { type: ["string", "null"] },
+              done: { type: "boolean" },
+              tags: { type: "array", items: { type: "string" } },
+            },
+          },
         },
       },
     },
@@ -422,6 +505,18 @@ const RESOURCES = [
     description: "用户历史纠偏统计、重要性/紧急性偏差与近期纠偏记录",
     mimeType: "application/json",
   },
+  {
+    uri: "eisenhower://digest/daily",
+    name: "今日浓缩简报",
+    description: "低 Token 消耗的每日核心聚焦、战果、拖延/积压风险与标签摘要",
+    mimeType: "application/json",
+  },
+  {
+    uri: "eisenhower://digest/weekly",
+    name: "本周浓缩周报",
+    description: "低 Token 消耗的 7 天环比、已完成亮点、#标签投入分布与拖延预警",
+    mimeType: "application/json",
+  },
 ];
 
 const PROMPTS = [
@@ -443,7 +538,7 @@ const PROMPTS = [
   },
   {
     name: "analytics-review",
-    description: "基于深度统计与学习画像生成个人效率复盘（周期环比、按时率、象限均衡度、积压与可执行改进建议）。",
+    description: "基于深度统计与学习画像生成个人效率复盘（周期环比、按时率、象限与标签均衡度、拖延黑洞与可执行改进建议）。",
     arguments: [
       {
         name: "days",
@@ -454,7 +549,7 @@ const PROMPTS = [
   },
   {
     name: "stale-cleanup",
-    description: "扫描长期未动的积压任务，建议拆解、调整象限或清理，并弹出审核小窗让用户一键处理。",
+    description: "扫描长期未动的积压与反复拖延任务，建议拆解、调整象限或清理，并弹出审核小窗让用户一键处理。",
     arguments: [
       {
         name: "stale_days",
@@ -462,6 +557,11 @@ const PROMPTS = [
         required: false,
       },
     ],
+  },
+  {
+    name: "weekly-digest",
+    description: "一次调用浓缩周报接口，生成结构化周报（战果、项目/标签投入分布、拖延预警与下周建议）。",
+    arguments: [],
   },
 ];
 
@@ -536,6 +636,23 @@ export async function executeTool(client, name, args = {}) {
         stale_days: args.stale_days,
       });
       return await client.call(`/v1/analytics${qs}`);
+    }
+    case "eisenhower_get_digest": {
+      const qs = buildQuery({
+        period: args.period,
+        days: args.days,
+      });
+      return await client.call(`/v1/digest${qs}`);
+    }
+    case "eisenhower_get_task_history": {
+      const qs = buildQuery({ limit: args.limit });
+      return await client.call(`/v1/tasks/${Number(args.id)}/events${qs}`);
+    }
+    case "eisenhower_batch_mutate": {
+      return await client.call("/v1/tasks/batch", {
+        method: "POST",
+        body: { ops: args.ops },
+      });
     }
     case "eisenhower_get_learning_stats": {
       return await client.call("/v1/learning");
@@ -668,6 +785,8 @@ export async function handleRpcMessage(client, msg) {
         else if (uri === "eisenhower://analytics") data = await client.call("/v1/analytics");
         else if (uri === "eisenhower://triage") data = await client.call("/v1/triage");
         else if (uri === "eisenhower://learning") data = await client.call("/v1/learning");
+        else if (uri === "eisenhower://digest/daily") data = await client.call("/v1/digest?period=daily");
+        else if (uri === "eisenhower://digest/weekly") data = await client.call("/v1/digest?period=weekly");
         else return fail(-32602, `未知资源 URI: ${uri}`);
         return ok({
           contents: [
@@ -730,13 +849,27 @@ export async function handleRpcMessage(client, msg) {
         if (name === "stale-cleanup") {
           const staleDays = Number(msg.params?.arguments?.stale_days) || 7;
           return ok({
-            description: "长期积压任务断舍离",
+            description: "长期积压与拖延任务断舍离",
             messages: [
               {
                 role: "user",
                 content: {
                   type: "text",
-                  text: `请调用 eisenhower_get_analytics(stale_days=${staleDays}) 获取超过 ${staleDays} 天未完成的积压任务列表，逐条判断是否应该：降级象限、设定明确截止时间、拆解成小步骤或直接删除；然后调用 eisenhower_propose_changes 弹出审核小窗让我一键确认清理。`,
+                  text: `请调用 eisenhower_get_analytics(stale_days=${staleDays}) 获取超过 ${staleDays} 天未完成的积压任务和反复延期/挪动的拖延黑洞任务（procrastination_tasks），逐条判断是否应该：降级象限、设定明确截止时间、拆解成小步骤或直接删除；然后调用 eisenhower_propose_changes 弹出审核小窗让我一键确认清理。`,
+                },
+              },
+            ],
+          });
+        }
+        if (name === "weekly-digest") {
+          return ok({
+            description: "浓缩周报与下周聚焦",
+            messages: [
+              {
+                role: "user",
+                content: {
+                  type: "text",
+                  text: "请调用 eisenhower_get_digest(period='weekly')，基于本周核心指标与上周环比、已完成战果（completed_highlights）、各 #标签/项目投入分布（top_tags）、拖延与积压风险（risk_watch）以及下周 Top 5 焦点，为我输出一份精炼清晰的周报。",
                 },
               },
             ],

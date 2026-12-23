@@ -179,8 +179,36 @@ impl Db {
         )
         .map_err(|e| e.to_string())?;
 
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS task_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                old_value TEXT,
+                new_value TEXT,
+                created_at INTEGER NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id, created_at DESC)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_task_events_kind_time ON task_events(kind, created_at DESC)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
         ensure_sync_columns(&conn)?;
         prune_tombstones(&conn)?;
+        let prune_cutoff = Utc::now().timestamp_millis() - 180 * 86_400_000;
+        let _ = conn.execute(
+            "DELETE FROM task_events WHERE created_at < ?1",
+            params![prune_cutoff],
+        );
         // Rows loaded from disk may carry stamps from an earlier run or another device.
         self.reseed_stamp(&conn)?;
         Ok(())
@@ -570,6 +598,18 @@ impl Db {
         validate_due(input.due_at)?;
         let recurrence = normalize_recurrence(input.recurrence.as_deref())?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let prev: Option<(i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT quadrant, due_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+                params![input.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let (old_quadrant, old_due) = match prev {
+            Some(p) => p,
+            None => return Err("任务不存在或已被删除".into()),
+        };
         let now = self.next_stamp(Utc::now().timestamp_millis());
         let device = self.device_id_with_conn(&conn)?;
         let changed = conn
@@ -579,11 +619,22 @@ impl Db {
                      recurrence = ?6, updated_at = ?7, updated_by = ?8
                  WHERE id = ?9 AND deleted_at IS NULL",
                 params![title, input.description, input.quadrant, input.priority, input.due_at, recurrence, now, device, input.id],
-
             )
             .map_err(|e| e.to_string())?;
         if changed == 0 {
             return Err("任务不存在或已被删除".into());
+        }
+        if old_quadrant != input.quadrant {
+            let old_s = old_quadrant.to_string();
+            let new_s = input.quadrant.to_string();
+            let _ = record_task_event(&conn, input.id, "quadrant_moved", Some(&old_s), Some(&new_s), now);
+        }
+        if let (Some(prev_due), Some(new_due)) = (old_due, input.due_at) {
+            if new_due > prev_due {
+                let old_s = prev_due.to_string();
+                let new_s = new_due.to_string();
+                let _ = record_task_event(&conn, input.id, "due_postponed", Some(&old_s), Some(&new_s), now);
+            }
         }
         Ok(())
     }
@@ -668,6 +719,10 @@ impl Db {
             params![target_i64, completed_at, now, device, id],
         )
         .map_err(|e| e.to_string())?;
+
+        if current_done && !target_done {
+            let _ = record_task_event(&tx, id, "reopened", Some("1"), Some("0"), now);
+        }
 
         let mut next_task = None;
         if !current_done && target_done {
@@ -762,13 +817,21 @@ impl Db {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
         let device = self.device_id_with_conn(&tx)?;
+        let mut get_q = tx
+            .prepare_cached("SELECT quadrant FROM tasks WHERE id = ?1 AND deleted_at IS NULL")
+            .map_err(|e| e.to_string())?;
         let mut update = tx.prepare_cached(
             "UPDATE tasks
              SET quadrant = ?1, priority = ?2,
                  updated_at = ?3, updated_by = ?4
              WHERE id = ?5 AND deleted_at IS NULL"
         ).map_err(|e| e.to_string())?;
+        let mut moved_events: Vec<(i64, i64, i64)> = Vec::new();
         for m in moves {
+            let old_q: Option<i64> = get_q
+                .query_row(params![m.id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
             let changed = update
                 .execute(
                     params![m.quadrant, m.priority, now, device, m.id],
@@ -777,8 +840,19 @@ impl Db {
             if changed == 0 {
                 return Err("任务不存在或已被删除，请刷新后重试".into());
             }
+            if let Some(prev_q) = old_q {
+                if prev_q != m.quadrant {
+                    moved_events.push((m.id, prev_q, m.quadrant));
+                }
+            }
         }
+        drop(get_q);
         drop(update);
+        for (tid, old_q, new_q) in moved_events {
+            let old_s = old_q.to_string();
+            let new_s = new_q.to_string();
+            let _ = record_task_event(&tx, tid, "quadrant_moved", Some(&old_s), Some(&new_s), now);
+        }
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -1233,106 +1307,190 @@ impl Db {
         let mut q_completed = [0i64; 5];
         let mut q_cycle_sum = [0.0f64; 5];
         let mut q_cycle_cnt = [0i64; 5];
+        // (pending, overdue, created_in_window, completed_in_window, cycle_sum, cycle_cnt)
+        let mut tag_map: HashMap<String, (i64, i64, i64, i64, f64, i64)> = HashMap::new();
+        let mut pending_by_id: HashMap<i64, Task> = HashMap::new();
         let mut stale_tasks: Vec<StaleTaskInfo> = Vec::new();
+
+        let mut postpone_events_in_window = 0i64;
+        let mut q2_to_q1_escalations_in_window = 0i64;
+        let mut reopen_events_in_window = 0i64;
+        // task_id -> (postpone_count, move_count, reopen_count, last_event_at)
+        let mut proc_map: HashMap<i64, (i64, i64, i64, i64)> = HashMap::new();
 
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            let mut stmt = conn
-                .prepare_cached(&format!(
-                    "SELECT {TASK_COLUMNS}, deleted_at FROM tasks"
-                ))
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![], |row| {
-                    let task = read_task(row)?;
-                    let deleted_at: Option<i64> = row.get(12)?;
-                    Ok((task, deleted_at))
-                })
-                .map_err(|e| e.to_string())?;
+            {
+                let mut stmt = conn
+                    .prepare_cached(&format!(
+                        "SELECT {TASK_COLUMNS}, deleted_at FROM tasks"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![], |row| {
+                        let task = read_task(row)?;
+                        let deleted_at: Option<i64> = row.get(12)?;
+                        Ok((task, deleted_at))
+                    })
+                    .map_err(|e| e.to_string())?;
 
-            for item in rows {
-                let (task, deleted_at) = item.map_err(|e| e.to_string())?;
-                let is_deleted = deleted_at.is_some();
-                if is_deleted {
-                    deleted_count += 1;
-                }
-                // Unfinished deleted tasks are abandoned trash; keep finished tombstones in history stats.
-                if is_deleted && !task.done {
-                    continue;
-                }
+                for item in rows {
+                    let (task, deleted_at) = item.map_err(|e| e.to_string())?;
+                    let is_deleted = deleted_at.is_some();
+                    if is_deleted {
+                        deleted_count += 1;
+                    }
+                    // Unfinished deleted tasks are abandoned trash; keep finished tombstones in history stats.
+                    if is_deleted && !task.done {
+                        continue;
+                    }
 
-                let qi = usize::try_from(task.quadrant).ok().filter(|&q| (1..=4).contains(&q));
+                    let qi = usize::try_from(task.quadrant).ok().filter(|&q| (1..=4).contains(&q));
+                    let tags = extract_tags(&task.title, &task.description);
 
-                if !task.done && !is_deleted {
-                    if let Some(q) = qi {
-                        q_pending[q] += 1;
-                        if task.due_at.is_some_and(|d| d < now) {
-                            q_overdue[q] += 1;
+                    if !task.done && !is_deleted {
+                        let is_overdue = task.due_at.is_some_and(|d| d < now);
+                        if let Some(q) = qi {
+                            q_pending[q] += 1;
+                            if is_overdue {
+                                q_overdue[q] += 1;
+                            }
                         }
-                    }
-                    if task.recurrence.as_deref().is_some_and(|r| !r.is_empty()) {
-                        recurring_active_count += 1;
-                    }
-                    if task.created_at <= stale_cutoff {
-                        let age_days = ((now - task.created_at) / 86_400_000).max(0);
-                        stale_tasks.push(StaleTaskInfo {
-                            task: task.clone(),
-                            age_days,
-                        });
-                    }
-                }
-
-                if task.created_at >= window_start {
-                    created_in_window += 1;
-                    if let Some(q) = qi {
-                        q_created[q] += 1;
-                    }
-                    if let Some(dt) = Local.timestamp_millis_opt(task.created_at).single() {
-                        let offset = (dt.date_naive() - first_day).num_days();
-                        if offset >= 0 && offset < window_days {
-                            daily_created[offset as usize] += 1;
+                        for tag in &tags {
+                            let entry = tag_map.entry(tag.clone()).or_insert((0, 0, 0, 0, 0.0, 0));
+                            entry.0 += 1;
+                            if is_overdue {
+                                entry.1 += 1;
+                            }
                         }
+                        if task.recurrence.as_deref().is_some_and(|r| !r.is_empty()) {
+                            recurring_active_count += 1;
+                        }
+                        if task.created_at <= stale_cutoff {
+                            let age_days = ((now - task.created_at) / 86_400_000).max(0);
+                            stale_tasks.push(StaleTaskInfo {
+                                task: task.clone(),
+                                age_days,
+                            });
+                        }
+                        pending_by_id.insert(task.id, task.clone());
                     }
-                } else if task.created_at >= prev_start {
-                    prev_created_in_window += 1;
-                }
 
-                if task.done {
-                    if let Some(done_at) = task.completed_at {
-                        if done_at >= window_start {
-                            completed_in_window += 1;
-                            if let Some(q) = qi {
-                                q_completed[q] += 1;
+                    if task.created_at >= window_start {
+                        created_in_window += 1;
+                        if let Some(q) = qi {
+                            q_created[q] += 1;
+                        }
+                        for tag in &tags {
+                            let entry = tag_map.entry(tag.clone()).or_insert((0, 0, 0, 0, 0.0, 0));
+                            entry.2 += 1;
+                        }
+                        if let Some(dt) = Local.timestamp_millis_opt(task.created_at).single() {
+                            let offset = (dt.date_naive() - first_day).num_days();
+                            if offset >= 0 && offset < window_days {
+                                daily_created[offset as usize] += 1;
                             }
-                            if task.recurrence.as_deref().is_some_and(|r| !r.is_empty()) {
-                                recurring_completed_in_window += 1;
-                            }
-                            if let Some(dt) = Local.timestamp_millis_opt(done_at).single() {
-                                let offset = (dt.date_naive() - first_day).num_days();
-                                if offset >= 0 && offset < window_days {
-                                    daily_completed[offset as usize] += 1;
-                                }
-                                let wd = dt.weekday().num_days_from_monday() as usize;
-                                if wd < 7 {
-                                    weekday_completed[wd] += 1;
-                                }
-                            }
-                            if done_at >= task.created_at {
-                                let hrs = (done_at - task.created_at) as f64 / 3_600_000.0;
-                                all_cycles.push(hrs);
+                        }
+                    } else if task.created_at >= prev_start {
+                        prev_created_in_window += 1;
+                    }
+
+                    if task.done {
+                        if let Some(done_at) = task.completed_at {
+                            if done_at >= window_start {
+                                completed_in_window += 1;
                                 if let Some(q) = qi {
-                                    q_cycle_sum[q] += hrs;
-                                    q_cycle_cnt[q] += 1;
+                                    q_completed[q] += 1;
+                                }
+                                if task.recurrence.as_deref().is_some_and(|r| !r.is_empty()) {
+                                    recurring_completed_in_window += 1;
+                                }
+                                if let Some(dt) = Local.timestamp_millis_opt(done_at).single() {
+                                    let offset = (dt.date_naive() - first_day).num_days();
+                                    if offset >= 0 && offset < window_days {
+                                        daily_completed[offset as usize] += 1;
+                                    }
+                                    let wd = dt.weekday().num_days_from_monday() as usize;
+                                    if wd < 7 {
+                                        weekday_completed[wd] += 1;
+                                    }
+                                }
+                                let cycle_hrs = if done_at >= task.created_at {
+                                    let hrs = (done_at - task.created_at) as f64 / 3_600_000.0;
+                                    all_cycles.push(hrs);
+                                    if let Some(q) = qi {
+                                        q_cycle_sum[q] += hrs;
+                                        q_cycle_cnt[q] += 1;
+                                    }
+                                    Some(hrs)
+                                } else {
+                                    None
+                                };
+                                for tag in &tags {
+                                    let entry = tag_map.entry(tag.clone()).or_insert((0, 0, 0, 0, 0.0, 0));
+                                    entry.3 += 1;
+                                    if let Some(hrs) = cycle_hrs {
+                                        entry.4 += hrs;
+                                        entry.5 += 1;
+                                    }
+                                }
+                                if let Some(due_at) = task.due_at {
+                                    on_time_total += 1;
+                                    if done_at <= due_at {
+                                        on_time_count += 1;
+                                    }
+                                }
+                            } else if done_at >= prev_start {
+                                prev_completed_in_window += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut ev_stmt = conn
+                    .prepare_cached(
+                        "SELECT task_id, kind, old_value, new_value, created_at FROM task_events",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let ev_rows = ev_stmt
+                    .query_map(params![], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+
+                for item in ev_rows {
+                    let (task_id, kind, old_val, new_val, created_at) =
+                        item.map_err(|e| e.to_string())?;
+                    if created_at >= window_start {
+                        match kind.as_str() {
+                            "due_postponed" => postpone_events_in_window += 1,
+                            "reopened" => reopen_events_in_window += 1,
+                            "quadrant_moved" => {
+                                if old_val.as_deref() == Some("2") && new_val.as_deref() == Some("1") {
+                                    q2_to_q1_escalations_in_window += 1;
                                 }
                             }
-                            if let Some(due_at) = task.due_at {
-                                on_time_total += 1;
-                                if done_at <= due_at {
-                                    on_time_count += 1;
-                                }
-                            }
-                        } else if done_at >= prev_start {
-                            prev_completed_in_window += 1;
+                            _ => {}
+                        }
+                    }
+                    if pending_by_id.contains_key(&task_id) {
+                        let entry = proc_map.entry(task_id).or_insert((0, 0, 0, 0));
+                        match kind.as_str() {
+                            "due_postponed" => entry.0 += 1,
+                            "quadrant_moved" => entry.1 += 1,
+                            "reopened" => entry.2 += 1,
+                            _ => {}
+                        }
+                        if created_at > entry.3 {
+                            entry.3 = created_at;
                         }
                     }
                 }
@@ -1404,6 +1562,54 @@ impl Db {
             );
         }
 
+        let mut by_tag: Vec<TagAnalytics> = tag_map
+            .into_iter()
+            .map(|(tag, (pending, overdue, created, completed, sum, cnt))| TagAnalytics {
+                tag,
+                pending,
+                overdue,
+                created_in_window: created,
+                completed_in_window: completed,
+                avg_cycle_hours: if cnt > 0 {
+                    Some(((sum / cnt as f64) * 10.0).round() / 10.0)
+                } else {
+                    None
+                },
+            })
+            .collect();
+        by_tag.sort_by(|a, b| {
+            (b.pending + b.completed_in_window)
+                .cmp(&(a.pending + a.completed_in_window))
+                .then_with(|| b.pending.cmp(&a.pending))
+                .then_with(|| a.tag.cmp(&b.tag))
+        });
+        by_tag.truncate(30);
+
+        let mut procrastination_tasks: Vec<ProcrastinationTaskInfo> = proc_map
+            .into_iter()
+            .filter_map(|(task_id, (postpone_count, move_count, reopen_count, last_event_at))| {
+                if postpone_count + move_count + reopen_count == 0 {
+                    return None;
+                }
+                pending_by_id.remove(&task_id).map(|task| ProcrastinationTaskInfo {
+                    task,
+                    postpone_count,
+                    move_count,
+                    reopen_count,
+                    last_event_at,
+                })
+            })
+            .collect();
+        procrastination_tasks.sort_by(|a, b| {
+            let a_score = a.postpone_count * 3 + a.reopen_count * 2 + a.move_count;
+            let b_score = b.postpone_count * 3 + b.reopen_count * 2 + b.move_count;
+            b_score
+                .cmp(&a_score)
+                .then_with(|| b.last_event_at.cmp(&a.last_event_at))
+                .then_with(|| a.task.id.cmp(&b.task.id))
+        });
+        procrastination_tasks.truncate(15);
+
         let daily_series: Vec<DailyTrend> = (0..window_days)
             .map(|offset| {
                 let d = first_day + Duration::days(offset);
@@ -1443,9 +1649,467 @@ impl Db {
             recurring_active_count,
             recurring_completed_in_window,
             deleted_count,
+            postpone_events_in_window,
+            q2_to_q1_escalations_in_window,
+            reopen_events_in_window,
             by_quadrant,
+            by_tag,
             daily_series,
             stale_tasks,
+            procrastination_tasks,
+        })
+    }
+
+    /// Return recent behavior events (postpones, quadrant moves, reopens) for a single task.
+    pub fn get_task_events(&self, task_id: i64, limit: usize) -> Result<Vec<TaskEventRecord>, String> {
+        let cap = limit.clamp(1, 200) as i64;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, task_id, kind, old_value, new_value, created_at
+                 FROM task_events
+                 WHERE task_id = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![task_id, cap], |row| {
+                Ok(TaskEventRecord {
+                    id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    old_value: row.get(3)?,
+                    new_value: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Token-efficient condensed daily or weekly digest for Agent briefings and automation.
+    pub fn get_digest(&self, period: &str, days_override: Option<i64>) -> Result<DigestSnapshot, String> {
+        let norm_period = if period.trim().eq_ignore_ascii_case("weekly") {
+            "weekly"
+        } else {
+            "daily"
+        };
+        let window_days = days_override
+            .unwrap_or(if norm_period == "weekly" { 7 } else { 1 })
+            .clamp(1, 365);
+
+        let analytics = self.get_analytics(window_days, 7)?;
+        let triage = self.get_triage()?;
+        let learning_full = self.get_learning_stats().unwrap_or(LearningStats {
+            total_corrections: 0,
+            importance_bias: 0.0,
+            urgency_bias: 0.0,
+            accuracy_rate: 1.0,
+            recent_corrections: Vec::new(),
+        });
+
+        let to_brief = |t: &Task| DigestTaskBrief {
+            id: t.id,
+            title: t.title.clone(),
+            quadrant: t.quadrant,
+            due_at: t.due_at,
+            recurrence: t.recurrence.clone(),
+            tags: extract_tags(&t.title, &t.description),
+        };
+
+        let mut focus_top: Vec<DigestTaskBrief> = Vec::new();
+        let mut seen_focus: HashSet<i64> = HashSet::new();
+        for t in triage
+            .overdue
+            .iter()
+            .chain(triage.due_today.iter())
+            .chain(triage.q1_focus.iter())
+        {
+            if focus_top.len() >= 5 {
+                break;
+            }
+            if seen_focus.insert(t.id) {
+                focus_top.push(to_brief(t));
+            }
+        }
+
+        let today = Local::now().date_naive();
+        let first_day = today - Duration::days(window_days - 1);
+        let window_start = local_midnight_ms(first_day)?;
+        let mut completed_in_win: Vec<Task> = self
+            .get_tasks()?
+            .into_iter()
+            .filter(|t| t.done && t.completed_at.is_some_and(|c| c >= window_start))
+            .collect();
+        completed_in_win.sort_by(|a, b| {
+            b.completed_at
+                .unwrap_or(0)
+                .cmp(&a.completed_at.unwrap_or(0))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let completed_highlights: Vec<DigestTaskBrief> =
+            completed_in_win.iter().take(15).map(to_brief).collect();
+
+        let total_pending: i64 = analytics.by_quadrant.values().map(|q| q.pending).sum();
+        let summary = DigestSummaryMetrics {
+            pending: total_pending,
+            overdue: triage.overdue.len() as i64,
+            due_today: triage.due_today.len() as i64,
+            created_in_window: analytics.created_in_window,
+            completed_in_window: analytics.completed_in_window,
+            prev_completed_in_window: analytics.prev_completed_in_window,
+            net_backlog_delta: analytics.net_backlog_delta,
+            on_time_rate: analytics.on_time_rate,
+            current_streak_days: analytics.current_streak_days,
+            postpone_events_in_window: analytics.postpone_events_in_window,
+            q2_to_q1_escalations_in_window: analytics.q2_to_q1_escalations_in_window,
+        };
+
+        let risk_watch = DigestRiskWatch {
+            stale_top: analytics.stale_tasks.into_iter().take(5).collect(),
+            procrastination_top: analytics.procrastination_tasks.into_iter().take(5).collect(),
+            promote_candidates_count: triage.promote_candidates.len(),
+        };
+
+        let top_tags = analytics.by_tag.into_iter().take(8).collect();
+        let learning = AgentLearningSummary {
+            total_corrections: learning_full.total_corrections,
+            accuracy_rate: learning_full.accuracy_rate,
+            importance_bias: learning_full.importance_bias,
+            urgency_bias: learning_full.urgency_bias,
+        };
+
+        Ok(DigestSnapshot {
+            generated_at: analytics.generated_at,
+            period: norm_period.to_string(),
+            window_days,
+            summary,
+            focus_top,
+            completed_highlights,
+            risk_watch,
+            top_tags,
+            learning,
+        })
+    }
+
+    /// Atomically execute up to 100 mixed Agent mutations in a single SQLite transaction.
+    pub fn execute_batch_ops(&self, ops: &[AgentBatchOp]) -> Result<AgentBatchResult, String> {
+        if ops.is_empty() {
+            return Err("ops 不能为空".into());
+        }
+        if ops.len() > 100 {
+            return Err("单次批量操作不能超过 100 条".into());
+        }
+
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let device = self.device_id_with_conn(&tx)?.to_string();
+
+        let mut created_ids: Vec<i64> = Vec::new();
+        let mut updated_ids: Vec<i64> = Vec::new();
+        let mut deleted_ids: Vec<i64> = Vec::new();
+        let mut restored_ids: Vec<i64> = Vec::new();
+        let mut spawned_tasks: Vec<Task> = Vec::new();
+
+        for (idx, op) in ops.iter().enumerate() {
+            let action = op.action.trim().to_ascii_lowercase();
+            let target_id = op.id.or(op.task_id);
+            let wall_now = Utc::now().timestamp_millis();
+
+            match action.as_str() {
+                "create" => {
+                    let raw_title = op
+                        .title
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim();
+                    if raw_title.is_empty() {
+                        return Err(format!("第 {} 项 create 缺少 title", idx + 1));
+                    }
+                    let desc = op.description.as_deref().unwrap_or("");
+                    let final_title = match op.tags.as_deref() {
+                        Some(tags) if !tags.is_empty() => append_tags_to_title(raw_title, desc, tags),
+                        _ => raw_title.to_string(),
+                    };
+                    let (quadrant, importance, urgency, priority) =
+                        match (op.quadrant, op.importance_score, op.urgency_score) {
+                            (None, Some(imp), Some(urg)) => {
+                                let imp = imp.clamp(0.0, 4.0);
+                                let urg = urg.clamp(0.0, 4.0);
+                                let q = match (imp >= 2.5, urg >= 2.5) {
+                                    (true, true) => 1,
+                                    (true, false) => 2,
+                                    (false, true) => 3,
+                                    (false, false) => 4,
+                                };
+                                let p = op
+                                    .priority
+                                    .unwrap_or_else(|| ((imp + urg) / 8.0 * 100.0).clamp(5.0, 99.0))
+                                    .clamp(0.0, 100.0);
+                                (q, imp, urg, p)
+                            }
+                            _ => {
+                                let q = op.quadrant.unwrap_or(2);
+                                validate_quadrant(q)?;
+                                let def_p = match q {
+                                    1 => 85.0,
+                                    2 => 65.0,
+                                    3 => 45.0,
+                                    _ => 25.0,
+                                };
+                                let p = op.priority.unwrap_or(def_p).clamp(0.0, 100.0);
+                                let imp = op.importance_score.unwrap_or(2.5).clamp(0.0, 4.0);
+                                let urg = op.urgency_score.unwrap_or(2.5).clamp(0.0, 4.0);
+                                (q, imp, urg, p)
+                            }
+                        };
+                    let due_at = op.due_at.flatten();
+                    let rec_raw = op.recurrence.as_ref().and_then(|o| o.as_deref());
+                    validate_text(&final_title, desc)?;
+                    validate_quadrant(quadrant)?;
+                    validate_priority(priority)?;
+                    validate_due(due_at)?;
+                    let recurrence = normalize_recurrence(rec_raw)?;
+
+                    let now = self.next_stamp(wall_now);
+                    let uid = uuid::Uuid::new_v4().to_string();
+                    tx.execute(
+                        "INSERT INTO tasks
+                            (title, description, quadrant, priority, importance_score, urgency_score,
+                             done, created_at, uid, updated_at, updated_by, due_at, recurrence)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        params![
+                            final_title,
+                            desc,
+                            quadrant,
+                            priority,
+                            importance,
+                            urgency,
+                            now,
+                            uid,
+                            now,
+                            device,
+                            due_at,
+                            recurrence
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    created_ids.push(tx.last_insert_rowid());
+                }
+                "update" | "move" | "complete" => {
+                    let id = target_id
+                        .ok_or_else(|| format!("第 {} 项 {action} 缺少 id", idx + 1))?;
+                    let existing: (
+                        String,
+                        String,
+                        i64,
+                        f64,
+                        f64,
+                        f64,
+                        i64,
+                        String,
+                        Option<i64>,
+                        Option<String>,
+                    ) = tx
+                        .query_row(
+                            "SELECT title, description, quadrant, priority, importance_score, urgency_score,
+                                    done, uid, due_at, recurrence
+                             FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+                            params![id],
+                            |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get(5)?,
+                                    r.get(6)?,
+                                    r.get(7)?,
+                                    r.get(8)?,
+                                    r.get(9)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("第 {} 项任务 #{id} 不存在或已被删除", idx + 1))?;
+
+                    let base_title = op.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&existing.0);
+                    let new_desc = op.description.as_deref().unwrap_or(&existing.1);
+                    let new_title = match op.tags.as_deref() {
+                        Some(tags) if !tags.is_empty() => append_tags_to_title(base_title, new_desc, tags),
+                        _ => base_title.to_string(),
+                    };
+                    let new_q = op.quadrant.unwrap_or(existing.2);
+                    let new_p = op.priority.unwrap_or(existing.3);
+                    let new_due = op.due_at.unwrap_or(existing.8);
+                    let new_rec = match &op.recurrence {
+                        Some(opt) => normalize_recurrence(opt.as_deref())?,
+                        None => existing.9.clone(),
+                    };
+
+                    validate_text(&new_title, new_desc)?;
+                    validate_quadrant(new_q)?;
+                    validate_priority(new_p)?;
+                    validate_due(new_due)?;
+
+                    let now = self.next_stamp(wall_now);
+                    let needs_fields = new_title != existing.0
+                        || new_desc != existing.1
+                        || new_q != existing.2
+                        || (new_p - existing.3).abs() > f64::EPSILON
+                        || new_due != existing.8
+                        || new_rec != existing.9;
+                    if needs_fields {
+                        tx.execute(
+                            "UPDATE tasks
+                             SET title = ?1, description = ?2, quadrant = ?3, priority = ?4, due_at = ?5,
+                                 recurrence = ?6, updated_at = ?7, updated_by = ?8
+                             WHERE id = ?9 AND deleted_at IS NULL",
+                            params![new_title, new_desc, new_q, new_p, new_due, new_rec, now, device, id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if existing.2 != new_q {
+                            let old_s = existing.2.to_string();
+                            let new_s = new_q.to_string();
+                            let _ = record_task_event(&tx, id, "quadrant_moved", Some(&old_s), Some(&new_s), now);
+                        }
+                        if let (Some(prev_due), Some(next_due)) = (existing.8, new_due) {
+                            if next_due > prev_due {
+                                let old_s = prev_due.to_string();
+                                let new_s = next_due.to_string();
+                                let _ = record_task_event(&tx, id, "due_postponed", Some(&old_s), Some(&new_s), now);
+                            }
+                        }
+                    }
+
+                    let target_done = if action == "complete" {
+                        Some(op.done.unwrap_or(true))
+                    } else {
+                        op.done
+                    };
+                    if let Some(done_flag) = target_done {
+                        let cur_done = existing.6 != 0;
+                        if cur_done != done_flag {
+                            let done_stamp = self.next_stamp(wall_now);
+                            let completed_at = if done_flag { Some(done_stamp) } else { None };
+                            tx.execute(
+                                "UPDATE tasks SET done = ?1, completed_at = ?2, updated_at = ?3, updated_by = ?4
+                                 WHERE id = ?5 AND deleted_at IS NULL",
+                                params![if done_flag { 1i64 } else { 0i64 }, completed_at, done_stamp, device, id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if cur_done && !done_flag {
+                                let _ = record_task_event(&tx, id, "reopened", Some("1"), Some("0"), done_stamp);
+                            } else if !cur_done && done_flag {
+                                if let Ok(Some(rec)) = normalize_recurrence(new_rec.as_deref()) {
+                                    if let Some(next_due_at) = next_recurrence_due_at(new_due, &rec, wall_now) {
+                                        let next_uid = deterministic_recurrence_uid(&existing.7, next_due_at);
+                                        let exists: Option<i64> = tx
+                                            .query_row(
+                                                "SELECT 1 FROM tasks WHERE uid = ?1 LIMIT 1",
+                                                params![next_uid],
+                                                |r| r.get(0),
+                                            )
+                                            .optional()
+                                            .map_err(|e| e.to_string())?;
+                                        if exists.is_none() {
+                                            let next_stamp = self.next_stamp(wall_now);
+                                            tx.execute(
+                                                "INSERT INTO tasks
+                                                    (title, description, quadrant, priority, importance_score, urgency_score,
+                                                     done, created_at, uid, updated_at, updated_by, due_at, recurrence)
+                                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                                params![
+                                                    new_title,
+                                                    new_desc,
+                                                    new_q,
+                                                    new_p,
+                                                    existing.4,
+                                                    existing.5,
+                                                    next_stamp,
+                                                    next_uid,
+                                                    next_stamp,
+                                                    device,
+                                                    Some(next_due_at),
+                                                    Some(rec.clone())
+                                                ],
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                            let next_id = tx.last_insert_rowid();
+                                            spawned_tasks.push(Task {
+                                                id: next_id,
+                                                title: new_title,
+                                                description: new_desc.to_string(),
+                                                quadrant: new_q,
+                                                priority: new_p,
+                                                importance_score: existing.4,
+                                                urgency_score: existing.5,
+                                                done: false,
+                                                created_at: next_stamp,
+                                                completed_at: None,
+                                                due_at: Some(next_due_at),
+                                                recurrence: Some(rec),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    updated_ids.push(id);
+                }
+                "delete" => {
+                    let id = target_id
+                        .ok_or_else(|| format!("第 {} 项 delete 缺少 id", idx + 1))?;
+                    let now = self.next_stamp(wall_now);
+                    let changed = tx
+                        .execute(
+                            "UPDATE tasks SET deleted_at = ?1, updated_at = ?1, updated_by = ?2
+                             WHERE id = ?3 AND deleted_at IS NULL",
+                            params![now, device, id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if changed == 0 {
+                        return Err(format!("第 {} 项任务 #{id} 不存在或已被删除", idx + 1));
+                    }
+                    deleted_ids.push(id);
+                }
+                "restore" => {
+                    let id = target_id
+                        .ok_or_else(|| format!("第 {} 项 restore 缺少 id", idx + 1))?;
+                    let now = self.next_stamp(wall_now);
+                    let changed = tx
+                        .execute(
+                            "UPDATE tasks SET deleted_at = NULL, updated_at = ?1, updated_by = ?2
+                             WHERE id = ?3 AND deleted_at IS NOT NULL",
+                            params![now, device, id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if changed == 0 {
+                        return Err(format!("第 {} 项任务 #{id} 不在回收站中", idx + 1));
+                    }
+                    restored_ids.push(id);
+                }
+                other => {
+                    return Err(format!("第 {} 项不支持的操作类型: {other}", idx + 1));
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(AgentBatchResult {
+            ok: true,
+            applied: ops.len(),
+            created_ids,
+            updated_ids,
+            deleted_ids,
+            restored_ids,
+            spawned_tasks,
         })
     }
 
@@ -2534,6 +3198,104 @@ fn local_midnight_ms(date: chrono::NaiveDate) -> Result<i64, String> {
         .ok_or_else(|| "无法换算本地时间".into())
 }
 
+fn record_task_event(
+    conn: &Connection,
+    task_id: i64,
+    kind: &str,
+    old_value: Option<&str>,
+    new_value: Option<&str>,
+    created_at: i64,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO task_events (task_id, kind, old_value, new_value, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .map_err(|e| e.to_string())?;
+    stmt.execute(params![task_id, kind, old_value, new_value, created_at])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn is_valid_tag_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '/')
+}
+
+fn normalize_tag_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    if trimmed.is_empty() || trimmed.chars().count() > 32 {
+        return None;
+    }
+    if !trimmed.chars().all(is_valid_tag_char) {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(lower.as_str(), "q1" | "q2" | "q3" | "q4") {
+        return None;
+    }
+    if lower.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(lower)
+}
+
+/// Extract deduplicated lowercase `#tags` from title and description while ignoring `#q1..#q4`,
+/// numeric hashes (`#123`), and URL fragments (`https://...#section`).
+pub fn extract_tags(title: &str, description: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for text in [title, description] {
+        let chars: Vec<char> = text.chars().collect();
+        let len = chars.len();
+        let mut i = 0;
+        while i < len {
+            if chars[i] == '#' {
+                let valid_prefix = i == 0
+                    || chars[i - 1].is_whitespace()
+                    || matches!(chars[i - 1], '(' | '[' | '{' | ',' | ';' | '，' | '；' | '（' | '【');
+                if valid_prefix {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < len && is_valid_tag_char(chars[end]) {
+                        end += 1;
+                    }
+                    if end > start {
+                        let candidate: String = chars[start..end].iter().collect();
+                        if let Some(tag) = normalize_tag_token(&candidate) {
+                            if seen.insert(tag.clone()) {
+                                out.push(tag);
+                            }
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Append any missing structured `tags` onto `title` as `#tag` suffixes so they stay visible and synced.
+pub fn append_tags_to_title(title: &str, description: &str, tags: &[String]) -> String {
+    let mut existing: HashSet<String> = extract_tags(title, description).into_iter().collect();
+    let mut out = title.trim().to_string();
+    for raw in tags {
+        if let Some(norm) = normalize_tag_token(raw) {
+            if existing.insert(norm.clone()) {
+                let clean = raw.trim().trim_start_matches('#');
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push('#');
+                out.push_str(clean);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3541,6 +4303,138 @@ mod tests {
         assert_eq!(a.stale_tasks.len(), 1);
         assert_eq!(a.stale_tasks[0].task.id, t_stale.id);
         assert!(a.stale_tasks[0].age_days >= 9);
+    }
+
+    #[test]
+    fn tags_behavior_events_digest_and_atomic_batch_ops() {
+        let db = Db::open_in_memory().unwrap();
+        let now = Utc::now().timestamp_millis();
+
+        assert_eq!(
+            extract_tags("修复支付超时 #支付 #API #q1 #123 https://a.com#frag", "联调 #支付 #backend"),
+            vec!["支付".to_string(), "api".to_string(), "backend".to_string()]
+        );
+        assert_eq!(
+            append_tags_to_title("修复超时 #支付", "", &["支付".into(), "加急".into()]),
+            "修复超时 #支付 #加急"
+        );
+
+        let mut t_in = input("核心网关压测 #后端", 2, 70.0);
+        t_in.due_at = Some(now + 3_600_000);
+        let t = db.create_task(&t_in).unwrap();
+
+        // Postpone due date and escalate Q2 -> Q1.
+        db.update_task(&TaskUpdate {
+            id: t.id,
+            title: t.title.clone(),
+            description: t.description.clone(),
+            quadrant: 1,
+            priority: 88.0,
+            due_at: Some(now + 24 * 3_600_000),
+            recurrence: None,
+        })
+        .unwrap();
+
+        // Complete then reopen to trigger `reopened`.
+        db.set_done(t.id, true).unwrap();
+        db.set_done(t.id, false).unwrap();
+
+        let events = db.get_task_events(t.id, 10).unwrap();
+        assert_eq!(events.len(), 3);
+
+        let analytics = db.get_analytics(7, 7).unwrap();
+        assert_eq!(analytics.postpone_events_in_window, 1);
+        assert_eq!(analytics.q2_to_q1_escalations_in_window, 1);
+        assert_eq!(analytics.reopen_events_in_window, 1);
+        assert_eq!(analytics.by_tag.len(), 1);
+        assert_eq!(analytics.by_tag[0].tag, "后端");
+        assert_eq!(analytics.procrastination_tasks.len(), 1);
+        assert_eq!(analytics.procrastination_tasks[0].task.id, t.id);
+        assert_eq!(analytics.procrastination_tasks[0].postpone_count, 1);
+        assert_eq!(analytics.procrastination_tasks[0].move_count, 1);
+        assert_eq!(analytics.procrastination_tasks[0].reopen_count, 1);
+
+        let digest = db.get_digest("weekly", None).unwrap();
+        assert_eq!(digest.period, "weekly");
+        assert_eq!(digest.window_days, 7);
+        assert_eq!(digest.summary.postpone_events_in_window, 1);
+        assert_eq!(digest.top_tags[0].tag, "后端");
+        assert_eq!(digest.risk_watch.procrastination_top.len(), 1);
+
+        // Atomic batch rollback when second op fails.
+        let bad_ops = vec![
+            AgentBatchOp {
+                action: "create".into(),
+                id: None,
+                task_id: None,
+                title: Some("不应落库".into()),
+                description: None,
+                quadrant: Some(2),
+                priority: None,
+                importance_score: None,
+                urgency_score: None,
+                due_at: None,
+                recurrence: None,
+                done: None,
+                tags: Some(vec!["回滚".into()]),
+            },
+            AgentBatchOp {
+                action: "delete".into(),
+                id: Some(999_999),
+                task_id: None,
+                title: None,
+                description: None,
+                quadrant: None,
+                priority: None,
+                importance_score: None,
+                urgency_score: None,
+                due_at: None,
+                recurrence: None,
+                done: None,
+                tags: None,
+            },
+        ];
+        assert!(db.execute_batch_ops(&bad_ops).is_err());
+        assert_eq!(db.get_tasks().unwrap().len(), 1);
+
+        // Valid mixed batch: create + complete existing.
+        let ok_ops = vec![
+            AgentBatchOp {
+                action: "create".into(),
+                id: None,
+                task_id: None,
+                title: Some("补齐压测报告".into()),
+                description: None,
+                quadrant: Some(2),
+                priority: None,
+                importance_score: None,
+                urgency_score: None,
+                due_at: None,
+                recurrence: None,
+                done: None,
+                tags: Some(vec!["后端".into()]),
+            },
+            AgentBatchOp {
+                action: "complete".into(),
+                id: Some(t.id),
+                task_id: None,
+                title: None,
+                description: None,
+                quadrant: None,
+                priority: None,
+                importance_score: None,
+                urgency_score: None,
+                due_at: None,
+                recurrence: None,
+                done: Some(true),
+                tags: None,
+            },
+        ];
+        let res = db.execute_batch_ops(&ok_ops).unwrap();
+        assert_eq!(res.applied, 2);
+        assert_eq!(res.created_ids.len(), 1);
+        assert_eq!(res.updated_ids, vec![t.id]);
+        assert!(db.get_task(t.id).unwrap().unwrap().done);
     }
 
 }

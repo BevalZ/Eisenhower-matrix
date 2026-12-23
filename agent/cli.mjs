@@ -80,14 +80,17 @@ function printHelp() {
 命令:
   context                     输出给 Agent 消费的结构化四象限上下文（JSON，含学习画像摘要）
   triage                      输出「今日聚焦」摘要（逾期、今日截止、建议升级象限与 Q1 Top 5）
-  list                        查询任务（默认仅未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --has-due true|false --recurring true|false --due-within-hours N --due-after/--due-before/--created-after/--created-before/--completed-after/--completed-before <ISO|ms> --deleted --include-deleted --sort priority|due_asc|created_desc|created_asc|completed_desc --q 关键词 --limit N）
-  add <title>                 创建任务（--quadrant 1..4 --priority 0..100 --desc "..." --due today|tomorrow|ISO|ms --recurrence daily|weekly|monthly|every:N）
-  update <id>                 更新任务（--title --desc --quadrant --priority --due --recurrence daily|weekly|monthly|every:N|none --done true|false）
+  digest                      输出省 Token 的浓缩日报/周报摘要（--period daily|weekly --days N）
+  list                        查询任务（默认仅未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --has-due true|false --recurring true|false --tag <标签> --due-within-hours N --due-after/--due-before/--created-after/--created-before/--completed-after/--completed-before <ISO|ms> --deleted --include-deleted --sort priority|due_asc|created_desc|created_asc|completed_desc --q 关键词 --limit N）
+  add <title>                 创建任务（--quadrant 1..4 --priority 0..100 --desc "..." --due today|tomorrow|ISO|ms --recurrence daily|weekly|monthly|every:N --tags a,b）
+  update <id>                 更新任务（--title --desc --quadrant --priority --due --recurrence daily|weekly|monthly|every:N|none --tags a,b --done true|false）
   toggle <id>                 切换任务完成状态
   delete <id>                 删除任务（软删除）
   restore <id...>             从回收站恢复一个或多个软删除任务
+  batch                       单事务原子批量执行混合操作（--ops '<json array>'）
+  history <id>                查看单个任务的行为轨迹（延期、跨象限移动、返工重开；--limit N）
   stats                       查看基础统计摘要
-  analytics                   深度多维度效率分析（--days 30 --stale-days 7）
+  analytics                   深度多维度效率分析（含 #标签 维度与拖延黑洞；--days 30 --stale-days 7）
   learning                    查看用户四象限分类纠偏学习画像
   popup                       弹出迷你交互小窗口（--mode board|focus|pick|review --title --message --quadrant --proposals <json> --wait --timeout <ms> --no-browser）
   events                      拉取用户在小窗口发送给 Agent 的事件（--since <seq>）
@@ -257,9 +260,17 @@ async function main() {
         result = await client.call("/v1/triage");
         break;
       }
+      case "digest": {
+        const qs = new URLSearchParams();
+        if (typeof flags.period === "string") qs.set("period", flags.period);
+        if (flags.days !== undefined) qs.set("days", String(flags.days));
+        const suffix = qs.toString() ? `?${qs}` : "";
+        result = await client.call(`/v1/digest${suffix}`);
+        break;
+      }
       case "list": {
         const qs = new URLSearchParams();
-        for (const key of ["quadrant", "done", "overdue", "q", "ids", "limit", "recurring", "sort"]) {
+        for (const key of ["quadrant", "done", "overdue", "q", "ids", "limit", "recurring", "sort", "tag", "tags"]) {
           if (flags[key] !== undefined) qs.set(key, String(flags[key]));
         }
         const flagMap = [
@@ -310,6 +321,9 @@ async function main() {
           ...(flags.urgency !== undefined ? { urgency_score: Number(flags.urgency) } : {}),
           ...(flags.due !== undefined ? { due_at: parseDue(flags.due) } : {}),
           ...(flags.recurrence !== undefined ? { recurrence: parseRecurrenceFlag(flags.recurrence) } : {}),
+          ...(typeof flags.tags === "string"
+            ? { tags: flags.tags.split(",").map((s) => s.trim()).filter(Boolean) }
+            : {}),
         };
         result = await client.call("/v1/tasks", { method: "POST", body });
         break;
@@ -324,6 +338,9 @@ async function main() {
         if (flags.priority !== undefined) patch.priority = Number(flags.priority);
         if (flags.due !== undefined) patch.due_at = parseDue(flags.due);
         if (flags.recurrence !== undefined) patch.recurrence = parseRecurrenceFlag(flags.recurrence);
+        if (typeof flags.tags === "string") {
+          patch.tags = flags.tags.split(",").map((s) => s.trim()).filter(Boolean);
+        }
         if (flags.done !== undefined) patch.done = String(flags.done) === "true" || flags.done === true;
         result = await client.call(`/v1/tasks/${id}`, { method: "PATCH", body: patch });
         break;
@@ -348,6 +365,21 @@ async function main() {
           .filter((n) => Number.isInteger(n));
         if (!ids.length) throw new Error("请提供至少一个有效的任务 ID，例如: restore 12 15");
         result = await client.call("/v1/tasks/restore", { method: "POST", body: { ids } });
+        break;
+      }
+      case "batch": {
+        if (typeof flags.ops !== "string" || !flags.ops.trim()) {
+          throw new Error("请通过 --ops 传入 JSON 数组，例如: batch --ops '[{\"action\":\"complete\",\"id\":1}]'");
+        }
+        const ops = JSON.parse(flags.ops);
+        result = await client.call("/v1/tasks/batch", { method: "POST", body: { ops } });
+        break;
+      }
+      case "history": {
+        const id = Number(positionals[1]);
+        if (!Number.isInteger(id)) throw new Error("请提供有效的任务 ID");
+        const qs = flags.limit !== undefined ? `?limit=${Number(flags.limit)}` : "";
+        result = await client.call(`/v1/tasks/${id}/events${qs}`);
         break;
       }
       case "stats": {

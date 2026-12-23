@@ -8,9 +8,27 @@ export interface ParsedQuickCapture {
   dueAt: number | null;
   dueRaw: string | null;
   recurrence: string | null;
+  tags: string[];
 }
 
 const QUADRANT_TOKEN_RE = /(?:^|\s)(?:[#!]?q([1-4])|!([1-4]))(?=\s|$)/i;
+const TAG_TOKEN_RE = /(?:^|[\s([{,;，；（）【])#([\p{L}\p{N}_\-/]{1,32})/gu;
+
+export function extractTags(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const m of text.matchAll(TAG_TOKEN_RE)) {
+    const raw = (m[1] ?? "").toLowerCase();
+    if (!raw || raw === "q1" || raw === "q2" || raw === "q3" || raw === "q4" || /^\d+$/.test(raw)) {
+      continue;
+    }
+    if (!seen.has(raw)) {
+      seen.add(raw);
+      out.push(raw);
+    }
+  }
+  return out;
+}
 const REC_PATTERNS: Array<{ re: RegExp; resolve: (m: RegExpExecArray) => string | null }> = [
   { re: /(?:^|\s)(?:every:(\d+))(?=\s|$)/i, resolve: (m) => normalizeRecurrence(`every:${m[1]}`) },
   { re: /(?:^|\s)每(\d+)天(?=\s|$)/, resolve: (m) => normalizeRecurrence(`every:${m[1]}`) },
@@ -68,11 +86,13 @@ export function parseQuickCapture(raw: string, now = Date.now()): ParsedQuickCap
   }
 
   const title = kept.join(" ").trim();
+  const finalTitle = title || raw.trim();
   return {
-    title: title || raw.trim(),
+    title: finalTitle,
     quadrant,
     dueAt,
     dueRaw,
     recurrence,
+    tags: extractTags(finalTitle),
   };
 }

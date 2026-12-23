@@ -58,4 +58,11 @@ describe("boardFilter", () => {
     expect(matchesBoardFilter(dueToday, fUndoneQ2, now)).toBe(false);
     expect(matchesBoardFilter(doneOverdue, fUndoneQ2, now)).toBe(false);
   });
+
+  it("matches #tag search terms case-insensitively alongside other keywords", () => {
+    const tagged = makeTask({ title: "重构支付网关 #支付 #Backend", description: "" });
+    expect(matchesBoardFilter(tagged, { ...emptyBoardFilter(), query: "#支付" }, now)).toBe(true);
+    expect(matchesBoardFilter(tagged, { ...emptyBoardFilter(), query: "#backend 网关" }, now)).toBe(true);
+    expect(matchesBoardFilter(tagged, { ...emptyBoardFilter(), query: "#前端" }, now)).toBe(false);
+  });
 });

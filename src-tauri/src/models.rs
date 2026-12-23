@@ -156,6 +156,35 @@ pub struct StaleTaskInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct TagAnalytics {
+    pub tag: String,
+    pub pending: i64,
+    pub overdue: i64,
+    pub created_in_window: i64,
+    pub completed_in_window: i64,
+    pub avg_cycle_hours: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskEventRecord {
+    pub id: i64,
+    pub task_id: i64,
+    pub kind: String,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcrastinationTaskInfo {
+    pub task: Task,
+    pub postpone_count: i64,
+    pub move_count: i64,
+    pub reopen_count: i64,
+    pub last_event_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AnalyticsSummary {
     pub generated_at: i64,
     pub window_days: i64,
@@ -176,9 +205,14 @@ pub struct AnalyticsSummary {
     pub recurring_active_count: i64,
     pub recurring_completed_in_window: i64,
     pub deleted_count: i64,
+    pub postpone_events_in_window: i64,
+    pub q2_to_q1_escalations_in_window: i64,
+    pub reopen_events_in_window: i64,
     pub by_quadrant: std::collections::HashMap<i64, QuadrantAnalytics>,
+    pub by_tag: Vec<TagAnalytics>,
     pub daily_series: Vec<DailyTrend>,
     pub stale_tasks: Vec<StaleTaskInfo>,
+    pub procrastination_tasks: Vec<ProcrastinationTaskInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -187,6 +221,51 @@ pub struct AgentLearningSummary {
     pub accuracy_rate: f64,
     pub importance_bias: f64,
     pub urgency_bias: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DigestTaskBrief {
+    pub id: i64,
+    pub title: String,
+    pub quadrant: i64,
+    pub due_at: Option<i64>,
+    pub recurrence: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DigestSummaryMetrics {
+    pub pending: i64,
+    pub overdue: i64,
+    pub due_today: i64,
+    pub created_in_window: i64,
+    pub completed_in_window: i64,
+    pub prev_completed_in_window: i64,
+    pub net_backlog_delta: i64,
+    pub on_time_rate: Option<f64>,
+    pub current_streak_days: i64,
+    pub postpone_events_in_window: i64,
+    pub q2_to_q1_escalations_in_window: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DigestRiskWatch {
+    pub stale_top: Vec<StaleTaskInfo>,
+    pub procrastination_top: Vec<ProcrastinationTaskInfo>,
+    pub promote_candidates_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DigestSnapshot {
+    pub generated_at: i64,
+    pub period: String,
+    pub window_days: i64,
+    pub summary: DigestSummaryMetrics,
+    pub focus_top: Vec<DigestTaskBrief>,
+    pub completed_highlights: Vec<DigestTaskBrief>,
+    pub risk_watch: DigestRiskWatch,
+    pub top_tags: Vec<TagAnalytics>,
+    pub learning: AgentLearningSummary,
 }
 
 fn default_true() -> bool {
@@ -533,6 +612,8 @@ pub struct AgentTaskCreate {
     pub due_at: Option<i64>,
     #[serde(default)]
     pub recurrence: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -553,6 +634,49 @@ pub struct AgentTaskPatch {
     pub recurrence: Option<Option<String>>,
     #[serde(default)]
     pub done: Option<bool>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentBatchOp {
+    /// "create" | "update" | "move" | "complete" | "delete" | "restore"
+    pub action: String,
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub task_id: Option<i64>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub quadrant: Option<i64>,
+    #[serde(default)]
+    pub priority: Option<f64>,
+    #[serde(default)]
+    pub importance_score: Option<f64>,
+    #[serde(default)]
+    pub urgency_score: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub due_at: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub recurrence: Option<Option<String>>,
+    #[serde(default)]
+    pub done: Option<bool>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentBatchResult {
+    pub ok: bool,
+    pub applied: usize,
+    pub created_ids: Vec<i64>,
+    pub updated_ids: Vec<i64>,
+    pub deleted_ids: Vec<i64>,
+    pub restored_ids: Vec<i64>,
+    pub spawned_tasks: Vec<Task>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>

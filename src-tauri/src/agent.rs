@@ -100,8 +100,14 @@ pub fn normalize_create_input(raw: &AgentTaskCreate) -> TaskInput {
             (q, imp, urg, p)
         }
     };
+    let title = match raw.tags.as_deref() {
+        Some(tags) if !tags.is_empty() => {
+            crate::db::append_tags_to_title(&raw.title, &raw.description, tags)
+        }
+        _ => raw.title.clone(),
+    };
     TaskInput {
-        title: raw.title.clone(),
+        title,
         description: raw.description.clone(),
         quadrant,
         priority,
@@ -670,6 +676,7 @@ fn apply_proposal(db: &Db, proposal: &AgentProposal) -> Result<Option<Task>, Str
                 urgency_score: proposal.urgency_score,
                 due_at: proposal.due_at,
                 recurrence: proposal.recurrence.clone(),
+                tags: None,
             });
             let created = db.create_task(&input)?;
             Ok(Some(created))
@@ -868,6 +875,11 @@ struct RestoreApiInput {
     ids: Vec<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+struct BatchOpsApiInput {
+    ops: Vec<AgentBatchOp>,
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn handle_connection(
     mut socket: tokio::net::TcpStream,
@@ -1013,6 +1025,17 @@ async fn dispatch_bridge(
             serde_json::to_value(stats).map_err(err_500)
         }
 
+        ("GET", "/v1/digest") => {
+            let period = req
+                .query
+                .get("period")
+                .map(String::as_str)
+                .unwrap_or("daily");
+            let days = req.query.get("days").and_then(|v| v.parse::<i64>().ok());
+            let digest = db.get_digest(period, days).map_err(err_500)?;
+            serde_json::to_value(digest).map_err(err_500)
+        }
+
         ("GET", "/v1/update/check") => {
             let info = crate::updater::check_latest_and_cache(db)
                 .await
@@ -1121,6 +1144,14 @@ async fn dispatch_bridge(
             }
             let tasks = db.get_tasks_by_ids(&body.ids).unwrap_or_default();
             Ok(json!({ "ok": true, "restored": restored, "tasks": tasks }))
+        }
+
+        ("POST", "/v1/tasks/batch") => {
+            let body: BatchOpsApiInput =
+                serde_json::from_slice(&req.body).map_err(|e| err_400(format!("JSON 解析失败: {e}")))?;
+            let res = db.execute_batch_ops(&body.ops).map_err(err_400)?;
+            notify_tasks_changed();
+            serde_json::to_value(res).map_err(err_500)
         }
 
         ("POST", "/v1/tasks/classify") => {
@@ -1283,6 +1314,18 @@ async fn dispatch_dynamic_route(
     }
 
     if let Some(rest) = path.strip_prefix("/v1/tasks/") {
+        if let Some(id_str) = rest.strip_suffix("/events") {
+            if method == "GET" {
+                let id = id_str.parse::<i64>().map_err(|_| err_400("无效的任务 id"))?;
+                let limit = req
+                    .query
+                    .get("limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(50);
+                let events = db.get_task_events(id, limit).map_err(err_500)?;
+                return Ok(json!({ "task_id": id, "count": events.len(), "events": events }));
+            }
+        }
         if let Some(id_str) = rest.strip_suffix("/toggle") {
             if method == "POST" {
                 let id = id_str.parse::<i64>().map_err(|_| err_400("无效的任务 id"))?;
@@ -1313,12 +1356,21 @@ async fn dispatch_dynamic_route(
                         || patch.quadrant.is_some()
                         || patch.priority.is_some()
                         || patch.due_at.is_some()
-                        || patch.recurrence.is_some();
+                        || patch.recurrence.is_some()
+                        || patch.tags.as_ref().is_some_and(|t| !t.is_empty());
                     if needs_update {
+                        let base_title = patch.title.unwrap_or(existing.title);
+                        let desc = patch.description.unwrap_or(existing.description);
+                        let title = match patch.tags.as_deref() {
+                            Some(tags) if !tags.is_empty() => {
+                                crate::db::append_tags_to_title(&base_title, &desc, tags)
+                            }
+                            _ => base_title,
+                        };
                         db.update_task(&TaskUpdate {
                             id,
-                            title: patch.title.unwrap_or(existing.title),
-                            description: patch.description.unwrap_or(existing.description),
+                            title,
+                            description: desc,
                             quadrant: patch.quadrant.unwrap_or(existing.quadrant),
                             priority: patch.priority.unwrap_or(existing.priority),
                             due_at: patch.due_at.unwrap_or(existing.due_at),
@@ -1392,6 +1444,20 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
         .get("q")
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
+    let tag_filters: Option<Vec<String>> = {
+        let mut list: Vec<String> = Vec::new();
+        for key in ["tag", "tags"] {
+            if let Some(raw) = query.get(key) {
+                for part in raw.split(',') {
+                    let clean = part.trim().trim_start_matches('#').to_lowercase();
+                    if !clean.is_empty() && !list.contains(&clean) {
+                        list.push(clean);
+                    }
+                }
+            }
+        }
+        if list.is_empty() { None } else { Some(list) }
+    };
     let ids: Option<HashSet<i64>> = query.get("ids").map(|raw| {
         raw.split(',')
             .filter_map(|p| p.trim().parse::<i64>().ok())
@@ -1468,6 +1534,12 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
             }
             if let Some(ref list) = ids {
                 if !list.contains(&t.id) {
+                    return false;
+                }
+            }
+            if let Some(ref wanted_tags) = tag_filters {
+                let task_tags = crate::db::extract_tags(&t.title, &t.description);
+                if !wanted_tags.iter().any(|w| task_tags.contains(w)) {
                     return false;
                 }
             }
@@ -1707,6 +1779,7 @@ mod tests {
             urgency_score: Some(3.6),
             due_at: None,
             recurrence: None,
+            tags: None,
         });
         assert_eq!(input.quadrant, 1);
         assert!(input.priority > 80.0);

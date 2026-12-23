@@ -284,7 +284,7 @@ test("handleRpcMessage handles prompts/list and prompts/get", async () => {
   const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
   try {
     const list = await handleRpcMessage(client, { jsonrpc: "2.0", id: 10, method: "prompts/list" });
-    assert.equal(list.result.prompts.length, 4);
+    assert.equal(list.result.prompts.length, 5);
     const prompt = await handleRpcMessage(client, {
       jsonrpc: "2.0",
       id: 11,
@@ -1697,6 +1697,173 @@ test("Agent v3.9 deep analytics, learning stats, rich task filters/sorting, tras
 
     const cliRestore = await runCli(["restore", String(tDeleted.id), "--db", dbPath]);
     assert.equal(cliRestore.restored, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Agent v3.10 #tag analytics/filtering, behavior trajectory (postpone/Q2->Q1/reopen), digest, and atomic batch_mutate", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  const now = Date.now();
+  const hourMs = 3600 * 1000;
+
+  try {
+    // 1. Create tasks with inline #tags and structured tags array.
+    const created = await executeTool(client, "eisenhower_create_tasks", {
+      tasks: [
+        {
+          title: "重构支付网关 #支付 #API",
+          quadrant: 2,
+          due_at: now + 4 * hourMs,
+          tags: ["支付", "核心"], // 支付 already present -> deduplicated; 核心 appended
+        },
+        {
+          title: "优化首页加载",
+          quadrant: 2,
+          tags: ["前端"],
+        },
+      ],
+    });
+    const tPay = created.created[0];
+    const tWeb = created.created[1];
+    assert.equal(tPay.title, "重构支付网关 #支付 #API #核心");
+    assert.equal(tWeb.title, "优化首页加载 #前端");
+
+    // 2. Filter tasks by tag / tags (with or without leading #, case-insensitive).
+    const byPay = await executeTool(client, "eisenhower_list_tasks", { tag: "#支付" });
+    assert.deepEqual(byPay.tasks.map((t) => t.id), [tPay.id]);
+
+    const byApi = await executeTool(client, "eisenhower_list_tasks", { tag: "api" });
+    assert.deepEqual(byApi.tasks.map((t) => t.id), [tPay.id]);
+
+    const byMulti = await executeTool(client, "eisenhower_list_tasks", { tags: ["前端", "核心"] });
+    assert.equal(byMulti.count, 2);
+
+    // 3. Trigger invisible behavior trajectory: postpone due_at + escalate Q2 -> Q1 + complete -> reopen.
+    await executeTool(client, "eisenhower_update_task", {
+      id: tPay.id,
+      quadrant: 1,
+      due_at: now + 24 * hourMs,
+    });
+    await executeTool(client, "eisenhower_update_task", { id: tPay.id, done: true });
+    await executeTool(client, "eisenhower_update_task", { id: tPay.id, done: false });
+
+    const history = await executeTool(client, "eisenhower_get_task_history", { id: tPay.id, limit: 10 });
+    assert.equal(history.count, 3);
+    const kinds = new Set(history.events.map((e) => e.kind));
+    assert.ok(kinds.has("quadrant_moved"));
+    assert.ok(kinds.has("due_postponed"));
+    assert.ok(kinds.has("reopened"));
+
+    // 4. Analytics exposes by_tag + behavior counts + procrastination_tasks.
+    const analytics = await executeTool(client, "eisenhower_get_analytics", { days: 7 });
+    assert.equal(analytics.postpone_events_in_window, 1);
+    assert.equal(analytics.q2_to_q1_escalations_in_window, 1);
+    assert.equal(analytics.reopen_events_in_window, 1);
+    assert.ok(analytics.by_tag.some((t) => t.tag === "支付" && t.pending === 1));
+    assert.ok(analytics.by_tag.some((t) => t.tag === "前端" && t.pending === 1));
+    assert.equal(analytics.procrastination_tasks.length, 1);
+    assert.equal(analytics.procrastination_tasks[0].task.id, tPay.id);
+    assert.equal(analytics.procrastination_tasks[0].postpone_count, 1);
+    assert.equal(analytics.procrastination_tasks[0].move_count, 1);
+    assert.equal(analytics.procrastination_tasks[0].reopen_count, 1);
+
+    // 5. Atomic batch_mutate: failing batch rolls back completely; valid batch applies mixed ops atomically.
+    await assert.rejects(
+      () =>
+        executeTool(client, "eisenhower_batch_mutate", {
+          ops: [
+            { action: "create", title: "不应落库的任务", quadrant: 2, tags: ["测试"] },
+            { action: "delete", id: 999999 },
+          ],
+        }),
+      /不存在或已被删除/,
+    );
+    const afterRollback = await executeTool(client, "eisenhower_list_tasks", {});
+    assert.equal(afterRollback.count, 2);
+
+    const batchOk = await executeTool(client, "eisenhower_batch_mutate", {
+      ops: [
+        { action: "create", title: "补齐监控面板", quadrant: 2, tags: ["支付"], recurrence: "weekly" },
+        { action: "complete", id: tWeb.id, done: true },
+        { action: "update", id: tPay.id, priority: 95 },
+      ],
+    });
+    assert.equal(batchOk.ok, true);
+    assert.equal(batchOk.applied, 3);
+    assert.equal(batchOk.created_ids.length, 1);
+    assert.deepEqual(batchOk.updated_ids, [tWeb.id, tPay.id]);
+
+    // 6. Condensed token-efficient digest (daily & weekly) + MCP resources & weekly-digest prompt.
+    const digestWeekly = await executeTool(client, "eisenhower_get_digest", { period: "weekly" });
+    assert.equal(digestWeekly.period, "weekly");
+    assert.equal(digestWeekly.window_days, 7);
+    assert.equal(digestWeekly.summary.completed_in_window, 1);
+    assert.equal(digestWeekly.summary.postpone_events_in_window, 1);
+    assert.equal(digestWeekly.summary.q2_to_q1_escalations_in_window, 1);
+    assert.equal(digestWeekly.completed_highlights.length, 1);
+    assert.equal(digestWeekly.completed_highlights[0].id, tWeb.id);
+    assert.ok(digestWeekly.completed_highlights[0].tags.includes("前端"));
+    assert.equal(digestWeekly.risk_watch.procrastination_top.length, 1);
+    assert.ok(digestWeekly.top_tags.some((t) => t.tag === "支付"));
+
+    const resDigest = await handleRpcMessage(client, {
+      jsonrpc: "2.0",
+      id: 301,
+      method: "resources/read",
+      params: { uri: "eisenhower://digest/weekly" },
+    });
+    assert.equal(JSON.parse(resDigest.result.contents[0].text).period, "weekly");
+
+    const promptWeekly = await handleRpcMessage(client, {
+      jsonrpc: "2.0",
+      id: 302,
+      method: "prompts/get",
+      params: { name: "weekly-digest" },
+    });
+    assert.match(promptWeekly.result.messages[0].content.text, /eisenhower_get_digest/);
+  } finally {
+    await client.close();
+  }
+
+  // 7. CLI parity checks: digest, history, list --tag, batch
+  const runCli = (args) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [path.join(REPO_ROOT, "agent/cli.mjs"), ...args], {
+        env: { ...process.env, EISENHOWER_DB_PATH: dbPath, EISENHOWER_DATA_DIR: dir },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (c) => (out += c));
+      child.stderr.on("data", (c) => (err += c));
+      child.once("exit", (code) => {
+        if (code !== 0) reject(new Error(`CLI failed (${code}): ${err}`));
+        else resolve(JSON.parse(out));
+      });
+    });
+
+  try {
+    const cliDigest = await runCli(["digest", "--period", "weekly", "--db", dbPath]);
+    assert.equal(cliDigest.period, "weekly");
+    assert.equal(cliDigest.summary.completed_in_window, 1);
+
+    const cliByTag = await runCli(["list", "--tag", "支付", "--db", dbPath]);
+    assert.equal(cliByTag.count, 2);
+
+    const cliHistory = await runCli(["history", String(cliByTag.tasks[0].id), "--db", dbPath]);
+    assert.ok(cliHistory.count >= 1);
+
+    const cliBatch = await runCli([
+      "batch",
+      "--ops",
+      JSON.stringify([{ action: "create", title: "CLI 批量创建", quadrant: 3, tags: ["运维"] }]),
+      "--db",
+      dbPath,
+    ]);
+    assert.equal(cliBatch.ok, true);
+    assert.equal(cliBatch.created_ids.length, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

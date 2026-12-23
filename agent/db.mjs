@@ -190,9 +190,13 @@ export function normalizeCreateInput(raw) {
   }
 
   const recurrence = normalizeRecurrence(raw?.recurrence);
+  const finalTitle =
+    Array.isArray(raw?.tags) && raw.tags.length > 0
+      ? appendTagsToTitle(title, description, raw.tags)
+      : title;
 
   return {
-    title,
+    title: finalTitle,
     description,
     quadrant,
     priority,
@@ -201,6 +205,64 @@ export function normalizeCreateInput(raw) {
     due_at: dueAt,
     recurrence,
   };
+}
+
+const TAG_CHAR_RE = /^[\p{L}\p{N}_\-/]+$/u;
+const TAG_PREFIX_RE = /[\s([{,;，；（）【]/;
+
+function normalizeTagToken(raw) {
+  const cleaned = String(raw ?? "").trim().replace(/^#+/, "");
+  if (!cleaned || [...cleaned].length > 32) return null;
+  if (!TAG_CHAR_RE.test(cleaned)) return null;
+  const lower = cleaned.toLowerCase();
+  if (lower === "q1" || lower === "q2" || lower === "q3" || lower === "q4") return null;
+  if (/^\d+$/.test(lower)) return null;
+  return lower;
+}
+
+export function extractTags(title = "", description = "") {
+  const out = [];
+  const seen = new Set();
+  for (const text of [String(title ?? ""), String(description ?? "")]) {
+    const chars = [...text];
+    const len = chars.length;
+    let i = 0;
+    while (i < len) {
+      if (chars[i] === "#") {
+        const validPrefix = i === 0 || TAG_PREFIX_RE.test(chars[i - 1]);
+        if (validPrefix) {
+          let end = i + 1;
+          while (end < len && TAG_CHAR_RE.test(chars[end])) end++;
+          if (end > i + 1) {
+            const candidate = chars.slice(i + 1, end).join("");
+            const norm = normalizeTagToken(candidate);
+            if (norm && !seen.has(norm)) {
+              seen.add(norm);
+              out.push(norm);
+            }
+            i = end;
+            continue;
+          }
+        }
+      }
+      i++;
+    }
+  }
+  return out;
+}
+
+export function appendTagsToTitle(title, description = "", tags = []) {
+  const existing = new Set(extractTags(title, description));
+  let out = String(title ?? "").trim();
+  for (const raw of tags) {
+    const norm = normalizeTagToken(raw);
+    if (norm && !existing.has(norm)) {
+      existing.add(norm);
+      const clean = String(raw ?? "").trim().replace(/^#+/, "");
+      out = out ? `${out} #${clean}` : `#${clean}`;
+    }
+  }
+  return out;
 }
 
 function rowToTask(row) {
@@ -300,6 +362,14 @@ export class AgentTaskDb {
         user_quadrant INTEGER NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS task_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        old_value TEXT,
+        new_value TEXT,
+        created_at INTEGER NOT NULL
+      );
     `);
 
     const cols = new Set(
@@ -339,7 +409,12 @@ export class AgentTaskDb {
       CREATE INDEX IF NOT EXISTS idx_tasks_overdue
         ON tasks(due_at) WHERE done = 0 AND deleted_at IS NULL AND due_at IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_feedback_created_at ON feedback(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_task_events_kind_time ON task_events(kind, created_at DESC);
     `);
+
+    const pruneCutoff = Date.now() - 180 * 24 * 3600 * 1000;
+    this.conn.prepare("DELETE FROM task_events WHERE created_at < ?").run(pruneCutoff);
 
     const wm = this.conn.prepare("SELECT COALESCE(MAX(updated_at), 0) AS wm FROM tasks").get();
     this.lastStamp = Number(wm?.wm ?? 0);
@@ -476,6 +551,16 @@ export class AgentTaskDb {
     const sort = String(query.sort ?? "").trim().toLowerCase();
 
     const kw = String(query.q ?? "").trim().toLowerCase();
+    const wantedTags = [];
+    for (const rawField of [query.tag, query.tags]) {
+      if (rawField === undefined || rawField === null || rawField === "") continue;
+      const parts = Array.isArray(rawField) ? rawField : String(rawField).split(",");
+      for (const p of parts) {
+        const clean = String(p).trim().replace(/^#+/, "").toLowerCase();
+        if (clean && !wantedTags.includes(clean)) wantedTags.push(clean);
+      }
+    }
+    const tagFilter = wantedTags.length ? wantedTags : null;
     const ids =
       typeof query.ids === "string" && query.ids.trim()
         ? new Set(
@@ -587,7 +672,7 @@ export class AgentTaskDb {
                WHERE ${conditions.join(" AND ")}
                ${orderClause}`;
 
-    const pushLimitToSql = limitInt !== null && !kw && !jsIdFilter;
+    const pushLimitToSql = limitInt !== null && !kw && !jsIdFilter && !tagFilter;
     if (pushLimitToSql) {
       sql += " LIMIT ?";
       params.push(limitInt);
@@ -596,13 +681,17 @@ export class AgentTaskDb {
     const statement = useDynamicSql ? this.conn.prepare(sql) : this.stmt(sql);
     const rows = statement.all(...params);
 
-    if (!kw && !jsIdFilter) {
+    if (!kw && !jsIdFilter && !tagFilter) {
       return rows.map(rowToTask);
     }
 
     const out = [];
     for (const row of rows) {
       if (jsIdFilter && !jsIdFilter.has(Number(row.id))) continue;
+      if (tagFilter) {
+        const taskTags = extractTags(row.title, row.description ?? "");
+        if (!tagFilter.some((w) => taskTags.includes(w))) continue;
+      }
       if (kw && !`${row.title} ${row.description ?? ""}`.toLowerCase().includes(kw)) continue;
       out.push(rowToTask(row));
       if (limitInt !== null && out.length >= limitInt) break;
@@ -739,13 +828,49 @@ export class AgentTaskDb {
     }
   }
 
+  recordTaskEvent(taskId, kind, oldValue, newValue, createdAt) {
+    this.stmt(
+      `INSERT INTO task_events (task_id, kind, old_value, new_value, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(
+      Number(taskId),
+      String(kind),
+      oldValue === null || oldValue === undefined ? null : String(oldValue),
+      newValue === null || newValue === undefined ? null : String(newValue),
+      Number(createdAt),
+    );
+  }
+
+  getTaskEvents(taskId, limit = 50) {
+    const cap = clamp(Math.trunc(Number(limit) || 50), 1, 200);
+    const rows = this.stmt(
+      `SELECT id, task_id, kind, old_value, new_value, created_at
+       FROM task_events
+       WHERE task_id = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?`,
+    ).all(Number(taskId), cap);
+    return rows.map((r) => ({
+      id: Number(r.id),
+      task_id: Number(r.task_id),
+      kind: String(r.kind),
+      old_value: r.old_value === null || r.old_value === undefined ? null : String(r.old_value),
+      new_value: r.new_value === null || r.new_value === undefined ? null : String(r.new_value),
+      created_at: Number(r.created_at),
+    }));
+  }
+
   patchTaskWithNext(id, patch) {
     const existing = this.getTask(id);
     if (!existing) throw new Error("任务不存在或已被删除");
-    const title = patch.title !== undefined ? String(patch.title).trim() : existing.title;
-    if (!title) throw new Error("任务标题不能为空");
+    const baseTitle = patch.title !== undefined ? String(patch.title).trim() : existing.title;
+    if (!baseTitle) throw new Error("任务标题不能为空");
     const description =
       patch.description !== undefined ? String(patch.description) : existing.description;
+    const title =
+      Array.isArray(patch.tags) && patch.tags.length > 0
+        ? appendTagsToTitle(baseTitle, description, patch.tags)
+        : baseTitle;
     const quadrant =
       patch.quadrant !== undefined ? validQuadrant(patch.quadrant) : existing.quadrant;
     if (!quadrant) throw new Error("无效象限");
@@ -770,6 +895,13 @@ export class AgentTaskDb {
            updated_at = ?, updated_by = ?
        WHERE id = ? AND deleted_at IS NULL`,
     ).run(title, description, quadrant, priority, dueAt, recurrence, now, device, Number(id));
+
+    if (existing.quadrant !== quadrant) {
+      this.recordTaskEvent(id, "quadrant_moved", existing.quadrant, quadrant, now);
+    }
+    if (existing.due_at !== null && dueAt !== null && dueAt > existing.due_at) {
+      this.recordTaskEvent(id, "due_postponed", existing.due_at, dueAt, now);
+    }
 
     let nextTask = null;
     if (typeof patch.done === "boolean") {
@@ -820,6 +952,10 @@ export class AgentTaskDb {
          SET done = ?, completed_at = ?, updated_at = ?, updated_by = ?
          WHERE id = ? AND deleted_at IS NULL`,
       ).run(targetDone ? 1 : 0, completedAt, now, device, numId);
+
+      if (wasDone && !targetDone) {
+        this.recordTaskEvent(numId, "reopened", "1", "0", now);
+      }
 
       let nextTask = null;
       if (targetDone && row.recurrence) {
@@ -926,6 +1062,7 @@ export class AgentTaskDb {
     if (!Array.isArray(moves) || moves.length === 0) return;
     const now = this.nextStamp();
     const device = this.deviceId();
+    const getQ = this.stmt("SELECT quadrant FROM tasks WHERE id = ? AND deleted_at IS NULL");
     const stmt = this.stmt(
       `UPDATE tasks
        SET quadrant = ?, priority = ?, updated_at = ?, updated_by = ?
@@ -937,8 +1074,12 @@ export class AgentTaskDb {
         const q = validQuadrant(m.quadrant);
         if (!q) throw new Error("无效象限");
         const p = clamp(Number(m.priority), 0, 100);
+        const prev = getQ.get(Number(m.id));
         const info = stmt.run(q, p, now, device, Number(m.id));
         if (info.changes === 0) throw new Error(`任务 #${m.id} 不存在或已被删除`);
+        if (prev && Number(prev.quadrant) !== q) {
+          this.recordTaskEvent(Number(m.id), "quadrant_moved", Number(prev.quadrant), q, now);
+        }
       }
       this.conn.exec("COMMIT");
     } catch (err) {
@@ -1192,6 +1333,16 @@ export class AgentTaskDb {
       4: { pending: 0, overdue: 0, created_in_window: 0, completed_in_window: 0, _sum: 0, _cnt: 0 },
     };
     const staleTasks = [];
+    const tagMap = new Map();
+    const pendingById = new Map();
+    const getTagBucket = (tag) => {
+      let b = tagMap.get(tag);
+      if (!b) {
+        b = { tag, pending: 0, overdue: 0, created_in_window: 0, completed_in_window: 0, _sum: 0, _cnt: 0 };
+        tagMap.set(tag, b);
+      }
+      return b;
+    };
 
     const rows = this.stmt(
       `SELECT id, title, description, quadrant, priority,
@@ -1209,11 +1360,18 @@ export class AgentTaskDb {
       const task = rowToTask(row);
       const qBucket = byQuad[task.quadrant];
       const hasRec = Boolean(task.recurrence);
+      const tags = extractTags(task.title, task.description);
 
       if (!isDone && !isDeleted) {
+        const isOverdue = task.due_at !== null && task.due_at < now;
         if (qBucket) {
           qBucket.pending++;
-          if (task.due_at !== null && task.due_at < now) qBucket.overdue++;
+          if (isOverdue) qBucket.overdue++;
+        }
+        for (const tag of tags) {
+          const tb = getTagBucket(tag);
+          tb.pending++;
+          if (isOverdue) tb.overdue++;
         }
         if (hasRec) recurringActive++;
         if (task.created_at <= staleCutoff) {
@@ -1222,11 +1380,13 @@ export class AgentTaskDb {
             age_days: Math.max(0, Math.floor((now - task.created_at) / dayMs)),
           });
         }
+        pendingById.set(task.id, task);
       }
 
       if (task.created_at >= windowStart) {
         createdInWindow++;
         if (qBucket) qBucket.created_in_window++;
+        for (const tag of tags) getTagBucket(tag).created_in_window++;
         const idx = dateIndex.get(localDateKey(task.created_at));
         if (idx !== undefined) dailySeries[idx].created++;
       } else if (task.created_at >= prevStart) {
@@ -1243,12 +1403,21 @@ export class AgentTaskDb {
           if (idx !== undefined) dailySeries[idx].completed++;
           const dow = (new Date(doneAt).getDay() + 6) % 7; // Monday = 0 .. Sunday = 6
           weekdayCompleted[dow]++;
+          let cycleHrs = null;
           if (doneAt >= task.created_at) {
-            const hrs = (doneAt - task.created_at) / 3600000;
-            allCycles.push(hrs);
+            cycleHrs = (doneAt - task.created_at) / 3600000;
+            allCycles.push(cycleHrs);
             if (qBucket) {
-              qBucket._sum += hrs;
+              qBucket._sum += cycleHrs;
               qBucket._cnt++;
+            }
+          }
+          for (const tag of tags) {
+            const tb = getTagBucket(tag);
+            tb.completed_in_window++;
+            if (cycleHrs !== null) {
+              tb._sum += cycleHrs;
+              tb._cnt++;
             }
           }
           if (task.due_at !== null) {
@@ -1258,6 +1427,40 @@ export class AgentTaskDb {
         } else if (doneAt >= prevStart) {
           prevCompleted++;
         }
+      }
+    }
+
+    let postponeEventsInWindow = 0;
+    let q2ToQ1EscalationsInWindow = 0;
+    let reopenEventsInWindow = 0;
+    const procMap = new Map();
+    const evRows = this.stmt(
+      "SELECT task_id, kind, old_value, new_value, created_at FROM task_events",
+    ).all();
+    for (const ev of evRows) {
+      const taskId = Number(ev.task_id);
+      const kind = String(ev.kind);
+      const oldVal = ev.old_value === null || ev.old_value === undefined ? null : String(ev.old_value);
+      const newVal = ev.new_value === null || ev.new_value === undefined ? null : String(ev.new_value);
+      const createdAt = Number(ev.created_at);
+
+      if (createdAt >= windowStart) {
+        if (kind === "due_postponed") postponeEventsInWindow++;
+        else if (kind === "reopened") reopenEventsInWindow++;
+        else if (kind === "quadrant_moved" && oldVal === "2" && newVal === "1") {
+          q2ToQ1EscalationsInWindow++;
+        }
+      }
+      if (pendingById.has(taskId)) {
+        let entry = procMap.get(taskId);
+        if (!entry) {
+          entry = { postpone_count: 0, move_count: 0, reopen_count: 0, last_event_at: 0 };
+          procMap.set(taskId, entry);
+        }
+        if (kind === "due_postponed") entry.postpone_count++;
+        else if (kind === "quadrant_moved") entry.move_count++;
+        else if (kind === "reopened") entry.reopen_count++;
+        if (createdAt > entry.last_event_at) entry.last_event_at = createdAt;
       }
     }
 
@@ -1304,6 +1507,40 @@ export class AgentTaskDb {
       };
     }
 
+    const byTag = [...tagMap.values()]
+      .map((b) => ({
+        tag: b.tag,
+        pending: b.pending,
+        overdue: b.overdue,
+        created_in_window: b.created_in_window,
+        completed_in_window: b.completed_in_window,
+        avg_cycle_hours: b._cnt > 0 ? Math.round((b._sum / b._cnt) * 10) / 10 : null,
+      }))
+      .sort(
+        (a, b) =>
+          b.pending + b.completed_in_window - (a.pending + a.completed_in_window) ||
+          b.pending - a.pending ||
+          a.tag.localeCompare(b.tag),
+      )
+      .slice(0, 30);
+
+    const procrastinationTasks = [];
+    for (const [taskId, stats] of procMap.entries()) {
+      if (stats.postpone_count + stats.move_count + stats.reopen_count === 0) continue;
+      const task = pendingById.get(taskId);
+      if (task) {
+        procrastinationTasks.push({
+          task,
+          ...stats,
+        });
+      }
+    }
+    procrastinationTasks.sort((a, b) => {
+      const aScore = a.postpone_count * 3 + a.reopen_count * 2 + a.move_count;
+      const bScore = b.postpone_count * 3 + b.reopen_count * 2 + b.move_count;
+      return bScore - aScore || b.last_event_at - a.last_event_at || a.task.id - b.task.id;
+    });
+
     staleTasks.sort(
       (a, b) => b.age_days - a.age_days || a.task.quadrant - b.task.quadrant || a.task.id - b.task.id,
     );
@@ -1328,10 +1565,294 @@ export class AgentTaskDb {
       recurring_active_count: recurringActive,
       recurring_completed_in_window: recurringCompleted,
       deleted_count: deletedCount,
+      postpone_events_in_window: postponeEventsInWindow,
+      q2_to_q1_escalations_in_window: q2ToQ1EscalationsInWindow,
+      reopen_events_in_window: reopenEventsInWindow,
       by_quadrant: byQuadrantOut,
+      by_tag: byTag,
       daily_series: dailySeries,
       stale_tasks: staleTasks.slice(0, 20),
+      procrastination_tasks: procrastinationTasks.slice(0, 15),
     };
+  }
+
+  getDigest({ period = "daily", days } = {}) {
+    const normPeriod = String(period ?? "").trim().toLowerCase() === "weekly" ? "weekly" : "daily";
+    const windowDays = clamp(
+      Math.trunc(Number(days) || (normPeriod === "weekly" ? 7 : 1)),
+      1,
+      365,
+    );
+    const analytics = this.getAnalytics({ days: windowDays, staleDays: 7 });
+    const triage = this.buildTriage();
+    const learningFull = this.getLearningStats();
+
+    const toBrief = (t) => ({
+      id: t.id,
+      title: t.title,
+      quadrant: t.quadrant,
+      due_at: t.due_at,
+      recurrence: t.recurrence,
+      tags: extractTags(t.title, t.description),
+    });
+
+    const focusTop = [];
+    const seenFocus = new Set();
+    for (const t of [...triage.overdue, ...triage.due_today, ...triage.q1_focus]) {
+      if (focusTop.length >= 5) break;
+      if (!seenFocus.has(t.id)) {
+        seenFocus.add(t.id);
+        focusTop.push(toBrief(t));
+      }
+    }
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const firstDayDate = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (windowDays - 1));
+    const windowStart = firstDayDate.getTime();
+    const completedHighlights = this.filterTasks({
+      done: true,
+      completed_after: windowStart,
+      sort: "completed_desc",
+      limit: 15,
+    }).map(toBrief);
+
+    const totalPending = Object.values(analytics.by_quadrant).reduce((s, q) => s + q.pending, 0);
+
+    return {
+      generated_at: analytics.generated_at,
+      period: normPeriod,
+      window_days: windowDays,
+      summary: {
+        pending: totalPending,
+        overdue: triage.overdue.length,
+        due_today: triage.due_today.length,
+        created_in_window: analytics.created_in_window,
+        completed_in_window: analytics.completed_in_window,
+        prev_completed_in_window: analytics.prev_completed_in_window,
+        net_backlog_delta: analytics.net_backlog_delta,
+        on_time_rate: analytics.on_time_rate,
+        current_streak_days: analytics.current_streak_days,
+        postpone_events_in_window: analytics.postpone_events_in_window,
+        q2_to_q1_escalations_in_window: analytics.q2_to_q1_escalations_in_window,
+      },
+      focus_top: focusTop,
+      completed_highlights: completedHighlights,
+      risk_watch: {
+        stale_top: analytics.stale_tasks.slice(0, 5),
+        procrastination_top: analytics.procrastination_tasks.slice(0, 5),
+        promote_candidates_count: triage.promote_candidates.length,
+      },
+      top_tags: analytics.by_tag.slice(0, 8),
+      learning: {
+        total_corrections: learningFull.total_corrections,
+        accuracy_rate: learningFull.accuracy_rate,
+        importance_bias: learningFull.importance_bias,
+        urgency_bias: learningFull.urgency_bias,
+      },
+    };
+  }
+
+  executeBatchOps(ops) {
+    if (!Array.isArray(ops) || ops.length === 0) throw new Error("ops 不能为空");
+    if (ops.length > 100) throw new Error("单次批量操作不能超过 100 条");
+
+    const device = this.deviceId();
+    const createdIds = [];
+    const updatedIds = [];
+    const deletedIds = [];
+    const restoredIds = [];
+    const spawnedTasks = [];
+
+    this.conn.exec("BEGIN");
+    try {
+      for (let idx = 0; idx < ops.length; idx++) {
+        const op = ops[idx] || {};
+        const action = String(op.action ?? "").trim().toLowerCase();
+        const targetId = op.id !== undefined ? Number(op.id) : op.task_id !== undefined ? Number(op.task_id) : null;
+
+        if (action === "create") {
+          const input = normalizeCreateInput(op);
+          const now = this.nextStamp();
+          const uid = crypto.randomUUID();
+          const info = this.stmt(
+            `INSERT INTO tasks
+               (title, description, quadrant, priority, importance_score, urgency_score,
+                done, created_at, uid, updated_at, updated_by, due_at, recurrence)
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            input.title,
+            input.description,
+            input.quadrant,
+            input.priority,
+            input.importance_score,
+            input.urgency_score,
+            now,
+            uid,
+            now,
+            device,
+            input.due_at,
+            input.recurrence,
+          );
+          createdIds.push(Number(info.lastInsertRowid));
+        } else if (action === "update" || action === "move" || action === "complete") {
+          if (!Number.isFinite(targetId)) throw new Error(`第 ${idx + 1} 项 ${action} 缺少 id`);
+          const row = this.stmt(
+            `SELECT id, uid, title, description, quadrant, priority,
+                    importance_score, urgency_score, done, created_at,
+                    completed_at, due_at, recurrence
+             FROM tasks WHERE id = ? AND deleted_at IS NULL`,
+          ).get(targetId);
+          if (!row) throw new Error(`第 ${idx + 1} 项任务 #${targetId} 不存在或已被删除`);
+
+          const existing = rowToTask(row);
+          const baseTitle =
+            typeof op.title === "string" && op.title.trim() ? op.title.trim() : existing.title;
+          const newDesc = op.description !== undefined ? String(op.description) : existing.description;
+          const newTitle =
+            Array.isArray(op.tags) && op.tags.length > 0
+              ? appendTagsToTitle(baseTitle, newDesc, op.tags)
+              : baseTitle;
+          const newQ = op.quadrant !== undefined ? validQuadrant(op.quadrant) : existing.quadrant;
+          if (!newQ) throw new Error(`第 ${idx + 1} 项无效象限`);
+          const newP = op.priority !== undefined ? clamp(Number(op.priority), 0, 100) : existing.priority;
+          const newDue = Object.prototype.hasOwnProperty.call(op, "due_at")
+            ? op.due_at === null
+              ? null
+              : Math.trunc(Number(op.due_at))
+            : existing.due_at;
+          if (newDue !== null && (!Number.isFinite(newDue) || newDue <= 0)) {
+            throw new Error(`第 ${idx + 1} 项截止时间无效`);
+          }
+          const newRec = Object.prototype.hasOwnProperty.call(op, "recurrence")
+            ? normalizeRecurrence(op.recurrence)
+            : existing.recurrence;
+
+          const now = this.nextStamp();
+          const needsFields =
+            newTitle !== existing.title ||
+            newDesc !== existing.description ||
+            newQ !== existing.quadrant ||
+            newP !== existing.priority ||
+            newDue !== existing.due_at ||
+            newRec !== existing.recurrence;
+          if (needsFields) {
+            this.stmt(
+              `UPDATE tasks
+               SET title = ?, description = ?, quadrant = ?, priority = ?, due_at = ?, recurrence = ?,
+                   updated_at = ?, updated_by = ?
+               WHERE id = ? AND deleted_at IS NULL`,
+            ).run(newTitle, newDesc, newQ, newP, newDue, newRec, now, device, targetId);
+            if (existing.quadrant !== newQ) {
+              this.recordTaskEvent(targetId, "quadrant_moved", existing.quadrant, newQ, now);
+            }
+            if (existing.due_at !== null && newDue !== null && newDue > existing.due_at) {
+              this.recordTaskEvent(targetId, "due_postponed", existing.due_at, newDue, now);
+            }
+          }
+
+          const targetDone =
+            action === "complete"
+              ? op.done !== undefined
+                ? Boolean(op.done)
+                : true
+              : typeof op.done === "boolean"
+                ? op.done
+                : null;
+          if (targetDone !== null && targetDone !== existing.done) {
+            const doneStamp = this.nextStamp();
+            const completedAt = targetDone ? doneStamp : null;
+            this.stmt(
+              `UPDATE tasks SET done = ?, completed_at = ?, updated_at = ?, updated_by = ?
+               WHERE id = ? AND deleted_at IS NULL`,
+            ).run(targetDone ? 1 : 0, completedAt, doneStamp, device, targetId);
+            if (existing.done && !targetDone) {
+              this.recordTaskEvent(targetId, "reopened", "1", "0", doneStamp);
+            } else if (!existing.done && targetDone && newRec) {
+              const nextDue = nextRecurrenceDueAt(newDue, newRec, doneStamp);
+              if (nextDue !== null) {
+                const childUid = deterministicRecurrenceUid(row.uid, nextDue);
+                const exists = this.stmt("SELECT 1 AS hit FROM tasks WHERE uid = ? LIMIT 1").get(childUid);
+                if (!exists) {
+                  const nextNow = this.nextStamp();
+                  const info = this.stmt(
+                    `INSERT INTO tasks
+                       (title, description, quadrant, priority, importance_score, urgency_score,
+                        done, created_at, uid, updated_at, updated_by, due_at, recurrence)
+                     VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+                  ).run(
+                    newTitle,
+                    newDesc,
+                    newQ,
+                    newP,
+                    existing.importance_score,
+                    existing.urgency_score,
+                    nextNow,
+                    childUid,
+                    nextNow,
+                    device,
+                    nextDue,
+                    newRec,
+                  );
+                  spawnedTasks.push({
+                    id: Number(info.lastInsertRowid),
+                    title: newTitle,
+                    description: newDesc,
+                    quadrant: newQ,
+                    priority: newP,
+                    importance_score: existing.importance_score,
+                    urgency_score: existing.urgency_score,
+                    done: false,
+                    created_at: nextNow,
+                    completed_at: null,
+                    due_at: nextDue,
+                    recurrence: newRec,
+                  });
+                }
+              }
+            }
+          }
+          updatedIds.push(targetId);
+        } else if (action === "delete") {
+          if (!Number.isFinite(targetId)) throw new Error(`第 ${idx + 1} 项 delete 缺少 id`);
+          const now = this.nextStamp();
+          const info = this.stmt(
+            `UPDATE tasks SET deleted_at = ?, updated_at = ?, updated_by = ?
+             WHERE id = ? AND deleted_at IS NULL`,
+          ).run(now, now, device, targetId);
+          if (Number(info.changes ?? 0) === 0) {
+            throw new Error(`第 ${idx + 1} 项任务 #${targetId} 不存在或已被删除`);
+          }
+          deletedIds.push(targetId);
+        } else if (action === "restore") {
+          if (!Number.isFinite(targetId)) throw new Error(`第 ${idx + 1} 项 restore 缺少 id`);
+          const now = this.nextStamp();
+          const info = this.stmt(
+            `UPDATE tasks SET deleted_at = NULL, updated_at = ?, updated_by = ?
+             WHERE id = ? AND deleted_at IS NOT NULL`,
+          ).run(now, device, targetId);
+          if (Number(info.changes ?? 0) === 0) {
+            throw new Error(`第 ${idx + 1} 项任务 #${targetId} 不在回收站中`);
+          }
+          restoredIds.push(targetId);
+        } else {
+          throw new Error(`第 ${idx + 1} 项不支持的操作类型: ${action}`);
+        }
+      }
+      this.conn.exec("COMMIT");
+      return {
+        ok: true,
+        applied: ops.length,
+        created_ids: createdIds,
+        updated_ids: updatedIds,
+        deleted_ids: deletedIds,
+        restored_ids: restoredIds,
+        spawned_tasks: spawnedTasks,
+      };
+    } catch (err) {
+      this.conn.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   buildContext({ includeDone = false, maxPerQuadrant = 30, recentEvents = [] } = {}) {

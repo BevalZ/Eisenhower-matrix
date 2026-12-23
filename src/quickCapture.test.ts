@@ -40,5 +40,14 @@ describe("parseQuickCapture", () => {
     expect(res.title).toBe("#q1 明天");
     expect(res.quadrant).toBe(1);
     expect(res.dueAt).not.toBeNull();
+    expect(res.tags).toEqual([]);
+  });
+
+  it("extracts #tags while keeping them visible in title and ignoring #q1..#q4 / numeric hashes", () => {
+    const res = parseQuickCapture("明天 修复回调超时 #支付 #API #q1 #123 每周", now);
+    expect(res.title).toBe("修复回调超时 #支付 #API #123");
+    expect(res.quadrant).toBe(1);
+    expect(res.recurrence).toBe("weekly");
+    expect(res.tags).toEqual(["支付", "api"]);
   });
 });

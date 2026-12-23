@@ -540,6 +540,12 @@ export class StandaloneAgentServer {
       return this.db.getLearningStats();
     }
 
+    if (method === "GET" && pathname === "/v1/digest") {
+      const period = query.period || "daily";
+      const days = query.days ? Number(query.days) : undefined;
+      return this.db.getDigest({ period, days });
+    }
+
     if (method === "GET" && pathname === "/v1/triage") {
       return this.db.buildTriage();
     }
@@ -609,6 +615,11 @@ export class StandaloneAgentServer {
       const restored = this.db.restoreTasks(ids);
       const tasks = this.db.getTasksByIds(ids);
       return { ok: true, restored, tasks };
+    }
+
+    if (method === "POST" && pathname === "/v1/tasks/batch") {
+      const body = await readJsonBody(req);
+      return this.db.executeBatchOps(body.ops);
     }
 
     if (method === "GET" && pathname === "/v1/popup/state") {
@@ -789,6 +800,13 @@ export class StandaloneAgentServer {
 
     if (pathname.startsWith("/v1/tasks/")) {
       const rest = pathname.slice("/v1/tasks/".length);
+      if (method === "GET" && rest.endsWith("/events")) {
+        const id = Number(rest.slice(0, -"/events".length));
+        if (!Number.isInteger(id)) throw new Error("无效的任务 id");
+        const limit = query.limit ? Number(query.limit) : 50;
+        const events = this.db.getTaskEvents(id, limit);
+        return { task_id: id, count: events.length, events };
+      }
       if (method === "POST" && rest.endsWith("/toggle")) {
         const id = Number(rest.slice(0, -"/toggle".length));
         const { task, next_task } = this.db.toggleDoneWithNext(id);
