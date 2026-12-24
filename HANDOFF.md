@@ -11,14 +11,11 @@
 
 ## 0. 当前状态（一句话）
 
-桌面端（Windows/macOS/Linux）与 **Android 端**功能齐备，代码在 `main`；所有安装包与 APK 都由 **GitHub Actions 远程构建**，本机不需要也不应该打包。Android **已配置正式签名**（上传密钥在仓库 Secrets 里），每次构建产出签名 APK + AAB。
+项目已归档至 **`v3.10.0`**，完整功能清单、全部代码文件索引、接口矩阵与复现/打包指南统一收录在 **[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md)**。桌面端（Windows/macOS/Linux）与 Android 端功能齐备，代码在 `main`，所有正式安装包由 GitHub Actions 远程构建。
 
-- 版本：工作区 `3.4.4`（三处版本一致；本轮新增 Agent 友好改造，未发布）。详见 [Agent 接入指南](docs/agent-integration.md) 与 [性能报告](docs/performance.md)。
-- 最新发布：[Release v3.4.2](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.4.2)（详见第 8 轮）
-- 上一个发布：[Release v3.4.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.4.0)（`03d4083`，Android 资产已替换为签名版）
+- **当前版本 & 最新正式发布**：`3.10.0` · [Release v3.10.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.10.0)（全平台 7 项产物含 `SHA256SUMS.txt` 已发布）
+- **归档说明**：见根目录 [PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md)（本文件保留作为早期历史交接与 Android 签名排障记录）
 - Android 签名：密钥库备份在 `D:\Github_repos\Hydens\android-signing\`（PKCS12 + 口令说明 + 生成脚本），证书 SHA-256 `A3:58:FA:49:…:62:A9`；**这份备份需要你自己再存一份**，丢了无法用同一签名更新已分发的应用
-- Android 验证基准：v3.4.1 的 [Android run 37559960499](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/37559960499) ✅（图标渲染 + PKCS12 识别 + 证书指纹一致）与 [Release run 37559960546](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/37559960546) ✅；签名链路首次验证 [run 37555424774](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/37555424774) ✅
-- `main` 当前基线（commit `6a9948a`）：`Android` 工作流走 release + 签名路径并会自动把 APK/AAB 挂到 tag 的 Release
 
 ---
 
