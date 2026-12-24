@@ -1,6 +1,8 @@
 # Eisenhower Matrix — 项目归档全景文档（v3.10.0）
 
 > 本文档为 **Eisenhower Matrix** 截至 **v3.10.0** 的完整功能与代码归档基准。仓库内仅保留可复现、可直接打包的核心源码、配置、锁文件、测试与 CI/CD 工作流；后续可在任意环境直接 `git clone` → `npm ci` → 测试/打包，或在现有代码基础上继续演进，无需重写。
+>
+> **新 Agent 快速接手二开**：请优先阅读根目录的 **[`AGENT_HANDOFF.md`](AGENT_HANDOFF.md)**（含启动检查清单、改码路由表、7 条工程红线、CI 踩坑与标准发版命令）。
 
 - **当前版本**：`3.10.0`（Tag：`v3.10.0`，Release：https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.10.0）
 - **技术栈**：Vue 3 + TypeScript + Vite（零 UI 框架、手写 CSS） · Tauri v2 + Rust + SQLite (`rusqlite`) · Node.js 22+ (`node:sqlite`) Agent Standalone / MCP / CLI
