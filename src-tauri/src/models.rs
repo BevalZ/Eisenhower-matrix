@@ -456,6 +456,16 @@ pub struct BackupData {
     pub tasks: Vec<BackupTask>,
     #[serde(default)]
     pub workspace: WorkspaceData,
+    /// Local-only reservations for children that have left a parent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_child_slots: Vec<ChildSlot>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChildSlot {
+    pub parent_uid: String,
+    pub child_uid: String,
+    pub slot: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1130,6 +1140,9 @@ pub struct StoredWorkspace {
     pub group_uid: Option<String>,
     pub archived_at: Option<i64>,
     pub origin_uid: Option<String>,
+    /// Preferred suffix under the current parent. Never used to identify a task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_slot: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

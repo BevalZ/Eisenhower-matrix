@@ -319,13 +319,18 @@ impl Db {
     // ---- Backup / Restore ----
 
     pub fn export_all(&self) -> Result<String, String> {
-        let (tasks,workspace) = {
+        let (tasks, workspace, previous_child_slots) = {
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-            let tx = conn.transaction().map_err(|e|e.to_string())?;
-            (backup_tasks(&tx, false)?,workspace::snapshot(&tx,0,true)?)
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            (
+                backup_tasks(&tx)?,
+                workspace::snapshot(&tx, 0, true)?,
+                previous_child_slots(&tx)?,
+            )
         };
         let backup = BackupData {
             workspace,
+            previous_child_slots,
             version: 2,
             exported_at: Utc::now().timestamp_millis(),
             tasks,
@@ -362,7 +367,7 @@ impl Db {
             if !seen_ids.insert(task.id) {
                 return Err(format!("备份中存在重复任务 id: {}", task.id));
             }
-            if !task.uid.is_empty() && !seen_uids.insert(task.uid.clone()) {
+            if !task.uid.trim().is_empty() && !seen_uids.insert(task.uid.trim()) {
                 return Err(format!("备份中存在重复任务 uid: {}", task.uid));
             }
             validate_text(&task.title, &task.description)?;
@@ -382,13 +387,34 @@ impl Db {
         workspace::merge(&tx,&backup.workspace)?;
         tx.execute("DELETE FROM tasks", params![]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM sync_peers", params![]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM task_child_slots", []).map_err(|e| e.to_string())?;
+
+        // Reserve explicit suffixes before any insert trigger can take them.
+        // Older backups get the same ID order as the initial SQLite migration.
+        let mut tasks: Vec<_> = backup.tasks.iter().collect();
+        tasks.sort_unstable_by_key(|t| t.id);
+        for task in &tasks {
+            reserve_child_slot(
+                &tx,
+                task.links.as_ref(),
+                task.uid.trim(),
+                task.workspace.child_slot,
+            )?;
+        }
+        for old in &backup.previous_child_slots {
+            if seen_uids.contains(old.parent_uid.as_str())
+                && seen_uids.contains(old.child_uid.as_str())
+            {
+                reserve_slot(&tx, &old.parent_uid, &old.child_uid, old.slot)?;
+            }
+        }
         let mut insert = tx.prepare_cached(
             "INSERT INTO tasks (id, title, description, quadrant, priority,
              importance_score, urgency_score, done, created_at, completed_at,
              uid, updated_at, updated_by, deleted_at, due_at, recurrence, links)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
         ).map_err(|e| e.to_string())?;
-        for t in &backup.tasks {
+        for t in tasks {
             let uid = if t.uid.trim().is_empty() {
                 uuid::Uuid::new_v4().to_string()
             } else {
@@ -2412,6 +2438,9 @@ impl Db {
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             if has_workspace { applied += workspace::merge(&tx,workspace)?; }
+            // Only winning changes can reserve numbers. Reserve them all before
+            // allocating fallbacks so a collision cannot displace a later sibling.
+            let mut changes = Vec::with_capacity(chunk.len());
             for &remote in chunk {
                 let local = tx
                     .prepare_cached("SELECT updated_at, updated_by FROM tasks WHERE uid = ?1")
@@ -2426,8 +2455,17 @@ impl Db {
                     (remote.updated_at, remote.updated_by.as_str()) <= (*at, by.as_str())) {
                     continue;
                 }
+                reserve_child_slot(
+                    &tx,
+                    remote.links.as_ref(),
+                    &remote.uid,
+                    remote.workspace.child_slot,
+                )?;
+                changes.push((remote, local.is_none()));
+            }
+            for (remote, is_new) in changes {
                 let normalized_rec = normalize_recurrence(remote.recurrence.as_deref())?;
-                if local.is_none() {
+                if is_new {
                     tx.prepare_cached(
                         "INSERT INTO tasks
                             (title, description, quadrant, priority, importance_score, urgency_score,
@@ -2807,55 +2845,111 @@ fn write_stored(conn:&Connection,uid:&str,done:bool,w:&StoredWorkspace)->Result<
     Ok(())
 }
 
-fn read_stored(row:&Row<'_>,start:usize)->rusqlite::Result<StoredWorkspace>{
-    Ok(StoredWorkspace{status:row.get(start)?,group_uid:row.get(start+1)?,archived_at:row.get(start+2)?,origin_uid:row.get(start+3)?})
+// Current suffixes travel with the task in both snapshot formats. Always
+// read them from the live mapping, even when a peer sent a different hint.
+const SNAPSHOT_COLUMNS: &str = "uid, title, description, quadrant, priority, importance_score,
+    urgency_score, done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at,
+    recurrence, links, status, group_uid, archived_at, origin_uid,
+    CASE WHEN links IS NOT NULL THEN (
+        SELECT slot FROM task_child_slots
+        WHERE parent_uid = json_extract(tasks.links, '$.parent_uid') AND child_uid = tasks.uid
+    ) END AS child_slot";
+
+fn reserve_child_slot(
+    conn: &Connection,
+    links: Option<&StoredLinks>,
+    uid: &str,
+    slot: Option<i64>,
+) -> Result<(), String> {
+    if let (Some(parent), Some(slot)) = (links.and_then(|l| l.parent_uid.as_deref()), slot) {
+        reserve_slot(conn, parent, uid, slot)?;
+    }
+    Ok(())
 }
 
-fn backup_tasks(conn: &Connection, include_deleted: bool) -> Result<Vec<BackupTask>, String> {
-    let sql = if include_deleted {
-        "SELECT id, title, description, quadrant, priority, importance_score, urgency_score,
-                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence, links, status, group_uid, archived_at, origin_uid
-         FROM tasks"
-    } else {
-        "SELECT id, title, description, quadrant, priority, importance_score, urgency_score,
-                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence, links, status, group_uid, archived_at, origin_uid
-         FROM tasks WHERE deleted_at IS NULL"
-    };
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+fn reserve_slot(conn: &Connection, parent: &str, child: &str, slot: i64) -> Result<(), String> {
+    // Ignore unusable hints and keep ample headroom for max(slot) + 1
+    // in SQLite and for exact integer values in the Node bridge.
+    if parent.is_empty()
+        || child.is_empty()
+        || parent == child
+        || !(1..=i64::from(u32::MAX)).contains(&slot)
+    {
+        return Ok(());
+    }
+    // Both unique constraints matter: keep a child's existing number and
+    // never evict a sibling. The normal triggers allocate any missing number.
+    conn.prepare_cached(
+        "INSERT INTO task_child_slots (parent_uid, child_uid, slot)
+         VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+    )
+    .map_err(|e| e.to_string())?
+    .execute(params![parent, child, slot])
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn previous_child_slots(conn: &Connection) -> Result<Vec<ChildSlot>, String> {
+    // Only back up past relationships between tasks included in this export.
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.parent_uid, s.child_uid, s.slot FROM task_child_slots s
+             JOIN tasks p ON p.uid = s.parent_uid AND p.deleted_at IS NULL
+             JOIN tasks c ON c.uid = s.child_uid AND c.deleted_at IS NULL
+             WHERE json_extract(c.links, '$.parent_uid') IS NOT s.parent_uid",
+        )
+        .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |row| {
-            Ok(BackupTask {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                description: row.get(2)?,
-                quadrant: row.get(3)?,
-                priority: row.get(4)?,
-                importance_score: row.get(5)?,
-                urgency_score: row.get(6)?,
-                done: row.get::<_, i64>(7)? != 0,
-                created_at: row.get(8)?,
-                completed_at: row.get(9)?,
-                uid: row.get(10)?,
-                updated_at: row.get(11)?,
-                updated_by: row.get(12)?,
-                deleted_at: row.get(13)?,
-                due_at: row.get(14)?,
-                recurrence: row.get(15)?,
-                links: planning::read_links(row, 16)?,
-                workspace: read_stored(row,17)?,
+            Ok(ChildSlot {
+                parent_uid: row.get(0)?,
+                child_uid: row.get(1)?,
+                slot: row.get(2)?,
             })
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+fn backup_task(id: i64, t: SyncTask) -> BackupTask {
+    BackupTask {
+        id,
+        title: t.title,
+        description: t.description,
+        quadrant: t.quadrant,
+        priority: t.priority,
+        importance_score: t.importance_score,
+        urgency_score: t.urgency_score,
+        done: t.done,
+        created_at: t.created_at,
+        completed_at: t.completed_at,
+        uid: t.uid,
+        updated_at: t.updated_at,
+        updated_by: t.updated_by,
+        deleted_at: t.deleted_at,
+        due_at: t.due_at,
+        recurrence: t.recurrence,
+        workspace: t.workspace,
+        links: t.links,
+    }
+}
+
+fn backup_tasks(conn: &Connection) -> Result<Vec<BackupTask>, String> {
+    let sql = format!("SELECT {SNAPSHOT_COLUMNS}, id FROM tasks WHERE deleted_at IS NULL");
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(backup_task(row.get("id")?, read_sync_task(row)?))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 fn sync_tasks(conn: &Connection) -> Result<Vec<SyncTask>, String> {
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT uid, title, description, quadrant, priority, importance_score, urgency_score,
-                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence, links, status, group_uid, archived_at, origin_uid
-             FROM tasks",
-        )
+        .prepare_cached(&format!("SELECT {SNAPSHOT_COLUMNS} FROM tasks"))
         .map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], read_sync_task).map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -2863,13 +2957,9 @@ fn sync_tasks(conn: &Connection) -> Result<Vec<SyncTask>, String> {
 
 fn sync_tasks_since(conn: &Connection, since: i64) -> Result<Vec<SyncTask>, String> {
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT uid, title, description, quadrant, priority, importance_score, urgency_score,
-                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence, links, status, group_uid, archived_at, origin_uid
-             FROM tasks
-             WHERE updated_at > ?1
-             ORDER BY updated_at ASC, id ASC",
-        )
+        .prepare_cached(&format!(
+            "SELECT {SNAPSHOT_COLUMNS} FROM tasks WHERE updated_at > ?1 ORDER BY updated_at ASC, id ASC"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![since], read_sync_task)
@@ -2885,30 +2975,12 @@ pub fn parse_webdav_backup(json: &str) -> Result<(BackupData, Option<SyncAiSetti
             version: 2,
             exported_at: Utc::now().timestamp_millis(),
             workspace: envelope.workspace,
+            previous_child_slots: Vec::new(),
             tasks: envelope
                 .tasks
                 .into_iter()
                 .enumerate()
-                .map(|(i, t)| BackupTask {
-                    id: i as i64 + 1,
-                    title: t.title,
-                    description: t.description,
-                    quadrant: t.quadrant,
-                    priority: t.priority,
-                    importance_score: t.importance_score,
-                    urgency_score: t.urgency_score,
-                    done: t.done,
-                    created_at: t.created_at,
-                    completed_at: t.completed_at,
-                    uid: t.uid,
-                    updated_at: t.updated_at,
-                    updated_by: t.updated_by,
-                    deleted_at: t.deleted_at,
-                    due_at: t.due_at,
-                    recurrence: t.recurrence,
-                    workspace: t.workspace,
-                    links: t.links,
-                })
+                .map(|(i, t)| backup_task(i as i64 + 1, t))
                 .collect(),
         };
         return Ok((backup, ai));
@@ -2931,8 +3003,11 @@ pub fn parse_webdav_payload(
     if let Ok(envelope) = serde_json::from_str::<SyncEnvelope>(json) {
         return Ok((envelope.tasks, envelope.schema, envelope.ai,envelope.workspace));
     }
-    let backup: BackupData =
+    let mut backup: BackupData =
         serde_json::from_str(json).map_err(|e| format!("WebDAV 文件解析失败: {}", e))?;
+    // Legacy uploads have local IDs but no suffixes. Match import_backup
+    // when such a file is merged instead of restored wholesale.
+    backup.tasks.sort_unstable_by_key(|t| t.id);
     let tasks = backup
         .tasks
         .into_iter()
@@ -2954,7 +3029,7 @@ pub fn parse_webdav_payload(
             due_at: t.due_at,
             recurrence: t.recurrence,
             workspace: t.workspace,
-                    links: t.links,
+            links: t.links,
         })
         .collect();
     Ok((tasks, 0, None,backup.workspace))
@@ -2978,7 +3053,13 @@ fn read_sync_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncTask> {
         due_at: row.get(13)?,
         recurrence: row.get(14)?,
         links: planning::read_links(row, 15)?,
-        workspace: read_stored(row,16)?,
+        workspace: StoredWorkspace {
+            status: row.get(16)?,
+            group_uid: row.get(17)?,
+            archived_at: row.get(18)?,
+            origin_uid: row.get(19)?,
+            child_slot: row.get(20)?,
+        },
     })
 }
 
@@ -3438,6 +3519,178 @@ mod tests {
         db.migrate().unwrap();
         assert_eq!(find(&db, nested.id).display_id, "14.1.1");
         assert_eq!(find(&db, 16).display_id, "14.2");
+    }
+
+    #[test]
+    fn backup_restores_sparse_numbers_and_previous_parents_in_any_order() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        execute_workspace(&db, json!([
+            {"action":"create","title":"项目"},
+            {"action":"create","title":"最后加入"},
+            {"action":"create","title":"第一步","parent_id":1},
+            {"action":"create","title":"删掉的步骤","parent_id":1},
+            {"action":"create","title":"换父任务","parent_id":1},
+            {"action":"create","title":"下级","parent_id":2},
+            {"action":"update","id":2,"parent_id":1},
+            {"action":"update","id":5,"parent_id":3},
+            {"action":"delete","id":4}
+        ])).unwrap();
+        let json = db.export_all().unwrap();
+        assert!(!json.contains("删掉的步骤"));
+        let mut backup: BackupData = serde_json::from_str(&json).unwrap();
+        backup.tasks.sort_by_key(|t| std::cmp::Reverse(t.id));
+        assert_eq!(backup.previous_child_slots.len(), 1);
+        let dest = Db::open_in_memory().unwrap();
+        dest.import_backup(&backup).unwrap();
+        assert_eq!(find(&dest, 2).display_id, "1.4");
+        assert_eq!(find(&dest, 3).display_id, "1.1");
+        assert_eq!(find(&dest, 5).display_id, "1.1.1");
+        assert_eq!(find(&dest, 6).display_id, "1.4.1");
+        let add = json!([{"action":"create","title":"下一步","parent_id":1}]);
+        for _ in 0..2 {
+            dest.import_all(&json).unwrap();
+            execute_workspace(&dest, json!([{"action":"update","id":5,"parent_id":1}])).unwrap();
+            assert_eq!(find(&dest, 5).display_id, "1.3");
+            let new_id = execute_workspace(&dest, add.clone()).unwrap().created_ids[0];
+            assert_eq!(find(&dest, new_id).display_id, "1.5");
+        }
+    }
+
+    #[test]
+    fn legacy_and_mixed_backups_allocate_only_unreserved_suffixes() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        execute_workspace(&db, json!([
+            {"action":"create","title":"项目"},
+            {"action":"create","title":"甲","parent_id":1},
+            {"action":"create","title":"乙","parent_id":1},
+            {"action":"create","title":"丙","parent_id":1},
+            {"action":"create","title":"丁","parent_id":1}
+        ])).unwrap();
+        let mut backup: BackupData = serde_json::from_str(&db.export_all().unwrap()).unwrap();
+        backup.tasks.sort_by_key(|t| std::cmp::Reverse(t.id));
+        for t in &mut backup.tasks {
+            t.workspace.child_slot = None;
+        }
+        let dest = Db::open_in_memory().unwrap();
+        let legacy = serde_json::to_string(&backup).unwrap();
+        assert!(!legacy.contains("child_slot"));
+        dest.import_all(&legacy).unwrap();
+        assert_eq!(find(&dest, 2).display_id, "1.1");
+        assert_eq!(find(&dest, 5).display_id, "1.4");
+        let peer = Db::open_in_memory().unwrap();
+        assert_eq!(webdav_round(&peer, &mut Some(legacy)), 5);
+        assert_eq!(find(&peer, 2).title, "甲");
+        assert_eq!(find(&peer, 2).display_id, "1.1");
+
+        for t in &mut backup.tasks {
+            t.workspace.child_slot = match t.id {
+                3 | 4 => Some(1),
+                5 => Some(i64::MAX),
+                _ => None,
+            };
+        }
+        dest.import_backup(&backup).unwrap();
+        assert_eq!(find(&dest, 2).display_id, "1.2");
+        assert_eq!(find(&dest, 3).display_id, "1.1");
+        assert_eq!(find(&dest, 4).display_id, "1.3");
+        assert_eq!(find(&dest, 5).display_id, "1.4");
+    }
+
+    #[test]
+    fn peer_slot_conflicts_preserve_local_numbers_and_other_incoming_siblings() {
+        use serde_json::json;
+        let a = Db::open_in_memory().unwrap();
+        let b = Db::open_in_memory().unwrap();
+        a.create_task(&input("项目", 1, 50.0)).unwrap();
+        b.merge_remote(&a.sync_snapshot().unwrap(), SYNC_SCHEMA).unwrap();
+        let cursor = b.sync_watermark().unwrap();
+        execute_workspace(&a, json!([{"action":"create","title":"本机","parent_id":1}])).unwrap();
+        execute_workspace(&b, json!([
+            {"action":"create","title":"另一台","parent_id":1},
+            {"action":"create","title":"未冲突","parent_id":1}
+        ])).unwrap();
+        let delta = b.sync_snapshot_since(cursor).unwrap();
+        assert_eq!(delta.len(), 2);
+        assert_eq!(delta[0].workspace.child_slot, Some(1));
+        assert_eq!(delta[1].workspace.child_slot, Some(2));
+        assert_eq!(a.merge_remote(&delta, SYNC_SCHEMA).unwrap(), 2);
+        assert_eq!(find(&a, 2).display_id, "1.1");
+        assert_eq!(find(&a, 3).display_id, "1.3");
+        assert_eq!(find(&a, 4).display_id, "1.2");
+        assert_eq!(a.merge_remote(&delta, SYNC_SCHEMA).unwrap(), 0);
+        let snapshot = a.sync_snapshot().unwrap();
+        assert_eq!(snapshot.iter().find(|t| t.title == "另一台").unwrap().workspace.child_slot, Some(3));
+        assert_eq!(b.merge_remote(&snapshot, SYNC_SCHEMA).unwrap(), 1);
+        assert_eq!(find(&b, 2).display_id, "1.1");
+        assert_eq!(find(&b, 4).display_id, "1.3");
+
+        let mut edit = delta[0].clone();
+        edit.updated_at += 10;
+        edit.title = "另一台改名".into();
+        a.merge_remote(&[edit], SYNC_SCHEMA).unwrap();
+        assert_eq!(find(&a, 3).display_id, "1.3");
+        // A stale edit must not reserve any numbers under a different parent.
+        let mut stale = delta[0].clone();
+        stale.links.as_mut().unwrap().parent_uid = Some(delta[1].uid.clone());
+        stale.workspace.child_slot = Some(90);
+        assert_eq!(a.merge_remote(&[stale], SYNC_SCHEMA).unwrap(), 0);
+        execute_workspace(&a, json!([{"action":"create","title":"下级","parent_id":4}])).unwrap();
+        assert_eq!(find(&a, 5).display_id, "1.2.1");
+    }
+
+    #[test]
+    fn failed_restore_and_sync_roll_back_child_slot_reservations() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        execute_workspace(&db, json!([
+            {"action":"create","title":"项目"},
+            {"action":"create","title":"步骤","parent_id":1}
+        ])).unwrap();
+        let mut backup: BackupData = serde_json::from_str(&db.export_all().unwrap()).unwrap();
+        let child = backup.tasks.iter().find(|t| t.id == 2).unwrap().uid.clone();
+        let parent = backup.tasks.iter_mut().find(|t| t.id == 1).unwrap();
+        parent.links = Some(StoredLinks { parent_uid: Some(child), ..Default::default() });
+        parent.workspace.child_slot = Some(10);
+        parent.updated_at += 1;
+        let invalid = serde_json::to_string(&backup).unwrap();
+        let (incoming, schema, _, _) = parse_webdav_payload(Some(&invalid)).unwrap();
+        assert!(db.import_all(&invalid).unwrap_err().contains("循环"));
+        assert!(db.merge_remote(&incoming, schema).unwrap_err().contains("循环"));
+        assert_eq!(find(&db, 2).display_id, "1.1");
+        execute_workspace(&db, json!([{"action":"create","title":"下级","parent_id":2}])).unwrap();
+        assert_eq!(find(&db, 3).display_id, "1.1.1");
+    }
+
+    #[test]
+    fn webdav_reordered_children_keep_suffixes_even_in_trash() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        execute_workspace(&db, json!([
+            {"action":"create","title":"项目"},
+            {"action":"create","title":"甲","parent_id":1},
+            {"action":"create","title":"乙","parent_id":1},
+            {"action":"delete","id":2}
+        ])).unwrap();
+        let mut file = None;
+        webdav_round(&db, &mut file);
+        let mut envelope: SyncEnvelope = serde_json::from_str(file.as_deref().unwrap()).unwrap();
+        envelope.tasks.sort_by_key(|t| match t.title.as_str() {
+            "乙" => 0, "甲" => 1, _ => 2,
+        });
+        let json = serde_json::to_string(&envelope).unwrap();
+        let restored = Db::open_in_memory().unwrap();
+        assert_eq!(restored.restore_webdav(&json).unwrap(), 2);
+        assert_eq!(find(&restored, 1).display_id, "3.2");
+        assert_eq!(restored.get_deleted_tasks().unwrap()[0].display_id, "3.1");
+        restored.restore_tasks(&[2]).unwrap();
+        assert_eq!(find(&restored, 2).display_id, "3.1");
+
+        let merged = Db::open_in_memory().unwrap();
+        assert_eq!(webdav_round(&merged, &mut Some(json)), 3);
+        assert_eq!(find(&merged, 1).display_id, "3.2");
+        assert_eq!(merged.get_deleted_tasks().unwrap()[0].display_id, "3.1");
     }
 
     #[test]

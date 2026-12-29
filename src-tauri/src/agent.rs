@@ -2101,7 +2101,8 @@ mod tests {
         let (launch, build, qa) = (id("版本交付"), id("构建"), id("验证"));
         assert_ne!(launch, 1);
         let peer_qa = peer.get_task(qa).unwrap().unwrap();
-        assert!(peer_qa.display_id.starts_with(&format!("{launch}.")));
+        assert_eq!(peer_qa.display_id, format!("{launch}.1"));
+        assert_eq!(peer.get_task(id("发布")).unwrap().unwrap().display_id, format!("{launch}.2"));
         let plan = peer_qa.plan.unwrap();
         assert_eq!(plan.parent_id, Some(launch));
         assert_eq!(plan.depends_on_ids, [build]);
