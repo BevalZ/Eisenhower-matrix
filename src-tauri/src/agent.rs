@@ -64,42 +64,10 @@ fn quadrant_name(q: i64) -> &'static str {
     }
 }
 
-fn default_priority_for(quadrant: i64) -> f64 {
-    match quadrant {
-        1 => 70.0,
-        2 => 60.0,
-        3 => 40.0,
-        _ => 20.0,
-    }
-}
-
 pub fn normalize_create_input(raw: &AgentTaskCreate) -> TaskInput {
-    let (quadrant, importance, urgency, priority) = match (raw.importance_score, raw.urgency_score)
-    {
-        (Some(imp), Some(urg)) => {
-            let imp = imp.clamp(0.0, 4.0);
-            let urg = urg.clamp(0.0, 4.0);
-            let q = raw
-                .quadrant
-                .filter(|&v| (1..=4).contains(&v))
-                .unwrap_or_else(|| scores_to_quadrant(imp, urg));
-            let p = raw
-                .priority
-                .unwrap_or_else(|| compute_priority(imp, urg))
-                .clamp(0.0, 100.0);
-            (q, imp, urg, p)
-        }
-        _ => {
-            let q = raw.quadrant.filter(|&v| (1..=4).contains(&v)).unwrap_or(2);
-            let p = raw
-                .priority
-                .unwrap_or_else(|| default_priority_for(q))
-                .clamp(0.0, 100.0);
-            let imp = raw.importance_score.unwrap_or(2.5).clamp(0.0, 4.0);
-            let urg = raw.urgency_score.unwrap_or(2.5).clamp(0.0, 4.0);
-            (q, imp, urg, p)
-        }
-    };
+    let (quadrant, importance, urgency, priority) = agent_task_scores(
+        raw.quadrant, raw.priority, raw.importance_score, raw.urgency_score,
+    );
     let title = match raw.tags.as_deref() {
         Some(tags) if !tags.is_empty() => {
             crate::db::append_tags_to_title(&raw.title, &raw.description, tags)
@@ -115,6 +83,7 @@ pub fn normalize_create_input(raw: &AgentTaskCreate) -> TaskInput {
         urgency_score: urgency,
         due_at: raw.due_at,
         recurrence: raw.recurrence.clone(),
+        links: raw.links.clone(),
     }
 }
 
@@ -145,6 +114,17 @@ impl PopupCoordinator {
 
     fn record_submission(&mut self, submission: AgentPopupSubmission) {
         let id = submission.session_id.clone();
+        if self.current.session_id == id {
+            self.current.waiting = false;
+            if submission.action == "cancelled"
+                || (submission.action == "submitted" && submission.errors.is_empty())
+            {
+                self.current.proposals.clear();
+                if self.current.mode == "review" {
+                    self.current.mode = "board".into();
+                }
+            }
+        }
         if let Some(list) = self.waiters.remove(&id) {
             for tx in list {
                 let _ = tx.send(submission.clone());
@@ -287,9 +267,7 @@ impl AgentControl {
             if p.id.trim().is_empty() {
                 p.id = format!("p-{}", idx + 1);
             }
-            if !(1..=4).contains(&p.quadrant) {
-                p.quadrant = 2;
-            }
+            p.quadrant = p.quadrant.filter(|q| (1..=4).contains(q));
         }
         if payload.created_at == 0 {
             payload.created_at = Utc::now().timestamp_millis();
@@ -366,7 +344,6 @@ impl AgentControl {
                 submitted_at: Utc::now().timestamp_millis(),
             };
             if let Ok(mut guard) = self.popup.lock() {
-                guard.current.waiting = false;
                 guard.record_submission(submission.clone());
             }
             self.push_event(
@@ -383,19 +360,18 @@ impl AgentControl {
         let mut errors = Vec::new();
         let mut mutated = false;
 
-        if input.action != "cancelled" {
-            for proposal in &input.accepted_proposals {
-                match apply_proposal(db, proposal) {
-                    Ok(Some(task)) => {
+        if input.action != "cancelled" && !input.accepted_proposals.is_empty() {
+            // Linked proposals form a unit. A deselected @ref must not leave
+            // orphaned tasks or partially modify the existing board.
+            let linked = input.accepted_proposals.iter().any(|p| p.links.changed() || p.links.alias.is_some());
+            let size = if linked { input.accepted_proposals.len() } else { 1 };
+            for group in input.accepted_proposals.chunks(size) {
+                match apply_proposals(db, group) {
+                    Ok(tasks) => {
                         mutated = true;
-                        applied_tasks.push(task);
+                        applied_tasks.extend(tasks);
                     }
-                    Ok(None) => {
-                        mutated = true;
-                    }
-                    Err(err) => {
-                        errors.push(format!("{}: {err}", proposal.title));
-                    }
+                    Err(err) => errors.push(err),
                 }
             }
         }
@@ -429,9 +405,6 @@ impl AgentControl {
         };
 
         if let Ok(mut guard) = self.popup.lock() {
-            if guard.current.session_id == session_id {
-                guard.current.waiting = false;
-            }
             guard.record_submission(submission.clone());
         }
 
@@ -664,71 +637,41 @@ pub fn hide_popup_window() {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn hide_popup_window() {}
 
-fn apply_proposal(db: &Db, proposal: &AgentProposal) -> Result<Option<Task>, String> {
-    match proposal.action.as_str() {
-        "create" => {
-            let input = normalize_create_input(&AgentTaskCreate {
-                title: proposal.title.clone(),
-                description: proposal.description.clone(),
-                quadrant: Some(proposal.quadrant),
-                priority: proposal.priority,
-                importance_score: proposal.importance_score,
-                urgency_score: proposal.urgency_score,
-                due_at: proposal.due_at,
-                recurrence: proposal.recurrence.clone(),
-                tags: None,
-            });
-            let created = db.create_task(&input)?;
-            Ok(Some(created))
-        }
-        "update" | "move" => {
-            let id = proposal.task_id.ok_or("缺少 task_id")?;
-            let existing = db.get_task(id)?.ok_or("任务不存在或已被删除")?;
-            let title = if proposal.title.trim().is_empty() {
-                existing.title.clone()
-            } else {
-                proposal.title.clone()
-            };
-            let description = if proposal.description.is_empty() && proposal.action == "move" {
-                existing.description.clone()
-            } else {
-                proposal.description.clone()
-            };
-            let quadrant = if (1..=4).contains(&proposal.quadrant) {
-                proposal.quadrant
-            } else {
-                existing.quadrant
-            };
-            let priority = proposal.priority.unwrap_or(existing.priority);
-            let due_at = proposal.due_at.or(existing.due_at);
-            let recurrence = proposal.recurrence.clone().or(existing.recurrence);
-            db.update_task(&TaskUpdate {
-                id,
-                title,
-                description,
-                quadrant,
-                priority,
-                due_at,
-                recurrence,
-            })?;
-            if let Some(done) = proposal.done {
-                let _ = db.set_done(id, done)?;
-            }
-            db.get_task(id)
-        }
-        "complete" => {
-            let id = proposal.task_id.ok_or("缺少 task_id")?;
-            let target_done = proposal.done.unwrap_or(true);
-            let _ = db.set_done(id, target_done)?;
-            db.get_task(id)
-        }
-        "delete" => {
-            let id = proposal.task_id.ok_or("缺少 task_id")?;
-            db.delete_task(id)?;
-            Ok(None)
-        }
-        other => Err(format!("未知提案动作: {other}")),
-    }
+// Proposal IDs label cards, while task_id identifies the task to change.
+// Preview and submit must perform the very same sparse updates.
+fn proposal_ops(proposals: &[AgentProposal]) -> Vec<AgentBatchOp> {
+    proposals.iter().map(|p| AgentBatchOp {
+        action: p.action.clone(),
+        task_id: p.task_id,
+        title: Some(p.title.clone()),
+        description: p.description.clone(),
+        quadrant: p.quadrant,
+        priority: p.priority,
+        importance_score: p.importance_score,
+        urgency_score: p.urgency_score,
+        due_at: p.due_at,
+        recurrence: p.recurrence.clone(),
+        done: p.done,
+        links: p.links.clone(),
+        ..Default::default()
+    }).collect()
+}
+
+pub fn preview_proposals(db: &Db, proposals: &[AgentProposal]) -> Result<crate::planning::Preview, String> {
+    db.preview_batch_ops(&proposal_ops(proposals))
+}
+
+fn apply_proposals(db: &Db, proposals: &[AgentProposal]) -> Result<Vec<Task>, String> {
+    let ops = proposal_ops(proposals);
+    let result = db.execute_batch_ops(&ops)?;
+    let mut created = result.created_ids.into_iter();
+    let mut seen = HashSet::new();
+    let ids: Vec<_> = ops.iter().filter_map(|op| match op.action.as_str() {
+        "create" => created.next(),
+        "delete" => None,
+        _ => op.task_id,
+    }).filter(|id| seen.insert(*id)).collect();
+    db.get_tasks_by_ids(&ids)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -839,6 +782,8 @@ struct PopupOpenApiInput {
     quadrant: Option<i64>,
     #[serde(default)]
     task_ids: Vec<i64>,
+    #[serde(default)]
+    task_notes: HashMap<String, String>,
     #[serde(default)]
     include_done: bool,
     #[serde(default)]
@@ -977,6 +922,8 @@ async fn dispatch_bridge(
                 "service": "eisenhower-matrix",
                 "version": env!("CARGO_PKG_VERSION"),
                 "mode": "tauri",
+                "task_planning": true,
+                "compact_tasks": true,
                 "popup_visible": popup_visible,
             }))
         }
@@ -1086,17 +1033,56 @@ async fn dispatch_bridge(
         }
 
         ("GET", "/v1/tasks") => {
+            if req.query.get("sort").is_some_and(|s| s == "execution") {
+                return Err(err_400("请由 Agent 决定顺序，用 task_ids 在小窗呈现"));
+            }
+            let compact = parse_bool_query(&req.query, "compact").unwrap_or(false);
+            if !compact && req.query.contains_key("offset") {
+                return Err(err_400("使用 offset 时请设置 compact=true"));
+            }
             let deleted_only = parse_bool_query(&req.query, "deleted_only").unwrap_or(false);
             let include_deleted = parse_bool_query(&req.query, "include_deleted").unwrap_or(false);
-            let raw_tasks = if deleted_only {
+            // A hidden task is neither actionable nor waiting.
+            let readiness = parse_bool_query(&req.query, "blocked").is_some();
+            let raw_tasks = if readiness && deleted_only {
+                Vec::new()
+            } else if deleted_only {
                 db.get_deleted_tasks().map_err(err_500)?
-            } else if include_deleted {
+            } else if include_deleted && !readiness {
                 db.get_tasks_including_deleted().map_err(err_500)?
+            } else if let Some(raw) = req.query.get("ids") {
+                // Detail reads and focused windows need only the requested rows.
+                let mut ids: Vec<i64> = raw.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let mut found = db.get_tasks_by_ids(&ids).map_err(err_500)?;
+                found.sort_by(|a, b| a.done.cmp(&b.done)
+                    .then_with(|| b.priority.total_cmp(&a.priority)).then_with(|| a.id.cmp(&b.id)));
+                found
             } else if effective_done_filter(&req.query) == Some(false) {
                 db.get_pending_tasks().map_err(err_500)?
             } else {
                 db.get_tasks().map_err(err_500)?
             };
+            if compact {
+                let mut query = req.query.clone();
+                let page_number = |s: &str| s.bytes().all(|b| b.is_ascii_digit())
+                    .then(|| s.parse::<usize>().ok()).flatten();
+                let invalid = || err_400("精简查询需要非负整数 offset 和 1–100 的 limit");
+                let offset = page_number(query.get("offset").map_or("0", String::as_str))
+                    .filter(|&n| n as u64 <= 9_007_199_254_740_991).ok_or_else(invalid)?;
+                let limit = page_number(query.get("limit").map_or("30", String::as_str))
+                    .filter(|n| (1..=100).contains(n)).ok_or_else(invalid)?;
+                query.remove("limit");
+                let rows = filter_tasks(raw_tasks, &query);
+                let next = (rows.len() > offset + limit).then_some(offset + limit);
+                let tasks: Vec<_> = rows.iter().skip(offset).take(limit).map(|t| json!({
+                    "id": t.id, "title": t.title, "quadrant": t.quadrant, "priority": t.priority,
+                    "done": t.done, "due_at": t.due_at,
+                    "tags": crate::db::extract_tags(&t.title, &t.description), "plan": t.plan,
+                })).collect();
+                return Ok(json!({ "count": tasks.len(), "tasks": tasks, "next_offset": next }));
+            }
             let tasks = filter_tasks(raw_tasks, &req.query);
             Ok(json!({
                 "count": tasks.len(),
@@ -1146,6 +1132,11 @@ async fn dispatch_bridge(
             Ok(json!({ "ok": true, "restored": restored, "tasks": tasks }))
         }
 
+        ("POST", "/v1/tasks/preview") => {
+            let body: BatchOpsApiInput = serde_json::from_slice(&req.body).map_err(err_400)?;
+            serde_json::to_value(db.preview_batch_ops(&body.ops).map_err(err_400)?).map_err(err_500)
+        }
+
         ("POST", "/v1/tasks/batch") => {
             let body: BatchOpsApiInput =
                 serde_json::from_slice(&req.body).map_err(|e| err_400(format!("JSON 解析失败: {e}")))?;
@@ -1168,6 +1159,12 @@ async fn dispatch_bridge(
             serde_json::to_value(payload).map_err(err_500)
         }
 
+        ("POST", "/v1/popup/preview") => {
+            let input: AgentPopupSubmitInput = serde_json::from_slice(&req.body).map_err(err_400)?;
+            let preview = preview_proposals(db, &input.accepted_proposals).map_err(err_400)?;
+            serde_json::to_value(preview).map_err(err_500)
+        }
+
         ("POST", "/v1/popup") => {
             let input: PopupOpenApiInput = if req.body.is_empty() {
                 serde_json::from_value(json!({})).map_err(err_400)?
@@ -1183,6 +1180,7 @@ async fn dispatch_bridge(
                 message: input.message,
                 quadrant: input.quadrant,
                 task_ids: input.task_ids,
+                task_notes: input.task_notes,
                 include_done: input.include_done,
                 proposals: input.proposals,
                 always_on_top: input.always_on_top.or(Some(true)),
@@ -1347,42 +1345,24 @@ async fn dispatch_dynamic_route(
                 "PATCH" | "PUT" => {
                     let patch: AgentTaskPatch = serde_json::from_slice(&req.body)
                         .map_err(|e| err_400(format!("JSON 解析失败: {e}")))?;
-                    let existing = db
-                        .get_task(id)
-                        .map_err(err_500)?
-                        .ok_or_else(|| ("404 Not Found", "任务不存在".into()))?;
-                    let needs_update = patch.title.is_some()
-                        || patch.description.is_some()
-                        || patch.quadrant.is_some()
-                        || patch.priority.is_some()
-                        || patch.due_at.is_some()
-                        || patch.recurrence.is_some()
-                        || patch.tags.as_ref().is_some_and(|t| !t.is_empty());
-                    if needs_update {
-                        let base_title = patch.title.unwrap_or(existing.title);
-                        let desc = patch.description.unwrap_or(existing.description);
-                        let title = match patch.tags.as_deref() {
-                            Some(tags) if !tags.is_empty() => {
-                                crate::db::append_tags_to_title(&base_title, &desc, tags)
-                            }
-                            _ => base_title,
-                        };
-                        db.update_task(&TaskUpdate {
-                            id,
-                            title,
-                            description: desc,
-                            quadrant: patch.quadrant.unwrap_or(existing.quadrant),
-                            priority: patch.priority.unwrap_or(existing.priority),
-                            due_at: patch.due_at.unwrap_or(existing.due_at),
-                            recurrence: patch.recurrence.unwrap_or(existing.recurrence),
-                        })
-                        .map_err(err_400)?;
+                    if patch.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                        return Err(err_400("任务标题不能为空"));
                     }
-                    let next_task = if let Some(done) = patch.done {
-                        db.set_done(id, done).map_err(err_400)?
-                    } else {
-                        None
-                    };
+                    let result = db.execute_batch_ops(&[AgentBatchOp {
+                        action: "update".into(),
+                        id: Some(id),
+                        title: patch.title,
+                        description: patch.description,
+                        quadrant: patch.quadrant,
+                        priority: patch.priority,
+                        due_at: patch.due_at,
+                        recurrence: patch.recurrence,
+                        done: patch.done,
+                        tags: patch.tags,
+                        links: patch.links,
+                        ..Default::default()
+                    }]).map_err(err_400)?;
+                    let next_task = result.spawned_tasks.into_iter().next();
                     notify_tasks_changed();
                     let updated = db.get_task(id).map_err(err_500)?;
                     return Ok(json!({ "task": updated, "next_task": next_task }));
@@ -1426,6 +1406,8 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
     let overdue_only = parse_bool_query(query, "overdue").unwrap_or(false);
     let has_due = parse_bool_query(query, "has_due");
     let recurring = parse_bool_query(query, "recurring");
+    let blocked = parse_bool_query(query, "blocked");
+    let parent_id = query.get("parent_id").and_then(|v| v.parse::<i64>().ok());
     let due_after = query.get("due_after").and_then(|v| v.parse::<i64>().ok());
     let due_before = query.get("due_before").and_then(|v| v.parse::<i64>().ok());
     let due_within_hours = query
@@ -1477,6 +1459,12 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
                 if t.quadrant != q {
                     return false;
                 }
+            }
+            if blocked.is_some_and(|wanted| t.done || crate::planning::blocked(t) != wanted) {
+                return false;
+            }
+            if parent_id.is_some() && t.plan.as_ref().and_then(|p| p.parent_id) != parent_id {
+                return false;
             }
             if let Some(d) = effective_done {
                 if t.done != d {
@@ -1557,7 +1545,7 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
         "due_asc" => out.sort_by(|a, b| {
             let a_key = a.due_at.unwrap_or(i64::MAX);
             let b_key = b.due_at.unwrap_or(i64::MAX);
-            a_key.cmp(&b_key).then_with(|| b.priority.total_cmp(&a.priority))
+            a_key.cmp(&b_key).then_with(|| b.priority.total_cmp(&a.priority)).then_with(|| a.id.cmp(&b.id))
         }),
         "created_desc" => out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id))),
         "created_asc" | "oldest" => out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))),
@@ -1768,9 +1756,279 @@ fn http_json_response(status: &str, origin: &str, value: &Value) -> String {
 mod tests {
     use super::*;
 
+    fn linked_fixture() -> Value {
+        serde_json::from_str(include_str!("../../agent/fixtures/linked-tasks.json")).unwrap()
+    }
+
+    fn create_linked(db: &Db) -> Vec<Task> {
+        let input: BatchCreateInput = serde_json::from_value(linked_fixture()).unwrap();
+        db.create_tasks_batch(&input.tasks.iter().map(normalize_create_input).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn bridge_serves_facts_and_compact_pages_for_agent_review() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let agent = Arc::new(AgentControl::new(PathBuf::new()));
+        let fixture = linked_fixture();
+        let call = |method: &str, target: &str, body: Value| {
+            let (path, query) = parse_target(target);
+            let req = BridgeRequest {
+                method: method.into(), path, query, authorization: String::new(),
+                origin: String::new(), body: serde_json::to_vec(&body).unwrap(),
+            };
+            let (db, agent) = (db.clone(), agent.clone());
+            async move { dispatch_bridge(&db, &agent, &req).await }
+        };
+        let ids = |arr: &Value| json!(arr.as_array().unwrap().iter()
+            .map(|t| t["id"].as_i64().unwrap()).collect::<Vec<_>>());
+        assert_eq!(call("GET", "/v1/health", Value::Null).await.unwrap()["task_planning"], true);
+        let result = call("POST", "/v1/tasks", fixture.clone()).await.unwrap();
+        let tasks = &result["created"];
+        assert_eq!(tasks[0]["plan"], fixture["first_plan"]);
+        assert_eq!(tasks[1]["plan"]["dependent_ids"], json!([3]));
+        assert_eq!(tasks[1]["priority"], 12.0);
+        assert_eq!(tasks[1]["due_at"], Value::Null);
+        assert!(tasks[1]["plan"].get("effective_priority").is_none());
+        let all = call("GET", "/v1/tasks", Value::Null).await.unwrap();
+        assert_eq!(ids(&all["tasks"]), fixture["priority_order"]);
+        assert!(all.get("next_offset").is_none());
+        let selected = call("GET", "/v1/tasks?blocked=true&parent_id=1&limit=1", Value::Null).await.unwrap();
+        assert_eq!(ids(&selected["tasks"]), json!([4]));
+        let first = call("GET", "/v1/tasks?compact=true&blocked=false&limit=1", Value::Null).await.unwrap();
+        assert_eq!(ids(&first["tasks"]), json!([5]));
+        assert_eq!(first["next_offset"], 1);
+        let second = call("GET", "/v1/tasks?compact=true&blocked=false&limit=1&offset=1", Value::Null).await.unwrap();
+        assert_eq!(second["next_offset"], Value::Null);
+        assert_eq!(second["tasks"][0], json!({
+            "id": 2, "title": "构建", "quadrant": 4, "priority": 12.0, "due_at": null,
+            "done": false, "tags": ["流水线"], "plan": tasks[1]["plan"]
+        }));
+        let detail = call("GET", "/v1/tasks?ids=2,2,404", Value::Null).await.unwrap();
+        assert_eq!(detail["tasks"], json!([tasks[1]]));
+        for path in ["?offset=1", "?compact=true&offset=-1", "?compact=true&limit=101", "?sort=execution"] {
+            assert!(call("GET", &format!("/v1/tasks{path}"), Value::Null).await.is_err());
+        }
+        for route in ["/v1/triage", "/v1/context?max_per_quadrant=1"] {
+            let response = call("GET", route, Value::Null).await.unwrap();
+            assert!(response.get("next_actions").is_none());
+            assert_eq!(ids(&response["overdue"]), json!([1]));
+        }
+        let digest = call("GET", "/v1/digest", Value::Null).await.unwrap();
+        assert_eq!(ids(&digest["focus_top"]), json!([1, 4]));
+        assert_eq!(db.get_triage().unwrap().q1_focus[0].id, 1);
+        assert_eq!(db.get_ball_summary().unwrap().top_tasks[0].id, 1);
+
+        let initial = db.get_tasks_delta(None, None).unwrap();
+        let projection = call("POST", "/v1/popup/preview", json!({"accepted_proposals":[
+            {"id":"p-1","action":"update","task_id":1,"priority":99},
+            {"id":"p-2","action":"complete","task_id":2}
+        ]})).await.unwrap();
+        assert!(projection.get("next_actions").is_none());
+        assert_eq!(projection["changes"][0]["after"]["priority"], 99.0);
+        assert_eq!(projection["changes"][2]["after"]["state"], "ready");
+        let cycle = call("POST", "/v1/popup/preview", json!({"accepted_proposals":[
+            {"action":"update","task_id":2,"depends_on_ids":[1]}
+        ]})).await.unwrap_err();
+        assert!(cycle.1.contains("#1 → #3 → #2 → #1"));
+        let mixed = call("POST", "/v1/popup/preview", json!({"accepted_proposals":[
+            {"action":"create","ref":"check","title":"复核","parent_id":2,"depends_on_ids":[2]}
+        ]})).await.unwrap_err();
+        assert!(mixed.1.contains("#2 → @check → #2"));
+        let untouched = db.get_tasks_delta(Some(initial.generation), Some(initial.watermark)).unwrap();
+        assert!(!untouched.full && untouched.tasks.is_empty());
+        assert_eq!(untouched.watermark, initial.watermark);
+        call("PATCH", "/v1/tasks/1", json!({"priority":97, "due_at":2000})).await.unwrap();
+        let delta = db.get_tasks_delta(Some(initial.generation), Some(initial.watermark)).unwrap();
+        assert!(delta.full);
+        let build = delta.tasks.iter().find(|t| t.id == 2).unwrap();
+        assert_eq!(build.priority, 12.0);
+        assert_eq!(build.due_at, None);
+        call("PATCH", "/v1/tasks/2", json!({"done":true})).await.unwrap();
+        assert!(!crate::planning::blocked(&db.get_task(3).unwrap().unwrap()));
+        call("POST", "/v1/tasks/batch", json!({"ops":[
+            {"action":"complete","id":3}, {"action":"complete","id":4}
+        ]})).await.unwrap();
+        assert!(!crate::planning::blocked(&db.get_task(1).unwrap().unwrap()));
+        call("PATCH", "/v1/tasks/3", json!({"done":false})).await.unwrap();
+        assert_eq!(db.get_task(1).unwrap().unwrap().plan.unwrap().blocked_by_ids, vec![3]);
+        for patch in [
+            json!({"parent_id":1}), json!({"parent_id":4}), json!({"depends_on_ids":[1]}),
+            json!({"related_ids":[1]}), json!({"related_ids":[12345]}), json!({"depends_on_ids":null}),
+            json!({"parent_id":"@missing"}), json!({"depends_on_ids":["2"]})
+        ] {
+            assert!(call("PATCH", "/v1/tasks/1", patch).await.is_err());
+        }
+        let cycle = json!({"title":"不应生效","depends_on_ids":[1],"done":false});
+        assert!(call("PATCH", "/v1/tasks/2", cycle).await.unwrap_err().1.contains("循环"));
+        let unchanged = db.get_task(2).unwrap().unwrap();
+        assert!(unchanged.done);
+        assert_eq!(unchanged.title, "构建");
+        call("PATCH", "/v1/tasks/1", json!({"related_ids":[]})).await.unwrap();
+        assert!(db.get_task(5).unwrap().unwrap().plan.is_none());
+        call("PATCH", "/v1/tasks/3", json!({"parent_id":null,"depends_on_ids":[]})).await.unwrap();
+        assert!(db.get_task(2).unwrap().unwrap().plan.is_none());
+        // Reopening a prerequisite must not automatically reopen finished work.
+        assert!(db.get_task(4).unwrap().unwrap().done);
+        db.set_done(4, false).unwrap();
+        db.delete_task(3).unwrap();
+        assert!(db.get_task(4).unwrap().unwrap().plan.unwrap().blocked_by_ids.is_empty());
+        let trash = call("GET", "/v1/tasks?deleted_only=true&blocked=false", Value::Null).await.unwrap();
+        assert_eq!(trash["count"], 0);
+        let visible = call("GET", "/v1/tasks?include_deleted=true&blocked=false&ids=3,4", Value::Null).await.unwrap();
+        assert_eq!(ids(&visible["tasks"]), json!([4]));
+        for op in [
+            json!({"action":"restore","id":3,"related_ids":[4]}),
+            json!({"action":"delete","id":4,"parent_id":null}),
+            json!({"action":"update","id":4,"ref":"invalid"})
+        ] {
+            assert!(call("POST", "/v1/tasks/preview", json!({"ops":[op]})).await.is_err());
+        }
+        db.restore_tasks(&[3]).unwrap();
+        assert_eq!(db.get_task(4).unwrap().unwrap().plan.unwrap().blocked_by_ids, vec![3]);
+    }
+
+    #[test]
+    fn preview_shows_indirect_changes_and_rolls_back_every_write() {
+        let db = Db::open_in_memory().unwrap();
+        create_linked(&db);
+        let ops: Vec<AgentBatchOp> = serde_json::from_value(json!([
+            {"action":"update","id":1,"priority":99,"due_at":2000,"quadrant":2},
+            {"action":"complete","id":2,"recurrence":"daily"},
+            {"action":"create","ref":"audit","title":"复核"},
+            {"action":"update","id":4,"depends_on_ids":[3,"@audit"]}
+        ])).unwrap();
+        let snapshot = db.sync_snapshot().unwrap();
+        let preview = serde_json::to_value(db.preview_batch_ops(&ops).unwrap()).unwrap();
+        assert_eq!(preview["preview"], true);
+        assert_eq!(preview["provisional_ids"].as_array().unwrap().len(), 2);
+        let changes = preview["changes"].as_array().unwrap();
+        let qa = changes.iter().find(|t| t["id"] == 3).unwrap();
+        assert_eq!(qa["before"]["state"], "blocked");
+        assert_eq!(qa["after"]["state"], "ready");
+        assert_eq!(qa["after"]["priority"], 45.0);
+        assert_eq!(db.get_task_events(1, 10).unwrap().len(), 0);
+        assert_eq!(serde_json::to_value(db.sync_snapshot().unwrap()).unwrap(), serde_json::to_value(snapshot).unwrap());
+        let cycle = serde_json::from_value::<Vec<AgentBatchOp>>(json!([
+            {"action":"update","id":2,"depends_on_ids":[1]}
+        ])).unwrap();
+        assert!(db.preview_batch_ops(&cycle).is_err());
+        assert_eq!(db.get_tasks().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn sibling_order_uses_only_their_own_priorities() {
+        let db = Db::open_in_memory().unwrap();
+        let ops = serde_json::from_value::<Vec<AgentBatchOp>>(json!([
+            {"action":"create","title":"项目","ref":"p","priority":98,"due_at":1000},
+            {"action":"create","title":"稍后","parent_id":"@p","priority":40},
+            {"action":"create","title":"优先","parent_id":"@p","priority":50,"quadrant":4}
+        ])).unwrap();
+        db.execute_batch_ops(&ops).unwrap();
+        let ready = || db.get_pending_tasks().unwrap().into_iter()
+            .filter(|task| !crate::planning::blocked(task)).map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ready(), [3, 2]);
+        db.execute_batch_ops(&[AgentBatchOp {
+            action: "update".into(), id: Some(2), priority: Some(60.0), ..Default::default()
+        }]).unwrap();
+        assert_eq!(ready(), [2, 3]);
+    }
+
+    #[test]
+    fn popup_keeps_agent_order_and_notes_out_of_task_storage() {
+        let agent = AgentControl::new(PathBuf::new());
+        let db = Db::open_in_memory().unwrap();
+        let tasks = create_linked(&db);
+        let payload = agent.set_popup_payload(serde_json::from_value(json!({
+            "mode": "focus", "task_ids": [2, 1], "task_notes": {"2": "先核实流水线"}
+        })).unwrap());
+        assert_eq!(agent.current_popup().task_ids, [2, 1]);
+        assert_eq!(agent.current_popup().task_notes["2"], "先核实流水线");
+        let submitted = agent.submit_popup(&db, serde_json::from_value(json!({
+            "session_id": payload.session_id, "selected_task_ids": [2, 1], "note": "先看构建"
+        })).unwrap()).unwrap();
+        assert_eq!(submitted.selected_tasks[0].id, 2);
+        assert!(submitted.applied_tasks.is_empty());
+        assert_eq!(db.get_task(2).unwrap().unwrap().description, tasks[1].description);
+        assert!(agent.set_popup_payload(Default::default()).task_notes.is_empty());
+    }
+
+    #[test]
+    fn linked_popup_is_atomic_and_preserves_omitted_fields() {
+        let agent = AgentControl::new(PathBuf::new());
+        let db = Db::open_in_memory().unwrap();
+        let existing: AgentTaskCreate = serde_json::from_value(json!({
+            "title":"上线", "quadrant":1, "priority":92.5, "due_at":1000,
+            "description":"保留", "recurrence":"weekly"
+        })).unwrap();
+        let before = db.create_task(&normalize_create_input(&existing)).unwrap();
+        let proposals: Vec<AgentProposal> = serde_json::from_value(json!([
+            {"action":"create","title":"交付报告","ref":"report"},
+            {"action":"create","title":"验收","ref":"qa","parent_id":"@report"},
+            {"action":"update","task_id":before.id,"depends_on_ids":["@qa"]}
+        ])).unwrap();
+        let roundtrip = serde_json::to_value(&proposals).unwrap();
+        assert!(roundtrip[2].get("parent_id").is_none());
+        assert!(roundtrip[2].get("due_at").is_none());
+        let submit = |accepted: &[AgentProposal]| agent.submit_popup(&db,
+            serde_json::from_value(json!({"accepted_proposals":accepted})).unwrap()).unwrap();
+        let rejected = submit(&proposals[1..]);
+        assert_eq!(rejected.errors.len(), 1);
+        assert_eq!(db.get_tasks().unwrap().len(), 1);
+        let ok = submit(&proposals);
+        assert!(ok.errors.is_empty());
+        let tasks = ok.applied_tasks;
+        assert_eq!(tasks[0].plan.as_ref().unwrap().child_ids, vec![tasks[1].id]);
+        assert_eq!(tasks[1].plan.as_ref().unwrap().parent_id, Some(tasks[0].id));
+        let mut after = tasks[2].clone();
+        assert_eq!(after.plan.take().unwrap().depends_on_ids, vec![tasks[1].id]);
+        assert_eq!(serde_json::to_value(before).unwrap(), serde_json::to_value(after).unwrap());
+    }
+
+    #[test]
+    fn links_survive_backup_and_peer_id_changes_and_old_peers_cannot_erase_them() {
+        let db = Db::open_in_memory().unwrap();
+        create_linked(&db);
+        let backup = db.export_all().unwrap();
+        let restored = Db::open_in_memory().unwrap();
+        restored.import_all(&backup).unwrap();
+        let expected = linked_fixture()["first_plan"].clone();
+        assert_eq!(serde_json::to_value(restored.get_task(1).unwrap().unwrap().plan).unwrap(), expected);
+
+        let peer = Db::open_in_memory().unwrap();
+        let unrelated: AgentTaskCreate = serde_json::from_value(json!({"title":"原有任务"})).unwrap();
+        peer.create_task(&normalize_create_input(&unrelated)).unwrap();
+        let snapshot = db.sync_snapshot().unwrap();
+        peer.merge_remote(&snapshot, SYNC_SCHEMA).unwrap();
+        let id = |title: &str| peer.get_tasks().unwrap().into_iter().find(|t| t.title == title).unwrap().id;
+        let (launch, build, qa) = (id("版本交付"), id("构建"), id("验证"));
+        assert_ne!(launch, 1);
+        let plan = peer.get_task(qa).unwrap().unwrap().plan.unwrap();
+        assert_eq!(plan.parent_id, Some(launch));
+        assert_eq!(plan.depends_on_ids, [build]);
+        let mut legacy = snapshot.iter().find(|t| t.title == "验证").unwrap().clone();
+        legacy.links = None;
+        legacy.updated_at += 500;
+        legacy.title = "旧版编辑".into();
+        peer.merge_remote(&[legacy.clone()], 2).unwrap();
+        assert_eq!(peer.get_task(qa).unwrap().unwrap().plan.unwrap().parent_id, Some(launch));
+        legacy.updated_at += 500;
+        peer.merge_remote(&[legacy], SYNC_SCHEMA).unwrap();
+        assert!(peer.get_task(build).unwrap().unwrap().plan.is_none());
+
+        let mut invalid = snapshot.iter().find(|t| t.title == "构建").unwrap().clone();
+        invalid.updated_at += 2000;
+        invalid.links = Some(StoredLinks {
+            depends_on_uids: vec![snapshot.iter().find(|t| t.title == "版本交付").unwrap().uid.clone()],
+            ..Default::default()
+        });
+        assert!(db.merge_remote(&[invalid], SYNC_SCHEMA).unwrap_err().contains("循环"));
+        assert_eq!(serde_json::to_value(db.sync_snapshot().unwrap()).unwrap(), serde_json::to_value(snapshot).unwrap());
+    }
+
     #[test]
     fn normalize_create_computes_quadrant_from_scores() {
         let input = normalize_create_input(&AgentTaskCreate {
+            links: Default::default(),
             title: "上线热修".into(),
             description: String::new(),
             quadrant: None,
@@ -1812,12 +2070,13 @@ mod tests {
                     note: "已确认".into(),
                     selected_task_ids: Vec::new(),
                     accepted_proposals: vec![AgentProposal {
+                        links: Default::default(),
                         id: "p-1".into(),
                         action: "create".into(),
                         task_id: None,
                         title: "准备演示材料".into(),
-                        description: "Agent 从对话提取".into(),
-                        quadrant: 1,
+                        description: Some("Agent 从对话提取".into()),
+                        quadrant: Some(1),
                         priority: Some(85.0),
                         importance_score: None,
                         urgency_score: None,
@@ -1844,6 +2103,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let past = Utc::now().timestamp_millis() - 60_000;
         db.create_task(&TaskInput {
+            links: Default::default(),
             title: "逾期任务".into(),
             description: String::new(),
             quadrant: 1,
@@ -1865,6 +2125,7 @@ mod tests {
     fn filter_tasks_defaults_to_pending_unless_done_or_include_done_hinted() {
         let tasks = vec![
             Task {
+                plan: None,
                 id: 1,
                 title: "未完成项目".into(),
                 description: String::new(),
@@ -1879,6 +2140,7 @@ mod tests {
                 recurrence: None,
             },
             Task {
+                plan: None,
                 id: 2,
                 title: "已完成项目".into(),
                 description: String::new(),

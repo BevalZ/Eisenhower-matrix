@@ -2,7 +2,7 @@
  * Numbers for docs/performance.md: how much of a large board is actually mounted, and what a
  * drag on it costs. Run after browser-setup.js (it installs the Tauri fixture).
  *
- * The current build is served on 1421; the pre-windowing baseline on 1422 is measured too when
+ * The current build is served on 1421; the baseline on 1422 is measured too when
  * it is running, and skipped otherwise.
  */
 async (page) => {
@@ -22,6 +22,36 @@ async (page) => {
       listHeight: Math.round(document.querySelector('.q-list').getBoundingClientRect().height),
       viewport: document.querySelector('.q-body').clientHeight,
     }));
+
+    // Measure from the change event until Vue patches the visible title. The
+    // fixture provides the IPC response, so this excludes native query time.
+    const titleEditMs = await page.evaluate(async () => {
+      const title = document.querySelector('[data-task-id="1"] .title');
+      const original = title.textContent;
+      const samples = [];
+      for (let i = 0; i < 9; i++) {
+        await new Promise(requestAnimationFrame);
+        const next = i === 8 ? original : '更新任务 ' + i;
+        perfFixture.edit(1, { title: next });
+        const ms = await new Promise((resolve, reject) => {
+          const observer = new MutationObserver(() => {
+            if (title.textContent !== next) return;
+            observer.disconnect();
+            clearTimeout(timeout);
+            resolve(performance.now() - start);
+          });
+          const timeout = setTimeout(() => {
+            observer.disconnect();
+            reject(new Error('Remote title edit did not reach the same card'));
+          }, 5000);
+          observer.observe(title, { childList: true, characterData: true, subtree: true });
+          const start = performance.now();
+          perfFixture.emit();
+        });
+        if (i >= 2) samples.push(ms);
+      }
+      return +samples.sort((a, b) => a - b)[3].toFixed(2);
+    });
 
     await page.evaluate(() => {
       window.__mutations = 0;
@@ -67,6 +97,7 @@ async (page) => {
 
     return {
       firstCardMs,
+      titleEditMs,
       mounted,
       drag: { ...drag, slots, mutationsPerSlot: +(drag.mutations / slots).toFixed(1) },
       scroll,

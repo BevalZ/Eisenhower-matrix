@@ -1,5 +1,4 @@
 import { createApp } from "vue";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./style.css";
 
 // Apply the last theme before the first paint; the saved setting is re-applied after load.
@@ -15,14 +14,12 @@ try {
 // Mobile always renders the main app, even if an older config gives it another label.
 const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 const queryMode = new URLSearchParams(window.location.search).get("mode");
-let windowLabel = "main";
-try {
-  if ("__TAURI_INTERNALS__" in window) {
-    windowLabel = getCurrentWindow().label;
-  }
-} catch {
-  windowLabel = "main";
-}
+// Read the same label as getCurrentWindow() without loading the whole
+// window management API on the board. The ball imports it when needed.
+const runtime = window as Window & {
+  __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } };
+};
+const windowLabel = runtime.__TAURI_INTERNALS__?.metadata?.currentWindow?.label ?? "main";
 const isBall = !isMobile && windowLabel === "floating-ball";
 const isAgentPopup = !isMobile && (windowLabel === "agent-popup" || queryMode === "agent-popup");
 if (isBall) {

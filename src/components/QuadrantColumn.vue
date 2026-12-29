@@ -102,6 +102,8 @@ function onScroll() {
 }
 
 let measureFrame = 0;
+// An in-place title, description or plan patch can resize a mounted card
+// without updating its column. Coalesce card and column hooks into one read.
 function scheduleMeasure() {
   if (!windowed.value || measureFrame) return;
   measureFrame = requestAnimationFrame(() => {
@@ -204,9 +206,11 @@ onMounted(() => {
   const el = body.value;
   if (!el) return;
   viewport.value = el.clientHeight;
+  let width = el.clientWidth;
   observer = new ResizeObserver(() => {
     const next = el.clientHeight;
-    if (next === viewport.value) return;
+    if (next === viewport.value && width === el.clientWidth) return;
+    width = el.clientWidth;
     viewport.value = next;
     if (!windowed.value) return;
     // A width change reflows every card, so the measured heights have to be refreshed.
@@ -255,6 +259,7 @@ onBeforeUnmount(() => {
           :enter="enter"
           :now="row.task.due_at == null ? undefined : now"
           :selected="selectedIds?.has(row.task.id)"
+          @vue:updated="scheduleMeasure"
           @toggle="emit('toggle', $event)"
           @remove="emit('remove', $event)"
           @select="emit('select', $event)"

@@ -12,7 +12,11 @@ const tasks = ref<Task[]>([]);
 const loading = ref(true);
 const tasksLoaded = ref(false);
 const settings = ref<Settings>({ api_key_configured: false, theme: "light", webdav_configured: false });
-const taskIndex = computed(() => new Map(tasks.value.map((task) => [task.id, task])));
+const taskIndex = computed(() => {
+  const index = new Map<number, Task>();
+  for (const task of tasks.value) index.set(task.id, task);
+  return index;
+});
 
 // Incremental reads: the board asks for what changed since the last answer instead of the
 // whole table. Refreshes after a bulk command drop the cursor and take a full snapshot again,
@@ -27,7 +31,8 @@ function invalidateTaskCache() {
 }
 
 function applyTasks(delta: TaskDelta) {
-  tasks.value = applyTaskDelta(tasks.value, delta, taskIndex.value);
+  const needsIndex = !delta.full && (delta.tasks.length || delta.removed.length);
+  tasks.value = applyTaskDelta(tasks.value, delta, needsIndex ? taskIndex.value : undefined);
   cursor = { generation: delta.generation, watermark: delta.watermark };
   deltasSinceFull = delta.full ? 0 : deltasSinceFull + 1;
   tasksLoaded.value = true;
@@ -79,6 +84,11 @@ async function loadSettings() {
   settings.value = await invoke<Settings>("get_settings");
 }
 
+/** Completion and removal affect the direct neighbors on other cards. */
+async function refreshPlans() {
+  await loadTasks({ quiet: true }).catch((err) => toast.showError("刷新任务关系失败", err));
+}
+
 async function toggleTaskDone(id: number) {
   const task = taskIndex.value.get(id);
   if (!task) return;
@@ -92,6 +102,7 @@ async function toggleTaskDone(id: number) {
       tasks.value = [...tasks.value, nextTask];
       toast.show(`已生成下一次「${shortTitle(nextTask.title)}」`);
     }
+    if (task.plan) await refreshPlans();
   } catch (err) {
     task.done = prevDone;
     task.completed_at = prevCompleted;
@@ -110,6 +121,7 @@ async function deleteTask(id: number) {
   const [removed] = tasks.value.splice(idx, 1);
   try {
     await writeTasks("delete_task", { id });
+    if (removed.plan) await refreshPlans();
   } catch (err) {
     tasks.value.splice(Math.min(idx, tasks.value.length), 0, removed);
     toast.showError("删除失败", err);
@@ -207,6 +219,7 @@ export function useTasks() {
     settings,
     loadTasks,
     reloadTasksFully,
+    refreshPlans,
     loadSettings,
     toggleTaskDone,
     deleteTask,

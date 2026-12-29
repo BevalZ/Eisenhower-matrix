@@ -9,10 +9,34 @@ output/
 src-tauri/target
 src-tauri/gen
 
-# Android signing material must never be committed
-src-tauri/gen/android/keystore.properties
+# Signing material and local credentials
+keystore.properties
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
+*.crt
+*.key
+*.key.pub
+*.mobileprovision
+id_rsa
+id_ecdsa
+id_ed25519
+id_dsa
+.npmrc
+.netrc
+.claude.json
+agent-bridge.json
+
+# Local app state can contain credentials, including SQLite sidecars.
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
 
 # Editor
 .vscode/*
@@ -30,7 +54,7 @@ Thumbs.db
 
 # Env
 .env
-.env.local
+.env.*
 
 # Python helper scripts
 __pycache__/

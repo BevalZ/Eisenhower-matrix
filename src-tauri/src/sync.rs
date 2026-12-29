@@ -883,6 +883,7 @@ mod tests {
 
     fn sample_input(title: &str) -> TaskInput {
         TaskInput {
+            links: Default::default(),
             title: title.into(),
             description: String::new(),
             quadrant: 1,
@@ -897,7 +898,8 @@ mod tests {
     #[tokio::test]
     async fn dispatch_serves_health_and_delta_sync_with_legacy_fallback() {
         let db = Db::open_in_memory().unwrap();
-        db.save_sync_config("super-secret-token", 47321).unwrap();
+        let token = uuid::Uuid::new_v4().to_string();
+        db.save_sync_config(&token, 47321).unwrap();
         db.create_task(&sample_input("t1")).unwrap();
         let wm1 = db.sync_watermark().unwrap();
         db.create_task(&sample_input("t2")).unwrap();
@@ -906,7 +908,7 @@ mod tests {
         let health_req = HttpRequest {
             method: "GET".into(),
             path: "/v1/health".into(),
-            authorization: "Bearer super-secret-token".into(),
+            authorization: format!("Bearer {token}"),
             body: Vec::new(),
         };
         let health_json = dispatch(&db, &health_req).await.unwrap();
@@ -930,7 +932,7 @@ mod tests {
         let delta_req = HttpRequest {
             method: "POST".into(),
             path: "/v1/sync".into(),
-            authorization: "Bearer super-secret-token".into(),
+            authorization: format!("Bearer {token}"),
             body: delta_body,
         };
         let delta_resp: SyncEnvelope =
@@ -944,7 +946,7 @@ mod tests {
         let legacy_req = HttpRequest {
             method: "POST".into(),
             path: "/v1/sync".into(),
-            authorization: "Bearer super-secret-token".into(),
+            authorization: format!("Bearer {token}"),
             body: legacy_body,
         };
         let legacy_resp: SyncEnvelope =

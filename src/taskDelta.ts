@@ -1,5 +1,5 @@
 import type { Task } from "./types";
-import { fieldsDiffer, reconcileTasks } from "./taskSnapshot";
+import { patchTask, reconcileTasks } from "./taskSnapshot";
 
 /**
  * Answer to an incremental read (`get_tasks_delta`).
@@ -38,29 +38,26 @@ export function applyTaskDelta(
   if (delta.full) return reconcileTasks(current, delta.tasks);
   if (!delta.tasks.length && !delta.removed.length) return current;
 
-  // Fast path when a caller supplies its ID index and nothing is added or removed:
-  // avoid allocating an O(N) Map just to update a handful of rows in place.
-  if (existingIndex && !delta.removed.length && delta.tasks.every((t) => existingIndex.has(t.id))) {
-    let changed = false;
+  // The store's index points at reactive rows. A field edit already notifies
+  // its readers. Replacing the array would also invalidate the index and all
+  // four sorted lists, even for a title edit or a locally removed tombstone.
+  if (existingIndex && !delta.removed.some((id) => existingIndex.has(id))
+    && delta.tasks.every((t) => existingIndex.has(t.id))) {
     for (const task of delta.tasks) {
       const existing = existingIndex.get(task.id)!;
-      if (fieldsDiffer(existing, task)) {
-        Object.assign(existing, task);
-        changed = true;
-      }
+      patchTask(existing, task);
     }
-    return changed ? current.slice() : current;
+    return current;
   }
 
-  const byId = new Map(current.map((task) => [task.id, task]));
+  const byId = new Map(existingIndex ?? current.map((task) => [task.id, task] as const));
   let changed = false;
   for (const task of delta.tasks) {
     const existing = byId.get(task.id);
     if (!existing) {
       byId.set(task.id, task);
       changed = true;
-    } else if (fieldsDiffer(existing, task)) {
-      Object.assign(existing, task);
+    } else if (patchTask(existing, task)) {
       changed = true;
     }
   }

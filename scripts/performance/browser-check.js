@@ -21,19 +21,39 @@ async (page) => {
     return { reads: perfFixture.calls.filter((c) => c === 'get_tasks_delta').length - before, mutations };
   });
   if (burst.reads !== 1 || burst.mutations !== 0) throw new Error(JSON.stringify(burst));
+  // An indexed update no longer replaces the rows array. A taller mounted
+  // card still has to change the estimated height of its off-screen siblings.
+  const resize = await page.evaluate(async () => {
+    const card = document.querySelector('[data-task-id="1"]');
+    const list = card.closest('.q-list');
+    const original = perfFixture.tasks[0].description;
+    const read = () => ({ height: card.offsetHeight, pad: list.querySelector('.v-pad').offsetHeight });
+    async function resizeCard(description) {
+      perfFixture.edit(1, { description });
+      perfFixture.emit();
+      for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame);
+      return read();
+    }
+    const before = read();
+    const expanded = await resizeCard('远端编辑后描述换行，虚拟列表应重新测量。'.repeat(8));
+    const restored = await resizeCard(original);
+    return { before, expanded, restored };
+  });
+  if (resize.expanded.height <= resize.before.height || resize.expanded.pad === resize.before.pad
+    || resize.restored.height !== resize.before.height) throw new Error(`Stale measurements: ${JSON.stringify(resize)}`);
   for (let i = 0; i < 4; i++) {
     await page.getByRole('button', { name: '统计', exact: true }).click();
     await page.getByRole('heading', { name: '统计概览' }).waitFor();
     await page.getByRole('button', { name: '看板', exact: true }).click();
     await page.locator('[data-task-id="1"]').waitFor();
   }
-  const listeners = await page.evaluate(() => perfFixture.listeners.size);
-  if (listeners !== 1) throw new Error(`Listener leak: ${listeners}`);
+  const listeners = await page.evaluate(() => [...perfFixture.listeners.values()].sort());
+  if (listeners.join() !== 'open-quick-capture,tasks-changed') throw new Error(`Listener leak: ${listeners}`);
   await page.getByRole('button', { name: '设置', exact: true }).click();
   await page.locator('.overlay').waitFor();
   await page.keyboard.press('Escape');
   await page.locator('.overlay').waitFor({ state: 'hidden' });
-  await page.getByRole('button', { name: '+ 新建任务', exact: true }).click();
+  await page.getByRole('button', { name: '+ 新建', exact: true }).click();
   await page.locator('.wizard-overlay').waitFor();
   await page.keyboard.press('Escape');
   await page.locator('.wizard-overlay').waitFor({ state: 'hidden' });
@@ -115,9 +135,49 @@ async (page) => {
   if (remote.reads !== 1 || !remote.patched) throw new Error(`Incremental refresh missed the edit: ${JSON.stringify(remote)}`);
 
   await page.screenshot({ path: 'output/playwright/performance-board.png' });
+  // Changing a relationship forces a full read. Follow it with a title-only
+  // delta on an unrelated card and verify the filtered board stays reactive.
+  await page.goto('http://127.0.0.1:1421/?count=10000');
+  await page.locator('[data-task-id="1"]').waitFor();
+  await page.evaluate(() => {
+    const plan = {
+      parent_id: null, related_ids: [], depends_on_ids: [], dependent_ids: [],
+      child_ids: [], blocked_by_ids: [],
+    };
+    perfFixture.edit(1, { plan: { ...plan, depends_on_ids: [2], blocked_by_ids: [2] } });
+    perfFixture.edit(2, { plan: { ...plan, dependent_ids: [1] } });
+    perfFixture.invalidate();
+    perfFixture.emit();
+  });
+  await page.locator('[data-task-id="1"] .waiting').waitFor();
+  if (await page.locator('.triage-pill').count()) throw new Error('Unexpected triage prompt for links alone');
+  await page.evaluate(() => {
+    perfFixture.edit(1, { due_at: Date.now() - 1000 });
+    perfFixture.emit();
+  });
+  await page.locator('.triage-pill').click();
+  const focus = page.getByRole('dialog').locator('.row-title');
+  await focus.first().waitFor();
+  const titles = await focus.allTextContents();
+  if (titles.length !== 6 || titles[0] !== '测试任务 1' || titles.includes('测试任务 2')) {
+    throw new Error(`Unexpected Q1 or overdue tasks: ${JSON.stringify(titles)}`);
+  }
+  await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click();
+  await page.keyboard.press('Control+k');
+  await page.getByLabel('执行状态').selectOption('blocked');
+  await page.getByText('1 / 10000', { exact: true }).waitFor();
+  await page.getByLabel('执行状态').selectOption('all');
+  await page.getByLabel('搜索任务关键词').fill('修改后的标题');
+  await page.getByText('0 / 10000', { exact: true }).waitFor();
+  await page.evaluate(() => {
+    perfFixture.edit(3, { title: '修改后的标题' });
+    perfFixture.emit();
+  });
+  await page.locator('[data-task-id="3"]').waitFor();
+  await page.getByText('1 / 10000', { exact: true }).waitFor();
   if (errors.length) throw new Error(JSON.stringify(errors));
   return {
-    layout, burst, windowed, deep, remote, listenersAfterFourViewCycles: listeners,
-    drag: 'passed', keyboard: 'passed', edit: 'passed', dialogs: 'passed', errors,
+    layout, burst, resize, windowed, deep, remote, listenersAfterFourViewCycles: listeners,
+    drag: 'passed', keyboard: 'passed', edit: 'passed', dialogs: 'passed', linkedFocus: titles, errors,
   };
 }

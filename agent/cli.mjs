@@ -71,6 +71,27 @@ function parseRecurrenceFlag(raw) {
   throw new Error(`无法解析重复周期: ${raw}（可选：daily, weekly, monthly, every:N, none）`);
 }
 
+function linkFlags(flags) {
+  function ids(flag) {
+    const raw = flags[flag];
+    if (raw === "none") return [];
+    const values = typeof raw === "string" ? raw.split(",").map(Number) : [];
+    if (!values.length || values.some((v) => !Number.isSafeInteger(v) || v <= 0)) {
+      throw new Error(`--${flag} 需要正整数任务 ID，清空请用 none`);
+    }
+    return values;
+  }
+  const links = {};
+  if (flags.parent !== undefined) {
+    const values = ids("parent");
+    if (values.length > 1) throw new Error("只能指定一个父任务");
+    links.parent_id = values[0] ?? null;
+  }
+  if (flags["depends-on"] !== undefined) links.depends_on_ids = ids("depends-on");
+  if (flags.related !== undefined) links.related_ids = ids("related");
+  return links;
+}
+
 function printHelp() {
   console.log(`Eisenhower Matrix — Agent CLI
 
@@ -81,18 +102,21 @@ function printHelp() {
   context                     输出给 Agent 消费的结构化四象限上下文（JSON，含学习画像摘要）
   triage                      输出「今日聚焦」摘要（逾期、今日截止、建议升级象限与 Q1 Top 5）
   digest                      输出省 Token 的浓缩日报/周报摘要（--period daily|weekly --days N）
-  list                        查询任务（默认仅未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --has-due true|false --recurring true|false --tag <标签> --due-within-hours N --due-after/--due-before/--created-after/--created-before/--completed-after/--completed-before <ISO|ms> --deleted --include-deleted --sort priority|due_asc|created_desc|created_asc|completed_desc --q 关键词 --limit N）
+  list                        查询任务（默认仅未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --has-due true|false --recurring true|false --tag <标签> --due-within-hours N --due-after/--due-before/--created-after/--created-before/--completed-after/--completed-before <ISO|ms> --deleted --include-deleted --blocked true|false --parent ID --sort priority|due_asc|created_desc|created_asc|completed_desc --q 关键词 --ids ID,ID --limit N）
+  list --compact              精简分页，默认 30 项，--offset N 使用上次 next_offset，按 --ids 取详情时省略 --compact
   add <title>                 创建任务（--quadrant 1..4 --priority 0..100 --desc "..." --due today|tomorrow|ISO|ms --recurrence daily|weekly|monthly|every:N --tags a,b）
   update <id>                 更新任务（--title --desc --quadrant --priority --due --recurrence daily|weekly|monthly|every:N|none --tags a,b --done true|false）
+  add / update 关系参数        --parent ID --depends-on ID,ID --related ID,ID（none 清空对应关系）
   toggle <id>                 切换任务完成状态
   delete <id>                 删除任务（软删除）
   restore <id...>             从回收站恢复一个或多个软删除任务
+  preview                     只读预演同一组 --ops，检查阻塞与优先级变化
   batch                       单事务原子批量执行混合操作（--ops '<json array>'）
   history <id>                查看单个任务的行为轨迹（延期、跨象限移动、返工重开；--limit N）
   stats                       查看基础统计摘要
   analytics                   深度多维度效率分析（含 #标签 维度与拖延黑洞；--days 30 --stale-days 7）
   learning                    查看用户四象限分类纠偏学习画像
-  popup                       弹出迷你交互小窗口（--mode board|focus|pick|review --title --message --quadrant --proposals <json> --wait --timeout <ms> --no-browser）
+  popup                       弹出迷你交互小窗口（--mode board|focus|pick|review --title --message --task-ids ID,ID --task-notes '{"12":"说明"}' --quadrant --proposals <json> --wait --timeout <ms> --no-browser）
   events                      拉取用户在小窗口发送给 Agent 的事件（--since <seq>）
   ai-config                   查看或配置决策模型（--provider openai|anthropic|jevai --base-url <url> --host <h> --port <p> --model <m> --capabilities "..." --api-key <k> --clear-key --test）
   classify <description>      使用当前配置的决策模型对任务进行四象限打分分类
@@ -103,7 +127,7 @@ function printHelp() {
   bind                        一键绑定 MCP 与 Skill 到 Claude Code / Cursor / Claude Desktop / Codex（--target all|mcp|skill|claude-code|...）
   unbind                      解除 MCP / Skill 绑定（--target all|...）
   binding-status              查看各 Agent 宿主的 MCP & Skill 绑定状态
-  serve                       常驻启动本地 Agent Bridge + Web 迷你窗服务（--port <port>）
+  serve                       常驻启动本地 Agent Bridge + Web 迷你窗服务（--port <port>，启动输出含访问令牌，请勿分享）
   mcp                         启动标准 MCP (stdio) 服务器
 `);
 }
@@ -270,11 +294,13 @@ async function main() {
       }
       case "list": {
         const qs = new URLSearchParams();
-        for (const key of ["quadrant", "done", "overdue", "q", "ids", "limit", "recurring", "sort", "tag", "tags"]) {
+        for (const key of ["quadrant", "done", "overdue", "q", "ids", "compact", "offset", "limit", "recurring", "sort", "tag", "tags"]) {
           if (flags[key] !== undefined) qs.set(key, String(flags[key]));
         }
         const flagMap = [
           ["has-due", "has_due"],
+          ["parent", "parent_id"],
+          ["blocked", "blocked"],
           ["due-within-hours", "due_within_hours"],
           ["deleted", "deleted_only"],
           ["deleted-only", "deleted_only"],
@@ -313,6 +339,7 @@ async function main() {
         const title = positionals.slice(1).join(" ").trim() || String(flags.title || "").trim();
         if (!title) throw new Error("请提供任务标题，例如: add \"准备周会材料\" --quadrant 1");
         const body = {
+          ...linkFlags(flags),
           title,
           description: typeof flags.desc === "string" ? flags.desc : "",
           ...(flags.quadrant !== undefined ? { quadrant: Number(flags.quadrant) } : {}),
@@ -331,7 +358,7 @@ async function main() {
       case "update": {
         const id = Number(positionals[1]);
         if (!Number.isInteger(id)) throw new Error("请提供有效的任务 ID");
-        const patch = {};
+        const patch = linkFlags(flags);
         if (typeof flags.title === "string") patch.title = flags.title;
         if (typeof flags.desc === "string") patch.description = flags.desc;
         if (flags.quadrant !== undefined) patch.quadrant = Number(flags.quadrant);
@@ -367,12 +394,13 @@ async function main() {
         result = await client.call("/v1/tasks/restore", { method: "POST", body: { ids } });
         break;
       }
+      case "preview":
       case "batch": {
         if (typeof flags.ops !== "string" || !flags.ops.trim()) {
           throw new Error("请通过 --ops 传入 JSON 数组，例如: batch --ops '[{\"action\":\"complete\",\"id\":1}]'");
         }
         const ops = JSON.parse(flags.ops);
-        result = await client.call("/v1/tasks/batch", { method: "POST", body: { ops } });
+        result = await client.call(`/v1/tasks/${cmd}`, { method: "POST", body: { ops } });
         break;
       }
       case "history": {
@@ -416,6 +444,7 @@ async function main() {
           message: typeof flags.message === "string" ? flags.message : "",
           quadrant: flags.quadrant !== undefined ? Number(flags.quadrant) : null,
           task_ids: taskIds,
+          task_notes: flags["task-notes"] === undefined ? undefined : JSON.parse(flags["task-notes"]),
           include_done: Boolean(flags["include-done"]),
           proposals,
           wait,
@@ -430,9 +459,7 @@ async function main() {
         });
         console.log(JSON.stringify(result, null, 2));
         if (client.standalone && !wait && !flags["no-browser"]) {
-          console.error(
-            `[eisenhower-agent] Standalone 迷你窗服务运行中（${result.popup_url}），按 Ctrl+C 退出。`,
-          );
+          console.error("[eisenhower-agent] Standalone 迷你窗服务运行中，按 Ctrl+C 退出。");
           await new Promise((resolve) => {
             process.once("SIGINT", resolve);
             process.once("SIGTERM", resolve);
@@ -502,7 +529,7 @@ async function main() {
       default:
         throw new Error(`未知命令: ${cmd}（运行 help 查看帮助）`);
     }
-    console.log(JSON.stringify(result, null, 2));
+    console.log(JSON.stringify(result, null, cmd === "list" && flags.compact ? 0 : 2));
   } finally {
     // If standalone popup was opened without wait in CLI mode, keep process alive briefly only
     // when wait=true already waited; otherwise close cleanly.

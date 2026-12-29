@@ -258,6 +258,28 @@ mod tests {
     use crate::models::SyncAiSettings;
 
     #[test]
+    fn sync_snapshot_only_sends_the_active_key_when_enabled() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting("ai_provider", "openai").unwrap();
+        db.set_setting("ai_model", "local-model").unwrap();
+        let active = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let password = uuid::Uuid::new_v4().to_string();
+        set(&db, OPENAI_API_KEY, &active).unwrap();
+        set(&db, ANTHROPIC_API_KEY, &other).unwrap();
+        set(&db, WEBDAV_PASSWORD, &password).unwrap();
+
+        for enabled in [true, false, true] {
+            db.set_sync_ai_key(enabled).unwrap();
+            let snapshot = ai_sync_snapshot(&db).unwrap();
+            assert_eq!(snapshot.model, "local-model");
+            let json = serde_json::to_string(&snapshot).unwrap();
+            assert_eq!(json.contains(&active), enabled);
+            assert!(!json.contains(&other) && !json.contains(&password));
+        }
+    }
+
+    #[test]
     fn apply_remote_ai_never_overwrites_newer_or_legacy_local_key() {
         let db = Db::open_in_memory().unwrap();
         // 本机已配置较新的 OpenAI 配置和 Key
@@ -265,7 +287,8 @@ mod tests {
         db.set_setting("ai_base_url", "http://127.0.0.1:11434/v1").unwrap();
         db.set_setting("ai_model", "qwen3:8b").unwrap();
         db.set_setting("ai_saved_at", "2000").unwrap();
-        set(&db, OPENAI_API_KEY, "sk-local-fresh-key").unwrap();
+        let local = uuid::Uuid::new_v4().to_string();
+        set(&db, OPENAI_API_KEY, &local).unwrap();
 
         // 1. 较旧的对端同步数据携带旧 Key：绝不能冲掉本机 Key
         let stale_remote = SyncAiSettings {
@@ -273,14 +296,14 @@ mod tests {
             base_url: "https://old.example/v1".into(),
             model: "old-model".into(),
             capabilities: String::new(),
-            api_key: Some("sk-stale-remote-key".into()),
+            api_key: Some(uuid::Uuid::new_v4().to_string()),
             saved_at: 1000,
         };
         let changed = apply_remote_ai(&db, &stale_remote).unwrap();
         assert!(!changed);
         assert_eq!(
             get(&db, OPENAI_API_KEY).unwrap().as_deref(),
-            Some("sk-local-fresh-key")
+            Some(local.as_str())
         );
 
         // 2. 更新的对端配置未携带 Key（api_key: None）：更新模型但绝不能清空本机已有 Key
@@ -297,24 +320,25 @@ mod tests {
         assert_eq!(db.get_setting("ai_model").unwrap().as_deref(), Some("qwen3:14b"));
         assert_eq!(
             get(&db, OPENAI_API_KEY).unwrap().as_deref(),
-            Some("sk-local-fresh-key")
+            Some(local.as_str())
         );
 
         // 3. 老版本升级后无 ai_saved_at (saved_at == 0) 但已有 Key：对端 saved_at == 0 不能冲掉
         let legacy_db = Db::open_in_memory().unwrap();
-        set(&legacy_db, API_KEY, "sk-legacy-jevai-key").unwrap();
+        let legacy = uuid::Uuid::new_v4().to_string();
+        set(&legacy_db, API_KEY, &legacy).unwrap();
         let blank_peer = SyncAiSettings {
             provider: "jevai".into(),
             base_url: String::new(),
             model: String::new(),
             capabilities: String::new(),
-            api_key: Some("sk-peer-zero-ts".into()),
+            api_key: Some(uuid::Uuid::new_v4().to_string()),
             saved_at: 0,
         };
         assert!(!apply_remote_ai(&legacy_db, &blank_peer).unwrap());
         assert_eq!(
             get(&legacy_db, API_KEY).unwrap().as_deref(),
-            Some("sk-legacy-jevai-key")
+            Some(legacy.as_str())
         );
         // 老版本仅有 api_key 时，快照也应识别为 jevai
         assert_eq!(legacy_db.ai_config_snapshot().unwrap().0, "jevai");
@@ -327,7 +351,7 @@ mod tests {
         assert!(!is_set_from_map(&empty, OPENAI_API_KEY));
         assert!(!stored_in_plaintext_from_map(&empty));
 
-        set(&db, OPENAI_API_KEY, "sk-test-123").unwrap();
+        set(&db, OPENAI_API_KEY, &uuid::Uuid::new_v4().to_string()).unwrap();
         let map = db.get_all_settings().unwrap();
         assert!(is_set_from_map(&map, OPENAI_API_KEY));
         assert!(!is_set_from_map(&map, ANTHROPIC_API_KEY));

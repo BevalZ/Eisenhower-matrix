@@ -18,6 +18,38 @@ const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve()
 beforeEach(() => { vi.resetModules(); vi.mocked(invoke).mockReset(); });
 
 describe("task store", () => {
+  it("skips the ID index on empty reads and keeps it live across edits and moves", async () => {
+    const store = (await import("./useTasks")).useTasks();
+    let reads = 0;
+    const first = { ...task(1), get id() { reads++; return 1; } };
+    const incremental = (rows: Task[], removed: number[] = []) => ({
+      generation: 1, watermark: 2, full: false, tasks: rows, removed,
+    });
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(snapshot([first, task(2)]))
+      .mockResolvedValueOnce(incremental([]))
+      .mockResolvedValueOnce(incremental([{ ...task(1), title: "edited" }], [99]))
+      .mockResolvedValueOnce(incremental([{ ...task(1), quadrant: 2 }]))
+      .mockResolvedValueOnce(incremental([task(3)], [1]));
+    await store.loadTasks();
+    await store.loadTasks();
+    expect(reads).toBe(0);
+
+    const index = store.taskIndex.value;
+    const sorted = store.tasksByQuadrant(1);
+    await store.loadTasks();
+    expect(store.taskIndex.value).toBe(index);
+    expect(store.tasksByQuadrant(1)).toBe(sorted);
+    expect(sorted[0].title).toBe("edited");
+    await store.loadTasks();
+    expect(store.taskIndex.value).toBe(index);
+    expect(store.tasksByQuadrant(2)[0]).toBe(index.get(1));
+    expect(store.tasksByQuadrant(1)).toEqual([index.get(2)]);
+    await store.loadTasks();
+    expect([...store.taskIndex.value.keys()]).toEqual([2, 3]);
+    expect(store.tasksByQuadrant(2)).toHaveLength(0);
+  });
+
   it("serializes writes while keeping optimistic updates immediate", async () => {
     const store = (await import("./useTasks")).useTasks();
     store.tasks.value = [task(1)];

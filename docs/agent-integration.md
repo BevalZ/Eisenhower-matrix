@@ -30,12 +30,20 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 | 工具名 | 作用 |
 |---|---|
 | `eisenhower_get_context` | 获取面向 LLM 优化的实时四象限上下文（统计、逾期、各象限未完成待办、最近用户消息；默认不含已完成项） |
-| `eisenhower_list_tasks` | 按 `quadrant`、`done`、`include_done`、`overdue`、`q`、`ids`、`limit` 筛选任务（默认仅返回未完成任务，除非用户明确提及/暗示查看已完成项） |
+| `eisenhower_list_tasks` | 按象限、标签、时间、`blocked` 或 `parent_id` 筛选任务。默认仅返回未完成项，用 `compact=true` 分页，用 `ids` 查详情 |
+| `eisenhower_get_triage` | 查看逾期、今日截止、建议升级象限的任务和第一象限重点 |
+| `eisenhower_preview_changes` | 预演增改对阻塞、解锁与优先级的影响，检查循环，自动回滚 |
+| `eisenhower_batch_mutate` | 原子提交最多 100 条操作，可在同一批内引用刚创建的任务 |
 | `eisenhower_create_tasks` | 批量创建任务（可给 `quadrant` 或 `importance_score` + `urgency_score` 自动计算象限与优先级） |
-| `eisenhower_update_task` | 局部更新标题、描述、象限、优先级、截止时间（`null` 清除）或完成状态 |
+| `eisenhower_update_task` | 局部更新任务关系、标题、描述、象限、优先级、截止时间（`null` 清除）或完成状态 |
 | `eisenhower_delete_task` | 删除任务（软删除，可在桌面端撤销） |
 | `eisenhower_reorder_tasks` | 批量移动任务到指定象限与优先级 |
 | `eisenhower_get_stats` | 获取完成率、各象限统计、近 7 天完成趋势与逾期数 |
+| `eisenhower_get_analytics` | 查询自定义时间段的完成情况、标签分布和积压趋势 |
+| `eisenhower_get_digest` | 获取浓缩日报或周报 |
+| `eisenhower_get_task_history` | 查看单项任务的延期、移动和重开记录 |
+| `eisenhower_get_learning_stats` | 查看分类纠偏统计 |
+| `eisenhower_restore_tasks` | 按编号恢复已删除任务 |
 | `eisenhower_open_popup` | **直接弹出迷你交互小窗口**（支持 `board`/`focus`/`pick`/`review`，`wait: true` 可同步等待用户操作并返回结果） |
 | `eisenhower_propose_changes` | **对话提案人机协同**：将 Agent 整理的新增/修改/移动/完成/删除提案弹到小窗口让用户勾选微调，确认后自动入库并把最终结果与用户附言返给 Agent |
 | `eisenhower_poll_events` | 拉取用户在小窗口主动发给 Agent 的消息、选中的任务和历史提交事件 |
@@ -48,7 +56,7 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 
 ### 一键绑定到 MCP 与 Skill（全局复用）
 
-软件内置了标准 Agent Skill（`agent/skill/SKILL.md` 及仓库级 `.claude/skills/eisenhower-matrix/SKILL.md`），并在桌面端构建时把全部 `agent/*.mjs` 与 `SKILL.md` 直接打包进安装包，运行后自动释放到 `<data_dir>/agent/`。
+软件内置了标准 Agent Skill（`agent/skill/SKILL.md` 及仓库级 `.claude/skills/eisenhower-matrix/SKILL.md`），并在桌面端构建时把运行时 `agent/*.mjs`、`agent/task-edges.sql` 与 `SKILL.md` 直接打包进安装包，运行后自动释放到 `<data_dir>/agent/`。
 
 可通过以下任意一种方式把整个软件一键绑定为全局 MCP + Skill（非破坏性合并，不会覆盖你原有的其他 `mcpServers`）：
 
@@ -71,20 +79,77 @@ node agent/cli.mjs unbind --target claude-code
 
 ---
 
-## 4. 自动更新（硬编码官方发布地址 + 下次启动提示）
-
-- 官方发布地址已直接写入程序：`https://api.github.com/repos/BevalZ/Eisenhower-matrix/releases/latest`（发布页：`https://github.com/BevalZ/Eisenhower-matrix/releases/latest`）。
-- 桌面端与 Android 端每次启动后 3 秒在后台静默检查（可在「设置 → 常规 → 自动更新」开关），不阻塞启动也不打断当前操作：
-  - 若发现比当前版本更新的 Release，会匹配当前平台安装包（Windows `-setup.exe`/便携版、macOS arm64/x64 `.dmg`、Linux `.AppImage`/`.deb`、Android `.apk`）并将结果缓存到本机数据库 `settings.update_pending_json`。
-  - **下一次启动应用时**，首屏立即读取本地缓存弹出更新提示（零网络等待），支持「立即下载 / 打开发布页 / 下次再提醒 / 忽略此版本」。
-- 也可通过「设置 → 常规 → 立即检查更新」、CLI（`npm run agent:check-update`）或 MCP 工具 `eisenhower_check_update` 主动触发检查。
-
 ### 可用 MCP Resources & Prompts
 
-- Resources：`eisenhower://context`、`eisenhower://tasks`、`eisenhower://stats`
-- Prompts：`daily-triage`（每日四象限梳理 + 弹窗确认）、`capture-from-chat`（从对话提取待办并弹出审核窗）
+- 可读取的资源有 `eisenhower://context`、`eisenhower://tasks`、`eisenhower://stats`、`eisenhower://analytics`、`eisenhower://triage`、`eisenhower://learning`、`eisenhower://digest/daily` 和 `eisenhower://digest/weekly`。
+- 内置提示词有 `research-tasks`（按主题调研）、`daily-triage`（每日梳理）、`capture-from-chat`（从对话提取待办）、`analytics-review`（统计复盘）、`stale-cleanup`（积压清理）和 `weekly-digest`（周报）。
 
 ---
+
+## 任务关系与执行顺序
+
+可以对 Agent 说“把上线拆成验证和部署，验证通过才能部署。发布说明可并行。先预演，再让我确认”。Agent 应先查现有任务及其 `plan`，识别已有父任务和相邻工作，结合象限、分数、期限确定安排。只想先做其中一项时，可直接调整基础优先级。
+
+| 写入字段 | 含义 | 更新方式 |
+|---|---|---|
+| `priority` | 0 到 100 的基础优先级，同象限分数越高越靠前 | 省略会保留原分数 |
+| `parent_id` | 当前任务的直接父任务，父任务等未完成子任务收尾 | 一个 ID 或 `null` 解除 |
+| `depends_on_ids` | 当前任务必须等待的前置任务 | ID 数组，整组替换，`[]` 清空 |
+| `related_ids` | 双向关联，只提供上下文 | ID 数组，整组替换，任一端均可解除 |
+
+以上字段适用于创建、局部更新、批量操作和审核提案。未提供的关系不变。前置关系和层级合并检查循环，禁止自引用、悬空 ID 和引用已删除的任务。删除后暂时忽略相关边，恢复任务后重新计算。完成与重开会更新直接等待项，不会级联修改其他任务的完成状态。允许手动记录已完成的事实。周期任务的新实例独立生成，旧实例的关系留在原任务上。
+
+### 批内引用与预演
+
+通过 `eisenhower_preview_changes` 或 `POST /v1/tasks/preview` 发送以下内容。也可以把 `ops` 数组传给 `node agent/cli.mjs preview --ops '<JSON 数组>'`。
+
+```json
+{
+  "ops": [
+    {"action":"create","ref":"release","title":"上线","quadrant":1,"priority":95},
+    {"action":"create","ref":"qa","title":"验证","parent_id":"@release","quadrant":2,"priority":60},
+    {"action":"create","ref":"deploy","title":"部署","parent_id":"@release","depends_on_ids":["@qa"],"quadrant":1,"priority":90},
+    {"action":"create","title":"发布说明","related_ids":["@deploy"],"quadrant":2,"priority":70}
+  ]
+}
+```
+
+- 仅 `create` 可声明批内唯一的临时名称 `ref`，允许 1–64 位英文字母、数字、下划线和短横线。关系字段可混用已有数字 ID 和此前创建的 `"@ref"`，不可前向引用。审核提案的目标用 `task_id`，批量操作的目标用 `id`。删除、恢复和调整关系应分成独立操作。
+- 预演与写入共用事务逻辑，预演结束回滚。结果含 `preview: true`、临时编号 `provisional_ids`、影响总数 `affected_count` 和最多 40 项 `changes`，直接修改的任务排在前面。`before`、`after` 分别给出变更前后的状态、象限、优先级、截止时间和 `plan`，不可见的一侧为 `null`。状态为 `ready`、`blocked` 或 `done`。
+- 示例中“验证”保持 60 分，“上线”等待两个子任务，“部署”等待“验证”，“发布说明”只有双向关联。预演编号不会被保留。正式提交时复用原 `ref` 和 `@ref`，经 `eisenhower_propose_changes` 审核或按授权用 `eisenhower_batch_mutate` 直接写入。预演、批量操作和带关系的审核提交每批最多 100 项，校验失败整批回滚。
+
+### 审核提案
+
+需要预演时先显式调用 `eisenhower_preview_changes`，再向审核小窗提交提案。小窗支持勾选提案和修改标题、象限、优先级。取消被引用的新增任务时，需要一并取消引用它的提案，或重新勾选该任务。只有确认应用后才会写入。
+
+自建审核界面可将勾选后的提案数组放在 `accepted_proposals` 中，向 `POST /v1/popup/preview` 请求预演。返回格式与 `POST /v1/tasks/preview` 一致。预演不会结束等待中的会话，提交时仍会根据当前数据库重新校验。
+
+### 查明等待项并展示建议
+
+1. 用 `eisenhower_list_tasks` 或 `GET /v1/tasks?compact=true` 分页查询。每页默认 30 条，最多 100 条。`count` 是本页条数。保持筛选和排序不变，把 `next_offset` 作为下一页的 `offset`，直到返回 `null`。需要完整描述时，传 `ids` 并省略 `compact` 和 `offset`。
+2. 独立任务的 `plan` 为 `null`。有关系时，除父任务、前置和关联编号外，`plan` 还包含 `child_ids`（子任务）、`dependent_ids`（后续任务）和 `blocked_by_ids`（仍在等待的直接前置和子任务）。这些编号可以指向本页以外的任务。沿等待项继续查详情，核实实际截止时间和优先级。每项任务保留自己的分数和期限。
+3. 由 Agent 根据用户目标提出顺序和理由。用 `eisenhower_open_popup` 的 `focus` 模式按 `task_ids` 展示，用 `message` 概括结论，用 `task_notes` 按编号注明依据。需要用户选择时可用 `pick` 和 `wait=true`。小窗中的顺序和说明只在当前会话生效，勾选反馈不会改任务。
+
+以下命令中的编号请换成查询结果中的实际编号。
+
+```bash
+node agent/cli.mjs list --compact --blocked false --limit 5
+node agent/cli.mjs list --blocked true
+node agent/cli.mjs list --parent 12
+node agent/cli.mjs list --ids 15,17
+node agent/cli.mjs popup --mode focus --task-ids 15,17 --task-notes '{"15":"先核实验证结果","17":"等待 #15"}'
+```
+
+以下两条写入示例分别为新增任务和清空指定任务的关系。
+
+```bash
+node agent/cli.mjs add "部署" --priority 85 --parent 12 --depends-on 15,16 --related 20
+node agent/cli.mjs update 17 --parent none --depends-on none --related none
+```
+
+看板上点等待提示可查看任务关系。新建向导和编辑窗口都能按标题或编号选择任务。有任务关系时，筛选栏可切换“无等待项”和“等待中”。两种筛选均排除已完成和已删除的任务。
+
+本地备份和同步以稳定 UID 保存关系，跨设备自动映射为本地编号。同步协议版本 3 支持关系，旧版本发来的普通任务修改保留本地关系。`GET /v1/health` 中的 `task_planning: true` 表示支持任务关系和预演，`compact_tasks: true` 表示支持精简分页和逐项说明。若 MCP 或 CLI 提示当前 Bridge 不支持某项功能，请升级并重启应用或 Agent 服务。
 
 ## 2. CLI 方式（适用于任意支持 Shell 的 Agent 或终端）
 
@@ -113,6 +178,8 @@ node agent/cli.mjs popup --mode review \
 node agent/cli.mjs serve --port 47322
 ```
 
+**连接信息仅供本机使用。** 普通弹窗和审核结果保留会话编号、状态和交互内容，不返回含令牌的 `popup_url`。为兼容已有脚本，显式运行 `serve` 时的启动 JSON 仍包含 `token` 和 `popup_url`。请勿将这段输出贴进对话、工单或共享日志。
+
 ---
 
 ## 3. Tauri 桌面端启动参数与本地 Bridge API
@@ -133,4 +200,14 @@ eisenhower-matrix --popup --agent-port 47322 --agent-payload '{"mode":"board","t
 - macOS：`~/Library/Application Support/eisenhower-matrix/agent-bridge.json`
 - Windows：`%APPDATA%\eisenhower-matrix\agent-bridge.json`
 
-所有 HTTP API（`/v1/health`, `/v1/context`, `/v1/tasks`, `/v1/stats`, `/v1/popup`, `/v1/popup/state`, `/v1/popup/submit`, `/v1/popup/close`, `/v1/events`）均需在请求头携带 `Authorization: Bearer <token>`。
+所有 HTTP API 均需在请求头携带 `Authorization: Bearer <token>`，包括健康检查、任务预演与小窗审核。
+
+---
+
+## 4. 自动更新（硬编码官方发布地址 + 下次启动提示）
+
+- 官方发布地址已直接写入程序：`https://api.github.com/repos/BevalZ/Eisenhower-matrix/releases/latest`（发布页：`https://github.com/BevalZ/Eisenhower-matrix/releases/latest`）。
+- 桌面端与 Android 端每次启动后 3 秒在后台静默检查（可在「设置 → 常规 → 自动更新」开关），不阻塞启动也不打断当前操作：
+  - 若发现比当前版本更新的 Release，会匹配当前平台安装包（Windows `-setup.exe`/便携版、macOS arm64/x64 `.dmg`、Linux `.AppImage`/`.deb`、Android `.apk`）并将结果缓存到本机数据库 `settings.update_pending_json`。
+  - **下一次启动应用时**，首屏立即读取本地缓存弹出更新提示（零网络等待），支持「立即下载 / 打开发布页 / 下次再提醒 / 忽略此版本」。
+- 也可通过「设置 → 常规 → 立即检查更新」、CLI（`npm run agent:check-update`）或 MCP 工具 `eisenhower_check_update` 主动触发检查。

@@ -6,6 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 
 use crate::models::*;
+use crate::planning;
 
 /// Board order for every task query: unfinished first, then higher priority, ties by id.
 const TASK_ORDER: &str = "ORDER BY done ASC, priority DESC, id ASC";
@@ -13,6 +14,13 @@ const TASK_ORDER: &str = "ORDER BY done ASC, priority DESC, id ASC";
 const TASK_COLUMNS: &str = "id, title, description, quadrant, priority,
                             importance_score, urgency_score, done,
                             created_at, completed_at, due_at, recurrence";
+
+// ORDER BY alone can make SQLite walk every active task (or every tombstone)
+// to avoid sorting. A delta should visit and sort only the changed rows.
+const DELTA_ROWS: &str = "FROM tasks INDEXED BY idx_tasks_updated_at
+                         WHERE updated_at > ?1 AND deleted_at IS NULL";
+const DELTA_REMOVED: &str = "SELECT id FROM tasks INDEXED BY idx_tasks_updated_at
+                            WHERE updated_at > ?1 AND deleted_at IS NOT NULL ORDER BY id";
 
 pub fn read_task(row: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -28,6 +36,7 @@ pub fn read_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         completed_at: row.get(9)?,
         due_at: row.get(10)?,
         recurrence: row.get(11)?,
+        plan: None,
     })
 }
 
@@ -42,6 +51,7 @@ pub struct Db {
     last_stamp: AtomicI64,
     /// Cached device identifier from `settings` to avoid querying SQLite on every write.
     device_id_cache: OnceLock<String>,
+    link_targets: Mutex<planning::LinkTargets>,
 }
 
 impl Db {
@@ -67,6 +77,7 @@ impl Db {
             generation: AtomicU64::new(1),
             last_stamp: AtomicI64::new(0),
             device_id_cache: OnceLock::new(),
+            link_targets: Default::default(),
         };
         db.migrate()?;
         Ok(db)
@@ -80,6 +91,7 @@ impl Db {
             generation: AtomicU64::new(1),
             last_stamp: AtomicI64::new(0),
             device_id_cache: OnceLock::new(),
+            link_targets: Default::default(),
         };
         db.migrate()?;
         Ok(db)
@@ -349,8 +361,8 @@ impl Db {
         let mut insert = tx.prepare_cached(
             "INSERT INTO tasks (id, title, description, quadrant, priority,
              importance_score, urgency_score, done, created_at, completed_at,
-             uid, updated_at, updated_by, deleted_at, due_at, recurrence)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+             uid, updated_at, updated_by, deleted_at, due_at, recurrence, links)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
         ).map_err(|e| e.to_string())?;
         for t in &backup.tasks {
             let uid = if t.uid.trim().is_empty() {
@@ -366,7 +378,7 @@ impl Db {
                     t.id, t.title, t.description, t.quadrant, t.priority,
                     t.importance_score, t.urgency_score, t.done as i64,
                     t.created_at, t.completed_at, uid, updated_at, updated_by, t.deleted_at,
-                    t.due_at, recurrence
+                    t.due_at, recurrence, planning::encode(t.links.as_ref())?
                 ],
 
             )
@@ -374,6 +386,8 @@ impl Db {
         }
         let count = backup.tasks.len();
         drop(insert);
+        planning::validate(&tx)?;
+        tx.execute("DELETE FROM settings WHERE key = 'links_changed_at'", []).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         // The table was replaced wholesale with rows that keep their original `updated_at`,
         // so incremental readers could otherwise miss older rows: force a full snapshot, and
@@ -401,9 +415,9 @@ impl Db {
         let mapped = stmt
             .query_map(params![], read_task)
             .map_err(|e| e.to_string())?;
-        mapped
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())
+        let mut tasks = mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        planning::attach(&conn, &mut tasks)?;
+        Ok(tasks)
     }
 
     /// Fetch non-deleted tasks matching `ids`, preserving the caller's ordering under a single lock.
@@ -431,6 +445,7 @@ impl Db {
                 by_id.insert(task.id, task);
             }
         }
+        planning::attach(&conn, by_id.values_mut())?;
         Ok(ids
             .iter()
             .filter_map(|id| by_id.get(id).cloned())
@@ -441,8 +456,8 @@ impl Db {
     ///
     /// A missing watermark or a generation change answers with the whole board (`full: true`),
     /// which is also what a first load gets. Otherwise only rows written after the watermark
-    /// come back, plus the ids of tasks that were deleted, so a steady-state refresh costs one
-    /// query over the changed rows instead of the entire table.
+    /// come back, plus the ids of tasks that were deleted. A change to a linked task also
+    /// requires a full read because a neighbor’s visible links or waiting state can change.
     ///
     /// The comparison is strictly greater than the watermark, which only holds because local
     /// writes take a stamp above everything already stored (`next_stamp`) instead of the raw
@@ -453,75 +468,51 @@ impl Db {
         generation: Option<u64>,
         watermark: Option<i64>,
     ) -> Result<TaskDelta, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // Keep the cursor, link metadata and rows on one snapshot even if the
+        // standalone bridge commits a change while this read is in progress.
+        let conn = conn.transaction().map_err(|e| e.to_string())?;
         let current = self.generation();
-        let since = match watermark {
-            Some(value) if generation == Some(current) && value >= 0 => value,
-            _ => {
+        let latest = watermark_of(&conn)?;
+        if let Some(since) = watermark.filter(|&v| v >= 0 && generation == Some(current)) {
+            let changed = latest > since;
+            let linked = changed
+                && self
+                    .link_targets
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .changed_since(&conn, current, since)
+                    .map_err(|e| e.to_string())?;
+            if !linked {
                 return Ok(TaskDelta {
                     generation: current,
-                    watermark: watermark_of(&conn)?.max(watermark.unwrap_or(0)),
-                    full: true,
-                    tasks: visible_tasks(&conn, None)?,
-                    removed: Vec::new(),
+                    watermark: latest.max(since),
+                    full: false,
+                    tasks: if changed {
+                        visible_tasks(&conn, Some(since))?
+                    } else {
+                        Vec::new()
+                    },
+                    removed: if changed {
+                        removed_since(&conn, since)?
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
-        };
-        let tasks = visible_tasks(&conn, Some(since))?;
-        let removed = removed_since(&conn, since)?;
+        }
         Ok(TaskDelta {
             generation: current,
-            // Never move the watermark backwards: the client would re-ask for old rows forever.
-            watermark: watermark_of(&conn)?.max(since),
-            full: false,
-            tasks,
-            removed,
+            watermark: latest.max(watermark.unwrap_or(0)),
+            full: true,
+            tasks: visible_tasks(&conn, None)?,
+            removed: Vec::new(),
         })
     }
 
     pub fn create_task(&self, input: &TaskInput) -> Result<Task, String> {
-        let (title, recurrence) = validate_task_input(input)?;
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let now = self.next_stamp(Utc::now().timestamp_millis());
-        let uid = uuid::Uuid::new_v4().to_string();
-        let device = self.device_id_with_conn(&conn)?;
-        conn.prepare_cached(
-            "INSERT INTO tasks
-                (title, description, quadrant, priority, importance_score, urgency_score, done, created_at,
-                 uid, updated_at, updated_by, due_at, recurrence)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12)",
-        )
-        .map_err(|e| e.to_string())?
-        .execute(params![
-            title,
-            input.description,
-            input.quadrant,
-            input.priority,
-            input.importance_score,
-            input.urgency_score,
-            now,
-            uid,
-            now,
-            device,
-            input.due_at,
-            recurrence
-        ])
-        .map_err(|e| e.to_string())?;
-        let id = conn.last_insert_rowid();
-        Ok(Task {
-            id,
-            title: title.to_string(),
-            description: input.description.clone(),
-            quadrant: input.quadrant,
-            priority: input.priority,
-            importance_score: input.importance_score,
-            urgency_score: input.urgency_score,
-            done: false,
-            created_at: now,
-            completed_at: None,
-            due_at: input.due_at,
-            recurrence,
-        })
+        self.create_tasks_batch(std::slice::from_ref(input))?
+            .pop().ok_or_else(|| "未创建任务".to_string())
     }
 
     /// Create multiple tasks atomically in a single transaction.
@@ -547,6 +538,7 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         let mut created = Vec::with_capacity(inputs.len());
+        let mut refs = HashMap::new();
         for (input, (title, recurrence)) in inputs.iter().zip(validated.into_iter()) {
             let now = self.next_stamp(base_now);
             let uid = uuid::Uuid::new_v4().to_string();
@@ -567,7 +559,10 @@ impl Db {
                 ])
                 .map_err(|e| e.to_string())?;
             let id = tx.last_insert_rowid();
+            input.links.write(&tx, id, &refs, now, device)?;
+            input.links.register(&mut refs, id)?;
             created.push(Task {
+                plan: None,
                 id,
                 title: title.to_string(),
                 description: input.description.clone(),
@@ -583,6 +578,10 @@ impl Db {
             });
         }
         drop(insert);
+        if inputs.iter().any(|i| i.links.changed()) {
+            planning::validate_batch(&tx, &refs)?;
+            planning::attach(&tx, &mut created)?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(created)
     }
@@ -592,50 +591,18 @@ impl Db {
         if title.is_empty() {
             return Err("任务标题不能为空".into());
         }
-        validate_text(title, &input.description)?;
-        validate_quadrant(input.quadrant)?;
-        validate_priority(input.priority)?;
-        validate_due(input.due_at)?;
-        let recurrence = normalize_recurrence(input.recurrence.as_deref())?;
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let prev: Option<(i64, Option<i64>)> = conn
-            .query_row(
-                "SELECT quadrant, due_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                params![input.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        let (old_quadrant, old_due) = match prev {
-            Some(p) => p,
-            None => return Err("任务不存在或已被删除".into()),
-        };
-        let now = self.next_stamp(Utc::now().timestamp_millis());
-        let device = self.device_id_with_conn(&conn)?;
-        let changed = conn
-            .execute(
-                "UPDATE tasks
-                 SET title = ?1, description = ?2, quadrant = ?3, priority = ?4, due_at = ?5,
-                     recurrence = ?6, updated_at = ?7, updated_by = ?8
-                 WHERE id = ?9 AND deleted_at IS NULL",
-                params![title, input.description, input.quadrant, input.priority, input.due_at, recurrence, now, device, input.id],
-            )
-            .map_err(|e| e.to_string())?;
-        if changed == 0 {
-            return Err("任务不存在或已被删除".into());
-        }
-        if old_quadrant != input.quadrant {
-            let old_s = old_quadrant.to_string();
-            let new_s = input.quadrant.to_string();
-            let _ = record_task_event(&conn, input.id, "quadrant_moved", Some(&old_s), Some(&new_s), now);
-        }
-        if let (Some(prev_due), Some(new_due)) = (old_due, input.due_at) {
-            if new_due > prev_due {
-                let old_s = prev_due.to_string();
-                let new_s = new_due.to_string();
-                let _ = record_task_event(&conn, input.id, "due_postponed", Some(&old_s), Some(&new_s), now);
-            }
-        }
+        self.execute_batch_ops(&[AgentBatchOp {
+            action: "update".into(),
+            id: Some(input.id),
+            title: Some(title.into()),
+            description: Some(input.description.clone()),
+            quadrant: Some(input.quadrant),
+            priority: Some(input.priority),
+            due_at: Some(input.due_at),
+            recurrence: Some(input.recurrence.clone()),
+            links: input.links.clone(),
+            ..Default::default()
+        }])?;
         Ok(())
     }
 
@@ -650,13 +617,15 @@ impl Db {
         let sql = format!(
             "SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1 AND deleted_at IS NULL"
         );
-        conn.query_row(&sql, params![id], read_task)
-            .optional()
-            .map_err(|e| e.to_string())
+        let mut task = conn.query_row(&sql, params![id], read_task)
+            .optional().map_err(|e| e.to_string())?;
+        planning::attach(&conn, task.iter_mut())?;
+        Ok(task)
     }
 
     /// Idempotently set a task's completion status. Returns the newly generated next occurrence
     /// if a recurring task transitioned `false -> true` and no duplicate occurrence exists yet.
+    #[cfg(test)]
     pub fn set_done(&self, id: i64, done: bool) -> Result<Option<Task>, String> {
         self.set_done_inner(id, Some(done))
     }
@@ -763,6 +732,7 @@ impl Db {
                         .map_err(|e| e.to_string())?;
                         let next_id = tx.last_insert_rowid();
                         next_task = Some(Task {
+                            plan: None,
                             id: next_id,
                             title: parent.0,
                             description: parent.1,
@@ -1155,29 +1125,26 @@ impl Db {
 
     /// Compact summary for the floating ball badge & tooltip (overdue/Q1 counts + top 3 tasks).
     pub fn get_ball_summary(&self) -> Result<BallSummary, String> {
-        let mut pending = self.get_pending_tasks()?;
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp_millis();
-        let total_pending = pending.len();
-        let mut q1_pending = 0usize;
-        let mut overdue = 0usize;
-        for t in &pending {
-            if t.quadrant == 1 {
-                q1_pending += 1;
-            }
-            if t.due_at.is_some_and(|d| d < now) {
-                overdue += 1;
-            }
-        }
-        pending.sort_by(|a, b| {
-            let a_over = a.due_at.is_some_and(|d| d < now);
-            let b_over = b.due_at.is_some_and(|d| d < now);
-            b_over
-                .cmp(&a_over)
-                .then_with(|| a.quadrant.cmp(&b.quadrant))
-                .then_with(|| b.priority.total_cmp(&a.priority))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let top_tasks = pending.into_iter().take(3).collect();
+        // The ball displays counts and three titles. It does not need a link graph.
+        let (total_pending, q1_pending, overdue) = tx
+            .query_row(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE quadrant = 1),
+                        COUNT(*) FILTER (WHERE due_at < ?1)
+                 FROM tasks WHERE done = 0 AND deleted_at IS NULL",
+                [now],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut stmt = tx.prepare_cached(&format!(
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE done = 0 AND deleted_at IS NULL
+             ORDER BY (due_at IS NOT NULL AND due_at < ?1) DESC, quadrant, priority DESC, id LIMIT 3"
+        )).map_err(|e| e.to_string())?;
+        let top_tasks = stmt.query_map([now], read_task)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
         Ok(BallSummary {
             q1_pending,
             overdue,
@@ -1254,9 +1221,9 @@ impl Db {
         let mapped = stmt
             .query_map(params![], read_task)
             .map_err(|e| e.to_string())?;
-        mapped
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())
+        let mut tasks = mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        planning::attach(&conn, &mut tasks)?;
+        Ok(tasks)
     }
 
     /// Return both active and soft-deleted tasks for Agent queries with `include_deleted=true`.
@@ -1268,9 +1235,9 @@ impl Db {
         let mapped = stmt
             .query_map(params![], read_task)
             .map_err(|e| e.to_string())?;
-        mapped
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())
+        let mut tasks = mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        planning::attach(&conn, &mut tasks)?;
+        Ok(tasks)
     }
 
     /// Deep multi-dimensional analytics over a configurable window for Agent reporting and diagnosis.
@@ -1628,6 +1595,11 @@ impl Db {
                 .then_with(|| a.task.id.cmp(&b.task.id))
         });
         stale_tasks.truncate(20);
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            planning::attach(&conn, stale_tasks.iter_mut().map(|s| &mut s.task)
+                .chain(procrastination_tasks.iter_mut().map(|s| &mut s.task)))?;
+        }
 
         Ok(AnalyticsSummary {
             generated_at: now,
@@ -1796,6 +1768,37 @@ impl Db {
 
     /// Atomically execute up to 100 mixed Agent mutations in a single SQLite transaction.
     pub fn execute_batch_ops(&self, ops: &[AgentBatchOp]) -> Result<AgentBatchResult, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let device = self.device_id_with_conn(&tx)?;
+        let result = Self::stage_ops(&tx, device, ops, |now| self.next_stamp(now))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(result)
+    }
+
+    /// Run the very same writes and validation, then roll back before returning.
+    pub fn preview_batch_ops(&self, ops: &[AgentBatchOp]) -> Result<planning::Preview, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let before = visible_tasks(&tx, None)?;
+        // Rollback covers SQLite, but the real writer's monotonic clock is
+        // in memory. Repeated simulations must not advance it.
+        let mut stamp = self.last_stamp.load(Ordering::SeqCst);
+        let result = Self::stage_ops(&tx, "preview", ops, |now| {
+            stamp = now.max(stamp.saturating_add(1));
+            stamp
+        })?;
+        let after = visible_tasks(&tx, None)?;
+        tx.rollback().map_err(|e| e.to_string())?;
+        Ok(planning::preview_changes(before, after, result))
+    }
+
+    fn stage_ops(
+        tx: &Connection,
+        device: &str,
+        ops: &[AgentBatchOp],
+        mut stamp: impl FnMut(i64) -> i64,
+    ) -> Result<AgentBatchResult, String> {
         if ops.is_empty() {
             return Err("ops 不能为空".into());
         }
@@ -1803,18 +1806,21 @@ impl Db {
             return Err("单次批量操作不能超过 100 条".into());
         }
 
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let device = self.device_id_with_conn(&tx)?.to_string();
-
         let mut created_ids: Vec<i64> = Vec::new();
         let mut updated_ids: Vec<i64> = Vec::new();
         let mut deleted_ids: Vec<i64> = Vec::new();
         let mut restored_ids: Vec<i64> = Vec::new();
         let mut spawned_tasks: Vec<Task> = Vec::new();
+        let mut refs = HashMap::new();
 
         for (idx, op) in ops.iter().enumerate() {
             let action = op.action.trim().to_ascii_lowercase();
+            if action != "create" && op.links.alias.is_some() {
+                return Err("只有 create 操作可以声明 ref".into());
+            }
+            if matches!(action.as_str(), "delete" | "restore") && op.links.changed() {
+                return Err("删除或恢复时不能同时设置任务关系，请单独使用 update".into());
+            }
             let target_id = op.id.or(op.task_id);
             let wall_now = Utc::now().timestamp_millis();
 
@@ -1833,38 +1839,9 @@ impl Db {
                         Some(tags) if !tags.is_empty() => append_tags_to_title(raw_title, desc, tags),
                         _ => raw_title.to_string(),
                     };
-                    let (quadrant, importance, urgency, priority) =
-                        match (op.quadrant, op.importance_score, op.urgency_score) {
-                            (None, Some(imp), Some(urg)) => {
-                                let imp = imp.clamp(0.0, 4.0);
-                                let urg = urg.clamp(0.0, 4.0);
-                                let q = match (imp >= 2.5, urg >= 2.5) {
-                                    (true, true) => 1,
-                                    (true, false) => 2,
-                                    (false, true) => 3,
-                                    (false, false) => 4,
-                                };
-                                let p = op
-                                    .priority
-                                    .unwrap_or_else(|| ((imp + urg) / 8.0 * 100.0).clamp(5.0, 99.0))
-                                    .clamp(0.0, 100.0);
-                                (q, imp, urg, p)
-                            }
-                            _ => {
-                                let q = op.quadrant.unwrap_or(2);
-                                validate_quadrant(q)?;
-                                let def_p = match q {
-                                    1 => 85.0,
-                                    2 => 65.0,
-                                    3 => 45.0,
-                                    _ => 25.0,
-                                };
-                                let p = op.priority.unwrap_or(def_p).clamp(0.0, 100.0);
-                                let imp = op.importance_score.unwrap_or(2.5).clamp(0.0, 4.0);
-                                let urg = op.urgency_score.unwrap_or(2.5).clamp(0.0, 4.0);
-                                (q, imp, urg, p)
-                            }
-                        };
+                    let (quadrant, importance, urgency, priority) = agent_task_scores(
+                        op.quadrant, op.priority, op.importance_score, op.urgency_score,
+                    );
                     let due_at = op.due_at.flatten();
                     let rec_raw = op.recurrence.as_ref().and_then(|o| o.as_deref());
                     validate_text(&final_title, desc)?;
@@ -1873,7 +1850,7 @@ impl Db {
                     validate_due(due_at)?;
                     let recurrence = normalize_recurrence(rec_raw)?;
 
-                    let now = self.next_stamp(wall_now);
+                    let now = stamp(wall_now);
                     let uid = uuid::Uuid::new_v4().to_string();
                     tx.execute(
                         "INSERT INTO tasks
@@ -1896,7 +1873,10 @@ impl Db {
                         ],
                     )
                     .map_err(|e| e.to_string())?;
-                    created_ids.push(tx.last_insert_rowid());
+                    let id = tx.last_insert_rowid();
+                    op.links.write(tx, id, &refs, now, device)?;
+                    op.links.register(&mut refs, id)?;
+                    created_ids.push(id);
                 }
                 "update" | "move" | "complete" => {
                     let id = target_id
@@ -1956,7 +1936,7 @@ impl Db {
                     validate_priority(new_p)?;
                     validate_due(new_due)?;
 
-                    let now = self.next_stamp(wall_now);
+                    let now = stamp(wall_now);
                     let needs_fields = new_title != existing.0
                         || new_desc != existing.1
                         || new_q != existing.2
@@ -1975,17 +1955,18 @@ impl Db {
                         if existing.2 != new_q {
                             let old_s = existing.2.to_string();
                             let new_s = new_q.to_string();
-                            let _ = record_task_event(&tx, id, "quadrant_moved", Some(&old_s), Some(&new_s), now);
+                            let _ = record_task_event(tx, id, "quadrant_moved", Some(&old_s), Some(&new_s), now);
                         }
                         if let (Some(prev_due), Some(next_due)) = (existing.8, new_due) {
                             if next_due > prev_due {
                                 let old_s = prev_due.to_string();
                                 let new_s = next_due.to_string();
-                                let _ = record_task_event(&tx, id, "due_postponed", Some(&old_s), Some(&new_s), now);
+                                let _ = record_task_event(tx, id, "due_postponed", Some(&old_s), Some(&new_s), now);
                             }
                         }
                     }
 
+                    op.links.write(tx, id, &refs, now, device)?;
                     let target_done = if action == "complete" {
                         Some(op.done.unwrap_or(true))
                     } else {
@@ -1994,7 +1975,7 @@ impl Db {
                     if let Some(done_flag) = target_done {
                         let cur_done = existing.6 != 0;
                         if cur_done != done_flag {
-                            let done_stamp = self.next_stamp(wall_now);
+                            let done_stamp = stamp(wall_now);
                             let completed_at = if done_flag { Some(done_stamp) } else { None };
                             tx.execute(
                                 "UPDATE tasks SET done = ?1, completed_at = ?2, updated_at = ?3, updated_by = ?4
@@ -2003,7 +1984,7 @@ impl Db {
                             )
                             .map_err(|e| e.to_string())?;
                             if cur_done && !done_flag {
-                                let _ = record_task_event(&tx, id, "reopened", Some("1"), Some("0"), done_stamp);
+                                let _ = record_task_event(tx, id, "reopened", Some("1"), Some("0"), done_stamp);
                             } else if !cur_done && done_flag {
                                 if let Ok(Some(rec)) = normalize_recurrence(new_rec.as_deref()) {
                                     if let Some(next_due_at) = next_recurrence_due_at(new_due, &rec, wall_now) {
@@ -2017,7 +1998,7 @@ impl Db {
                                             .optional()
                                             .map_err(|e| e.to_string())?;
                                         if exists.is_none() {
-                                            let next_stamp = self.next_stamp(wall_now);
+                                            let next_stamp = stamp(wall_now);
                                             tx.execute(
                                                 "INSERT INTO tasks
                                                     (title, description, quadrant, priority, importance_score, urgency_score,
@@ -2041,6 +2022,7 @@ impl Db {
                                             .map_err(|e| e.to_string())?;
                                             let next_id = tx.last_insert_rowid();
                                             spawned_tasks.push(Task {
+                                                plan: None,
                                                 id: next_id,
                                                 title: new_title,
                                                 description: new_desc.to_string(),
@@ -2066,7 +2048,7 @@ impl Db {
                 "delete" => {
                     let id = target_id
                         .ok_or_else(|| format!("第 {} 项 delete 缺少 id", idx + 1))?;
-                    let now = self.next_stamp(wall_now);
+                    let now = stamp(wall_now);
                     let changed = tx
                         .execute(
                             "UPDATE tasks SET deleted_at = ?1, updated_at = ?1, updated_by = ?2
@@ -2082,7 +2064,7 @@ impl Db {
                 "restore" => {
                     let id = target_id
                         .ok_or_else(|| format!("第 {} 项 restore 缺少 id", idx + 1))?;
-                    let now = self.next_stamp(wall_now);
+                    let now = stamp(wall_now);
                     let changed = tx
                         .execute(
                             "UPDATE tasks SET deleted_at = NULL, updated_at = ?1, updated_by = ?2
@@ -2101,7 +2083,9 @@ impl Db {
             }
         }
 
-        tx.commit().map_err(|e| e.to_string())?;
+        if ops.iter().any(|op| op.links.changed()) {
+            planning::validate_batch(tx, &refs)?;
+        }
         Ok(AgentBatchResult {
             ok: true,
             applied: ops.len(),
@@ -2345,6 +2329,8 @@ impl Db {
     /// update from it must not clear the local `due_at`.
     /// `remote_schema` < 2 means the peer predates recurring tasks, so it must not
     /// clear the local `recurrence`.
+    /// Schema 3 treats missing links as an explicit clear. A legacy peer
+    /// omitting that field preserves local links.
     ///
     /// The payload is merged in slices: a long history (thousands of tombstones) used to be
     /// rejected outright, which left two devices unable to sync at all, and one transaction
@@ -2366,7 +2352,12 @@ impl Db {
         }
         let incoming = newest_by_uid(incoming);
         let mut applied = 0usize;
-        for chunk in incoming.chunks(MERGE_CHUNK) {
+        // A graph rewrite may move an edge across chunk boundaries. Validate it
+        // as a unit so a cycle cannot leave half the incoming links committed.
+        let chunk_size = if incoming.iter().any(|t| t.links.is_some()) {
+            incoming.len()
+        } else { MERGE_CHUNK };
+        for chunk in incoming.chunks(chunk_size) {
             // Release the mutex between transactions so foreground task commands can run.
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -2389,14 +2380,15 @@ impl Db {
                     tx.prepare_cached(
                         "INSERT INTO tasks
                             (title, description, quadrant, priority, importance_score, urgency_score,
-                             done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                             done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence, links)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
                     ).map_err(|e| e.to_string())?.execute(
                         params![
                             remote.title, remote.description, remote.quadrant, remote.priority,
                             remote.importance_score, remote.urgency_score, remote.done as i64,
                             remote.created_at, remote.completed_at, remote.uid, remote.updated_at,
-                            remote.updated_by, remote.deleted_at, remote.due_at, normalized_rec
+                            remote.updated_by, remote.deleted_at, remote.due_at, normalized_rec,
+                            planning::encode(remote.links.as_ref())?
                         ],
                     )
                     .map_err(|e| e.to_string())?;
@@ -2408,7 +2400,8 @@ impl Db {
                              created_at = ?8, completed_at = ?9, updated_at = ?10,
                              updated_by = ?11, deleted_at = ?12,
                              due_at = CASE WHEN ?14 THEN due_at ELSE ?15 END,
-                             recurrence = CASE WHEN ?16 THEN recurrence ELSE ?17 END
+                             recurrence = CASE WHEN ?16 THEN recurrence ELSE ?17 END,
+                             links = CASE WHEN ?18 THEN links ELSE ?19 END
                          WHERE uid = ?13"
                     ).map_err(|e| e.to_string())?.execute(
                         params![
@@ -2416,7 +2409,8 @@ impl Db {
                             remote.importance_score, remote.urgency_score, remote.done as i64,
                             remote.created_at, remote.completed_at, remote.updated_at,
                             remote.updated_by, remote.deleted_at, remote.uid,
-                            keep_local_due, remote.due_at, keep_local_recurrence, normalized_rec
+                            keep_local_due, remote.due_at, keep_local_recurrence, normalized_rec,
+                            remote_schema < 3 && remote.links.is_none(), planning::encode(remote.links.as_ref())?
                         ],
 
                     )
@@ -2424,6 +2418,7 @@ impl Db {
                 }
                 applied += 1;
             }
+            planning::validate(&tx)?;
             tx.commit().map_err(|e| e.to_string())?;
         }
         if applied > 0 {
@@ -2440,31 +2435,29 @@ impl Db {
 
 /// Tasks in board order, optionally only those written after `since`.
 fn visible_tasks(conn: &Connection, since: Option<i64>) -> Result<Vec<Task>, String> {
-    let filter = match since {
-        Some(_) => " AND updated_at > ?1",
-        None => "",
+    let rows = match since {
+        Some(_) => DELTA_ROWS,
+        None => "FROM tasks WHERE deleted_at IS NULL",
     };
     let mut stmt = conn
-        .prepare_cached(&format!(
-            "SELECT {TASK_COLUMNS} FROM tasks WHERE deleted_at IS NULL{filter} {TASK_ORDER}"
-        ))
+        .prepare_cached(&format!("SELECT {TASK_COLUMNS} {rows} {TASK_ORDER}"))
         .map_err(|e| e.to_string())?;
     let mapped = match since {
         Some(value) => stmt.query_map(params![value], read_task),
         None => stmt.query_map(params![], read_task),
     }
     .map_err(|e| e.to_string())?;
-    mapped
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
+    let mut tasks = mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    if since.is_none() {
+        planning::attach(conn, &mut tasks)?;
+    }
+    Ok(tasks)
 }
 
 /// Ids of tasks tombstoned after `since`; the board drops them without a full reload.
 fn removed_since(conn: &Connection, since: i64) -> Result<Vec<i64>, String> {
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT id FROM tasks WHERE deleted_at IS NOT NULL AND updated_at > ?1 ORDER BY id",
-        )
+        .prepare_cached(DELTA_REMOVED)
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![since], |row| row.get::<_, i64>(0))
@@ -2474,12 +2467,10 @@ fn removed_since(conn: &Connection, since: i64) -> Result<Vec<i64>, String> {
 
 /// Largest `updated_at` in the table, tombstones included: the cursor for the next delta.
 fn watermark_of(conn: &Connection) -> Result<i64, String> {
-    conn.query_row(
-        "SELECT COALESCE(MAX(updated_at), 0) FROM tasks",
-        params![],
-        |row| row.get(0),
-    )
-    .map_err(|e| e.to_string())
+    conn.prepare_cached("SELECT COALESCE(MAX(updated_at), 0) FROM tasks")
+        .map_err(|e| e.to_string())?
+        .query_row([], |row| row.get(0))
+        .map_err(|e| e.to_string())
 }
 
 fn ensure_sync_columns(conn: &Connection) -> Result<(), String> {
@@ -2491,6 +2482,7 @@ fn ensure_sync_columns(conn: &Connection) -> Result<(), String> {
         ("deleted_at", "deleted_at INTEGER"),
         ("due_at", "due_at INTEGER"),
         ("recurrence", "recurrence TEXT"),
+        ("links", "links TEXT"),
     ] {
         if !columns.contains(column) {
             conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {ddl}"), [])
@@ -2530,6 +2522,9 @@ fn ensure_sync_columns(conn: &Connection) -> Result<(), String> {
         [],
     )
     .map_err(|e| e.to_string())?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_links ON tasks(id) WHERE links IS NOT NULL", [],
+    ).map_err(|e| e.to_string())?;
     // Statistics scan by completion date and quadrant; keep those off a full table scan.
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_done_completed ON tasks(done, completed_at)",
@@ -2746,11 +2741,11 @@ fn parse_sync_port(value: &str) -> Result<u16, String> {
 fn backup_tasks(conn: &Connection, include_deleted: bool) -> Result<Vec<BackupTask>, String> {
     let sql = if include_deleted {
         "SELECT id, title, description, quadrant, priority, importance_score, urgency_score,
-                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence
+                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence, links
          FROM tasks"
     } else {
         "SELECT id, title, description, quadrant, priority, importance_score, urgency_score,
-                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence
+                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence, links
          FROM tasks WHERE deleted_at IS NULL"
     };
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -2773,6 +2768,7 @@ fn backup_tasks(conn: &Connection, include_deleted: bool) -> Result<Vec<BackupTa
                 deleted_at: row.get(13)?,
                 due_at: row.get(14)?,
                 recurrence: row.get(15)?,
+                links: planning::read_links(row, 16)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -2783,7 +2779,7 @@ fn sync_tasks(conn: &Connection) -> Result<Vec<SyncTask>, String> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT uid, title, description, quadrant, priority, importance_score, urgency_score,
-                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence
+                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence, links
              FROM tasks",
         )
         .map_err(|e| e.to_string())?;
@@ -2795,7 +2791,7 @@ fn sync_tasks_since(conn: &Connection, since: i64) -> Result<Vec<SyncTask>, Stri
     let mut stmt = conn
         .prepare_cached(
             "SELECT uid, title, description, quadrant, priority, importance_score, urgency_score,
-                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence
+                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence, links
              FROM tasks
              WHERE updated_at > ?1
              ORDER BY updated_at ASC, id ASC",
@@ -2835,6 +2831,7 @@ pub fn parse_webdav_backup(json: &str) -> Result<(BackupData, Option<SyncAiSetti
                     deleted_at: t.deleted_at,
                     due_at: t.due_at,
                     recurrence: t.recurrence,
+                    links: t.links,
                 })
                 .collect(),
         };
@@ -2880,6 +2877,7 @@ pub fn parse_webdav_payload(
             deleted_at: t.deleted_at,
             due_at: t.due_at,
             recurrence: t.recurrence,
+            links: t.links,
         })
         .collect();
     Ok((tasks, 0, None))
@@ -2902,6 +2900,7 @@ fn read_sync_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncTask> {
         deleted_at: row.get(12)?,
         due_at: row.get(13)?,
         recurrence: row.get(14)?,
+        links: planning::read_links(row, 15)?,
     })
 }
 
@@ -3302,6 +3301,7 @@ mod tests {
 
     fn input(title: &str, quadrant: i64, priority: f64) -> TaskInput {
         TaskInput {
+            links: Default::default(),
             title: title.into(),
             description: String::new(),
             quadrant,
@@ -3319,6 +3319,33 @@ mod tests {
 
     fn find(db: &Db, id: i64) -> Task {
         db.get_tasks().unwrap().into_iter().find(|t| t.id == id).unwrap()
+    }
+
+    #[test]
+    fn preview_never_advances_the_writer_clock_or_link_cursor() {
+        let db = Db::open_in_memory().unwrap();
+        let ops = serde_json::from_value::<Vec<AgentBatchOp>>(serde_json::json!([
+            {"action":"create","ref":"p","title":"项目"},
+            {"action":"create","title":"第一步","parent_id":"@p"}
+        ])).unwrap();
+        db.preview_batch_ops(&ops).unwrap();
+        let mut invalid = ops.clone();
+        invalid[1].links.parent_id = Some(Some(TaskRef::Alias("@missing".into())));
+        assert!(db.preview_batch_ops(&invalid).is_err());
+        assert_eq!(db.last_stamp.load(Ordering::SeqCst), 0);
+        assert_eq!(db.get_setting("links_changed_at").unwrap(), None);
+        assert_eq!(db.execute_batch_ops(&ops).unwrap().created_ids, [1, 2]);
+        assert!(db.get_setting("links_changed_at").unwrap().is_some());
+        let old = db.get_tasks_delta(None, None).unwrap();
+        let mut update = AgentBatchOp {
+            action: "update".into(), id: Some(2), ..Default::default()
+        };
+        update.links.parent_id = Some(None);
+        db.execute_batch_ops(&[update]).unwrap();
+        let fresh = db.get_tasks_delta(Some(old.generation), Some(old.watermark)).unwrap();
+        assert!(fresh.full);
+        assert_eq!(fresh.tasks.len(), 2);
+        assert!(fresh.tasks.iter().all(|t| t.plan.is_none()));
     }
 
     #[test]
@@ -3346,6 +3373,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let t = db.create_task(&input("old", 1, 50.0)).unwrap();
         let edit = |title: &str, quadrant: i64| TaskUpdate {
+            links: Default::default(),
             id: t.id,
             title: title.into(),
             description: "desc".into(),
@@ -3465,6 +3493,7 @@ mod tests {
 
     fn delta_task(uid: &str, updated_at: i64) -> SyncTask {
         SyncTask {
+            links: None,
             uid: uid.into(),
             title: format!("peer {uid}"),
             description: String::new(),
@@ -3481,6 +3510,56 @@ mod tests {
             due_at: None,
             recurrence: None,
         }
+    }
+
+    #[test]
+    #[ignore = "manual timing on a synthetic 10,000-task board"]
+    fn benchmark_board_reads() {
+        fn measure<T>(name: &str, mut read: impl FnMut() -> T) {
+            let mut samples = Vec::new();
+            for i in 0..13 {
+                let start = std::time::Instant::now();
+                std::hint::black_box(read());
+                if i >= 2 {
+                    samples.push(start.elapsed());
+                }
+            }
+            samples.sort();
+            println!("{name}: median {:?}", samples[samples.len() / 2]);
+        }
+        let db = Db::open_in_memory().unwrap();
+        db.conn.lock().unwrap().execute_batch(
+            "WITH RECURSIVE ids(i) AS (
+                SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i < 10000
+             ) INSERT INTO tasks(id, title, description, quadrant, priority, created_at, updated_at, uid)
+               SELECT i, 'task '||i, 'benchmark', i%4+1, (i*86719%1000)/10.0, 1, i, 'uid-'||i FROM ids;
+             ANALYZE;"
+        ).unwrap();
+        let generation = Some(db.generation());
+        measure("empty delta", || {
+            db.get_tasks_delta(generation, Some(10000)).unwrap()
+        });
+        measure("one row", || {
+            db.get_tasks_delta(generation, Some(9999)).unwrap()
+        });
+        measure("ball", || db.get_ball_summary().unwrap());
+        measure("triage", || db.get_triage().unwrap());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE tasks SET links = json_object('parent_uid', 'uid-'||(id-1))
+             WHERE id <= 5000 AND id%2 = 0;
+             INSERT OR REPLACE INTO settings VALUES ('links_changed_at', '5000');",
+            )
+            .unwrap();
+        measure("one row with 2500 unrelated links", || {
+            let delta = db.get_tasks_delta(generation, Some(9999)).unwrap();
+            assert!(!delta.full && delta.tasks.len() == 1);
+            delta
+        });
+        measure("ball with links", || db.get_ball_summary().unwrap());
+        measure("triage with links", || db.get_triage().unwrap());
     }
 
     #[test]
@@ -3513,6 +3592,7 @@ mod tests {
         // Two writes inside the same millisecond still get distinct stamps, so the second one
         // cannot hide behind a watermark it shares a timestamp with.
         let edit = |title: &str| TaskUpdate {
+            links: Default::default(),
             id: b.id,
             title: title.into(),
             description: String::new(),
@@ -3533,6 +3613,118 @@ mod tests {
         let deleted = db.get_tasks_delta(Some(edited.generation), Some(edited.watermark)).unwrap();
         assert_eq!(deleted.removed, vec![a.id]);
         assert!(deleted.tasks.is_empty());
+    }
+
+    #[test]
+    fn task_delta_preserves_board_order_and_sorted_tombstones() {
+        let db = Db::open_in_memory().unwrap();
+        let first = db.get_tasks_delta(None, None).unwrap();
+        db.create_tasks_batch(&[
+            input("low", 1, 10.0),
+            input("done", 2, 100.0),
+            input("high", 3, 99.0),
+            input("tie", 4, 99.0),
+            input("deleted", 2, 60.0),
+            input("also deleted", 1, 90.0),
+        ])
+        .unwrap();
+        db.set_done(2, true).unwrap();
+        db.delete_task(6).unwrap();
+        db.delete_task(5).unwrap();
+        let delta = db
+            .get_tasks_delta(Some(first.generation), Some(first.watermark))
+            .unwrap();
+        assert!(!delta.full);
+        assert_eq!(
+            delta.tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [3, 4, 1, 2]
+        );
+        assert_eq!(delta.removed, [5, 6]);
+    }
+
+    #[test]
+    fn task_delta_invalidates_link_targets_after_link_edits_and_restores() {
+        let db = Db::open_in_memory().unwrap();
+        let read = |prev: &TaskDelta| {
+            db.get_tasks_delta(Some(prev.generation), Some(prev.watermark))
+                .unwrap()
+        };
+        let empty = db.get_tasks_delta(None, None).unwrap();
+        db.create_tasks_batch(&[input("parent", 1, 90.0), input("ordinary", 3, 20.0)])
+            .unwrap();
+        let unlinked = read(&empty);
+        assert!(!unlinked.full);
+        let mut child = input("child", 2, 30.0);
+        child.links.parent_id = Some(Some(TaskRef::Id(1)));
+        db.create_task(&child).unwrap();
+        let linked = read(&unlinked);
+        assert!(linked.full);
+        db.toggle_done(2).unwrap();
+        let ordinary = read(&linked);
+        assert!(!ordinary.full && ordinary.tasks.len() == 1 && ordinary.tasks[0].id == 2);
+        // A parent can have incoming links only. Its children retain their own priorities.
+        db.reorder_tasks(&[mv(1, 1, 98.0)]).unwrap();
+        let reprioritized = read(&ordinary);
+        assert!(reprioritized.full);
+        let child = reprioritized.tasks.iter().find(|t| t.id == 3).unwrap();
+        assert_eq!(child.priority, 30.0);
+        assert_eq!(child.plan.as_ref().unwrap().parent_id, Some(1));
+        db.delete_task(1).unwrap();
+        let deleted = read(&reprioritized);
+        assert!(deleted.full && deleted.tasks.iter().all(|t| t.plan.is_none()));
+        db.restore_tasks(&[1]).unwrap();
+        let restored = read(&deleted);
+        assert!(restored.full && restored.tasks.iter().any(|t| t.plan.is_some()));
+        db.toggle_done(3).unwrap();
+        let finished = read(&restored);
+        assert!(finished.full);
+        assert!(!planning::blocked(
+            finished.tasks.iter().find(|t| t.id == 1).unwrap()
+        ));
+    }
+
+    #[test]
+    fn task_delta_refreshes_incoming_uids_on_bulk_and_external_changes() {
+        let path = std::env::temp_dir().join(format!("matrix-delta-{}.db", uuid::Uuid::new_v4()));
+        let db = Db::open(path.clone()).unwrap();
+        let read = |prev: &TaskDelta| {
+            db.get_tasks_delta(Some(prev.generation), Some(prev.watermark))
+                .unwrap()
+        };
+        let first = db.get_tasks_delta(None, None).unwrap();
+        db.create_tasks_batch(&[input("target", 1, 90.0), input("other", 3, 20.0)])
+            .unwrap();
+        let unlinked = read(&first);
+        assert!(!unlinked.full);
+        // A second writer has no access to the in-process cache. Even if its
+        // write is covered by a full read, the next target edit must invalidate.
+        let external = Connection::open(&path).unwrap();
+        external
+            .execute(
+                "UPDATE tasks SET links = json_object('depends_on_uids', json_array(
+               (SELECT uid FROM tasks WHERE id = 1))) WHERE id = 2",
+                [],
+            )
+            .unwrap();
+        drop(external);
+        let linked = db.get_tasks_delta(None, None).unwrap();
+        db.set_done(1, true).unwrap();
+        let completed = read(&linked);
+        assert!(completed.full);
+        assert!(!planning::blocked(
+            completed.tasks.iter().find(|t| t.id == 2).unwrap()
+        ));
+        let mut backup: BackupData = serde_json::from_str(&db.export_all().unwrap()).unwrap();
+        for task in &mut backup.tasks {
+            task.links = None;
+        }
+        db.import_backup(&backup).unwrap();
+        let imported = read(&completed);
+        assert!(imported.full);
+        db.set_done(1, false).unwrap();
+        assert!(!read(&imported).full);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -3582,6 +3774,7 @@ mod tests {
         // Split over several merge chunks: a long history must not be rejected any more.
         let incoming: Vec<SyncTask> = (0..4_500)
             .map(|i| SyncTask {
+                links: None,
                 uid: format!("uid-{i:08}"),
                 title: format!("task {i}"),
                 description: String::new(),
@@ -3630,12 +3823,13 @@ mod tests {
         assert!(!db.sync_secret_configured().unwrap());
         assert!(db.save_sync_config("", 47321).is_err());
 
-        db.save_sync_config("shared-secret", 47321).unwrap();
+        let value = uuid::Uuid::new_v4().to_string();
+        db.save_sync_config(&value, 47321).unwrap();
         assert!(db.sync_secret_configured().unwrap());
         // Saving the port from the settings page must not require re-typing the secret.
         db.save_sync_config("", 48000).unwrap();
         assert_eq!(db.sync_port().unwrap(), 48000);
-        assert_eq!(db.require_sync_secret().unwrap(), "shared-secret");
+        assert_eq!(db.require_sync_secret().unwrap(), value);
     }
 
     #[test]
@@ -4006,6 +4200,18 @@ mod tests {
             updated_plan.iter().any(|l| l.contains("idx_tasks_updated_at")),
             "{updated_plan:?}"
         );
+        for query in [
+            format!("SELECT {TASK_COLUMNS} {DELTA_ROWS} {TASK_ORDER}"),
+            DELTA_REMOVED.to_string(),
+        ] {
+            let delta = explain(&query.replace("?1", "1000"));
+            assert!(
+                delta
+                    .iter()
+                    .any(|line| line.contains("SEARCH tasks USING INDEX idx_tasks_updated_at")),
+                "{delta:?}"
+            );
+        }
 
         let overdue_plan = explain(
             "SELECT COUNT(*) FROM tasks
@@ -4211,6 +4417,54 @@ mod tests {
     }
 
     #[test]
+    fn ball_keeps_legacy_order_without_loading_links() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.get_ball_summary().unwrap().top_tasks.is_empty());
+        let now = Utc::now().timestamp_millis();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE ids(i) AS (
+                SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i < 1500
+             ) INSERT INTO tasks(id, title, description, quadrant, priority, created_at, updated_at,
+                                 uid, done, deleted_at, due_at, links)
+               SELECT i, 'task '||i, 'long description '||i, i%4+1, (i*73)%101, 1, i, 'uid-'||i,
+                      i%13=0, CASE WHEN i%17=0 THEN 1 END,
+                      CASE WHEN i%7=0 THEN 1000 WHEN i%11=0 THEN ?1 END,
+                      CASE WHEN i%3=0 THEN json_object('parent_uid', 'uid-'||(i-1)) END
+               FROM ids",
+                [now + 3_600_000],
+            )
+            .unwrap();
+        let all = db.get_pending_tasks().unwrap();
+        let ball = db.get_ball_summary().unwrap();
+        assert_eq!(ball.total_pending, all.len());
+        assert_eq!(
+            ball.q1_pending,
+            all.iter().filter(|t| t.quadrant == 1).count()
+        );
+        assert_eq!(
+            ball.overdue,
+            all.iter()
+                .filter(|t| t.due_at.is_some_and(|d| d < now))
+                .count()
+        );
+        let mut expected = all;
+        expected.sort_by(|a, b| {
+            b.due_at.is_some_and(|d| d < now).cmp(&a.due_at.is_some_and(|d| d < now))
+                .then_with(|| a.quadrant.cmp(&b.quadrant))
+                .then_with(|| b.priority.total_cmp(&a.priority))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        assert_eq!(
+            ball.top_tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
+            expected[..3].iter().map(|t| t.id).collect::<Vec<_>>()
+        );
+        assert!(ball.top_tasks.iter().all(|t| t.plan.is_none()));
+    }
+
+    #[test]
     fn delete_tasks_batch_and_clear_feedback_and_triage_and_ball_summary() {
         let db = Db::open_in_memory().unwrap();
         let now = Utc::now().timestamp_millis();
@@ -4325,6 +4579,7 @@ mod tests {
 
         // Postpone due date and escalate Q2 -> Q1.
         db.update_task(&TaskUpdate {
+            links: Default::default(),
             id: t.id,
             title: t.title.clone(),
             description: t.description.clone(),
@@ -4364,6 +4619,7 @@ mod tests {
         // Atomic batch rollback when second op fails.
         let bad_ops = vec![
             AgentBatchOp {
+                links: Default::default(),
                 action: "create".into(),
                 id: None,
                 task_id: None,
@@ -4379,6 +4635,7 @@ mod tests {
                 tags: Some(vec!["回滚".into()]),
             },
             AgentBatchOp {
+                links: Default::default(),
                 action: "delete".into(),
                 id: Some(999_999),
                 task_id: None,
@@ -4400,6 +4657,7 @@ mod tests {
         // Valid mixed batch: create + complete existing.
         let ok_ops = vec![
             AgentBatchOp {
+                links: Default::default(),
                 action: "create".into(),
                 id: None,
                 task_id: None,
@@ -4415,6 +4673,7 @@ mod tests {
                 tags: Some(vec!["后端".into()]),
             },
             AgentBatchOp {
+                links: Default::default(),
                 action: "complete".into(),
                 id: Some(t.id),
                 task_id: None,

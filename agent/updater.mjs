@@ -24,7 +24,15 @@ export function getCurrentVersion() {
       return pkg.version.trim();
     }
   } catch {
-    /* fallback */
+    /* A packaged Agent is installed without the source checkout. */
+  }
+  try {
+    // The desktop writes "<app version>-agent-<bundle revision>" next to this file.
+    const marker = fs.readFileSync(path.join(__dirname, ".bundle-version"), "utf8").trim();
+    const version = marker.replace(/-agent-\d+$/, "");
+    if (/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) return version;
+  } catch {
+    /* Older standalone copies may have no version marker. */
   }
   return "3.5.3";
 }

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { attachPlans, buildPlans, hasLinks, previewChanges, registerRef, writeLinks } from "./planning.mjs";
 
 const QUADRANT_NAMES = {
   1: "重要且紧急（立即做）",
@@ -128,12 +129,18 @@ export function deterministicRecurrenceUid(parentUid, nextDueAt) {
   return `rec:${h.toString(16).padStart(16, "0")}:${nextDueAt}`;
 }
 
+// Count Unicode code points just like Rust's chars().count(), including any
+// tags added to the final title. A standalone edit must remain syncable.
+function validateTaskText(title, description) {
+  if ([...title].length > 2000 || [...description].length > 20_000) {
+    throw new Error("任务标题或描述过长");
+  }
+}
+
 export function normalizeCreateInput(raw) {
   const title = String(raw?.title ?? "").trim();
   if (!title) throw new Error("任务标题不能为空");
-  if (title.length > 500) throw new Error("任务标题不能超过 500 个字符");
   const description = String(raw?.description ?? "");
-  if (description.length > 10_000) throw new Error("任务描述不能超过 10000 个字符");
 
   const hasBothScores =
     typeof raw?.importance_score === "number" &&
@@ -185,8 +192,8 @@ export function normalizeCreateInput(raw) {
   let dueAt = null;
   if (raw?.due_at !== undefined && raw?.due_at !== null) {
     const d = Number(raw.due_at);
-    if (!Number.isFinite(d) || d <= 0) throw new Error("截止时间无效");
-    dueAt = Math.trunc(d);
+    if (!Number.isSafeInteger(d) || d < 0) throw new Error("截止时间无效");
+    dueAt = d;
   }
 
   const recurrence = normalizeRecurrence(raw?.recurrence);
@@ -195,6 +202,7 @@ export function normalizeCreateInput(raw) {
       ? appendTagsToTitle(title, description, raw.tags)
       : title;
 
+  validateTaskText(finalTitle, description);
   return {
     title: finalTitle,
     description,
@@ -268,6 +276,7 @@ export function appendTagsToTitle(title, description = "", tags = []) {
 function rowToTask(row) {
   return {
     id: Number(row.id),
+    plan: null,
     title: String(row.title),
     description: String(row.description ?? ""),
     quadrant: Number(row.quadrant),
@@ -382,6 +391,7 @@ export class AgentTaskDb {
       ["deleted_at", "deleted_at INTEGER"],
       ["due_at", "due_at INTEGER"],
       ["recurrence", "recurrence TEXT"],
+      ["links", "links TEXT"],
     ];
     for (const [col, ddl] of additions) {
       if (!cols.has(col)) {
@@ -400,6 +410,7 @@ export class AgentTaskDb {
     }
 
     this.conn.exec(`
+      CREATE INDEX IF NOT EXISTS idx_tasks_links ON tasks(id) WHERE links IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_uid ON tasks(uid);
       CREATE INDEX IF NOT EXISTS idx_tasks_done_completed ON tasks(done, completed_at);
       CREATE INDEX IF NOT EXISTS idx_tasks_quadrant ON tasks(quadrant, done);
@@ -488,10 +499,10 @@ export class AgentTaskDb {
        WHERE deleted_at IS NULL
        ORDER BY done ASC, priority DESC, id ASC`,
     ).all();
-    return rows.map(rowToTask);
+    return attachPlans(this, rows.map(rowToTask));
   }
 
-  filterTasks(query = {}) {
+  filterTasks(query = {}, offset = 0) {
     const qVal = query.quadrant !== undefined && query.quadrant !== "" ? Number(query.quadrant) : null;
     if (qVal !== null && !Number.isFinite(qVal)) return [];
 
@@ -580,9 +591,11 @@ export class AgentTaskDb {
     if (hasPositiveLimit && limitInt === 0) return [];
 
     const now = Date.now();
+    const blocked = parseBool(query.blocked);
+    if (deletedOnly && blocked !== null) return [];
     const conditions = deletedOnly
       ? ["deleted_at IS NOT NULL"]
-      : includeDeleted
+      : includeDeleted && blocked === null
         ? ["1 = 1"]
         : ["deleted_at IS NULL"];
     const params = [];
@@ -672,17 +685,19 @@ export class AgentTaskDb {
                WHERE ${conditions.join(" AND ")}
                ${orderClause}`;
 
-    const pushLimitToSql = limitInt !== null && !kw && !jsIdFilter && !tagFilter;
+    const parentId = parseIntOpt(query.parent_id);
+    const usePlan = blocked !== null || parentId !== null;
+    const pushLimitToSql = !usePlan && limitInt !== null && !kw && !jsIdFilter && !tagFilter;
     if (pushLimitToSql) {
-      sql += " LIMIT ?";
-      params.push(limitInt);
+      sql += " LIMIT ? OFFSET ?";
+      params.push(limitInt, offset);
     }
 
     const statement = useDynamicSql ? this.conn.prepare(sql) : this.stmt(sql);
     const rows = statement.all(...params);
 
-    if (!kw && !jsIdFilter && !tagFilter) {
-      return rows.map(rowToTask);
+    if (!usePlan && !kw && !jsIdFilter && !tagFilter) {
+      return attachPlans(this, rows.map(rowToTask));
     }
 
     const out = [];
@@ -693,10 +708,16 @@ export class AgentTaskDb {
         if (!tagFilter.some((w) => taskTags.includes(w))) continue;
       }
       if (kw && !`${row.title} ${row.description ?? ""}`.toLowerCase().includes(kw)) continue;
+      if (!usePlan && offset > 0) { offset--; continue; }
       out.push(rowToTask(row));
-      if (limitInt !== null && out.length >= limitInt) break;
+      if (!usePlan && limitInt !== null && out.length >= limitInt) break;
     }
-    return out;
+    attachPlans(this, out);
+    if (!usePlan) return out;
+    const matches = out.filter((task) =>
+      (parentId === null || task.plan?.parent_id === parentId) &&
+      (blocked === null || (!task.done && Boolean(task.plan?.blocked_by_ids.length) === blocked)));
+    return matches.slice(offset, limitInt === null ? undefined : offset + limitInt);
   }
 
   getTask(id) {
@@ -706,7 +727,7 @@ export class AgentTaskDb {
               created_at, completed_at, due_at, recurrence
        FROM tasks WHERE id = ? AND deleted_at IS NULL`,
     ).get(Number(id));
-    return row ? rowToTask(row) : null;
+    return row ? attachPlans(this, [rowToTask(row)])[0] : null;
   }
 
   getTasksByIds(ids) {
@@ -746,40 +767,11 @@ export class AgentTaskDb {
       const task = byId.get(id);
       if (task) out.push(task);
     }
-    return out;
+    return attachPlans(this, out);
   }
 
   createTask(raw) {
-    const input = normalizeCreateInput(raw);
-    const now = this.nextStamp();
-    const uid = crypto.randomUUID();
-    const device = this.deviceId();
-    const info = this.stmt(
-      `INSERT INTO tasks
-         (title, description, quadrant, priority, importance_score, urgency_score,
-          done, created_at, uid, updated_at, updated_by, due_at, recurrence)
-       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      input.title,
-      input.description,
-      input.quadrant,
-      input.priority,
-      input.importance_score,
-      input.urgency_score,
-      now,
-      uid,
-      now,
-      device,
-      input.due_at,
-      input.recurrence,
-    );
-    return {
-      id: Number(info.lastInsertRowid),
-      ...input,
-      done: false,
-      created_at: now,
-      completed_at: null,
-    };
+    return this.createTasksBatch([raw])[0];
   }
 
   createTasksBatch(items) {
@@ -793,7 +785,8 @@ export class AgentTaskDb {
        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
     );
     const created = [];
-    this.conn.exec("BEGIN");
+    const refs = new Map();
+    this.conn.exec("BEGIN IMMEDIATE");
     try {
       for (const input of normalized) {
         const now = this.nextStamp();
@@ -812,13 +805,21 @@ export class AgentTaskDb {
           input.due_at,
           input.recurrence,
         );
+        const id = Number(info.lastInsertRowid);
+        const raw = items[created.length];
+        writeLinks(this, id, raw, refs, now, device);
+        registerRef(refs, raw.ref, id);
         created.push({
-          id: Number(info.lastInsertRowid),
+          id, plan: null,
           ...input,
           done: false,
           created_at: now,
           completed_at: null,
         });
+      }
+      if (items.some(hasLinks)) {
+        buildPlans(this, true, refs);
+        attachPlans(this, created);
       }
       this.conn.exec("COMMIT");
       return created;
@@ -861,54 +862,9 @@ export class AgentTaskDb {
   }
 
   patchTaskWithNext(id, patch) {
-    const existing = this.getTask(id);
-    if (!existing) throw new Error("任务不存在或已被删除");
-    const baseTitle = patch.title !== undefined ? String(patch.title).trim() : existing.title;
-    if (!baseTitle) throw new Error("任务标题不能为空");
-    const description =
-      patch.description !== undefined ? String(patch.description) : existing.description;
-    const title =
-      Array.isArray(patch.tags) && patch.tags.length > 0
-        ? appendTagsToTitle(baseTitle, description, patch.tags)
-        : baseTitle;
-    const quadrant =
-      patch.quadrant !== undefined ? validQuadrant(patch.quadrant) : existing.quadrant;
-    if (!quadrant) throw new Error("无效象限");
-    const priority =
-      patch.priority !== undefined ? clamp(Number(patch.priority), 0, 100) : existing.priority;
-    const dueAt =
-      Object.prototype.hasOwnProperty.call(patch, "due_at")
-        ? patch.due_at === null
-          ? null
-          : Math.trunc(Number(patch.due_at))
-        : existing.due_at;
-    const recurrence =
-      Object.prototype.hasOwnProperty.call(patch, "recurrence")
-        ? normalizeRecurrence(patch.recurrence)
-        : existing.recurrence;
-
-    const now = this.nextStamp();
-    const device = this.deviceId();
-    this.stmt(
-      `UPDATE tasks
-       SET title = ?, description = ?, quadrant = ?, priority = ?, due_at = ?, recurrence = ?,
-           updated_at = ?, updated_by = ?
-       WHERE id = ? AND deleted_at IS NULL`,
-    ).run(title, description, quadrant, priority, dueAt, recurrence, now, device, Number(id));
-
-    if (existing.quadrant !== quadrant) {
-      this.recordTaskEvent(id, "quadrant_moved", existing.quadrant, quadrant, now);
-    }
-    if (existing.due_at !== null && dueAt !== null && dueAt > existing.due_at) {
-      this.recordTaskEvent(id, "due_postponed", existing.due_at, dueAt, now);
-    }
-
-    let nextTask = null;
-    if (typeof patch.done === "boolean") {
-      const res = this.setDoneWithNext(id, patch.done);
-      nextTask = res.next_task;
-    }
-    return { task: this.getTask(id), next_task: nextTask };
+    if (patch.title !== undefined && !String(patch.title).trim()) throw new Error("任务标题不能为空");
+    const result = this.executeBatchOps([{ ...patch, action: "update", id: Number(id) }]);
+    return { task: this.getTask(id), next_task: result.spawned_tasks[0] ?? null };
   }
 
   patchTask(id, patch) {
@@ -942,7 +898,7 @@ export class AgentTaskDb {
       const wasDone = Number(row.done) !== 0;
       if (wasDone === targetDone) {
         this.conn.exec("COMMIT");
-        return { task: rowToTask(row), next_task: null };
+        return { task: this.getTask(numId), next_task: null };
       }
 
       const now = this.nextStamp();
@@ -992,7 +948,7 @@ export class AgentTaskDb {
                 normRec,
               );
               nextTask = {
-                id: Number(info.lastInsertRowid),
+                id: Number(info.lastInsertRowid), plan: null,
                 title: String(row.title),
                 description: String(row.description ?? ""),
                 quadrant: Number(row.quadrant),
@@ -1088,44 +1044,28 @@ export class AgentTaskDb {
     }
   }
 
+  // Use exactly the same sparse patch for review previews and accepted proposals.
+  proposalOps(proposals) {
+    return proposals.map(({ id: _proposalId, task_id, action = "create", ...fields }) => {
+      const op = { ...fields, action, id: task_id };
+      for (const key of ["description", "quadrant", "priority", "done"]) {
+        if (op[key] == null) delete op[key];
+      }
+      return op;
+    });
+  }
+
+  applyProposals(proposals) {
+    if (!proposals.length) return [];
+    const ops = this.proposalOps(proposals);
+    const result = this.executeBatchOps(ops);
+    let created = 0;
+    return this.getTasksByIds(ops.filter((op) => op.action !== "delete").map((op) =>
+      op.action === "create" ? result.created_ids[created++] : op.id));
+  }
+
   applyProposal(proposal) {
-    const action = proposal?.action || "create";
-    switch (action) {
-      case "create":
-        return this.createTask(proposal);
-      case "update":
-      case "move": {
-        const id = Number(proposal.task_id);
-        if (!Number.isFinite(id)) throw new Error("缺少 task_id");
-        const patch = {
-          quadrant: proposal.quadrant,
-          ...(proposal.title?.trim() ? { title: proposal.title } : {}),
-          ...(proposal.description !== undefined && action !== "move"
-            ? { description: proposal.description }
-            : {}),
-          ...(proposal.priority !== undefined && proposal.priority !== null
-            ? { priority: proposal.priority }
-            : {}),
-          ...(proposal.due_at !== undefined ? { due_at: proposal.due_at } : {}),
-          ...(proposal.recurrence !== undefined ? { recurrence: proposal.recurrence } : {}),
-          ...(typeof proposal.done === "boolean" ? { done: proposal.done } : {}),
-        };
-        return this.patchTask(id, patch);
-      }
-      case "complete": {
-        const id = Number(proposal.task_id);
-        if (!Number.isFinite(id)) throw new Error("缺少 task_id");
-        return this.setDone(id, proposal.done ?? true);
-      }
-      case "delete": {
-        const id = Number(proposal.task_id);
-        if (!Number.isFinite(id)) throw new Error("缺少 task_id");
-        this.deleteTask(id);
-        return null;
-      }
-      default:
-        throw new Error(`未知提案动作: ${action}`);
-    }
+    return this.applyProposals([proposal])[0] ?? null;
   }
 
   getStats() {
@@ -1545,6 +1485,7 @@ export class AgentTaskDb {
       (a, b) => b.age_days - a.age_days || a.task.quadrant - b.task.quadrant || a.task.id - b.task.id,
     );
 
+    attachPlans(this, [...staleTasks.slice(0, 20), ...procrastinationTasks.slice(0, 15)].map((s) => s.task));
     return {
       generated_at: now,
       window_days: windowDays,
@@ -1653,23 +1594,30 @@ export class AgentTaskDb {
     };
   }
 
-  executeBatchOps(ops) {
+  executeBatchOps(ops, preview = false) {
     if (!Array.isArray(ops) || ops.length === 0) throw new Error("ops 不能为空");
     if (ops.length > 100) throw new Error("单次批量操作不能超过 100 条");
 
-    const device = this.deviceId();
+    const device = preview ? "preview" : this.deviceId();
+    const previousStamp = this.lastStamp;
     const createdIds = [];
     const updatedIds = [];
     const deletedIds = [];
     const restoredIds = [];
     const spawnedTasks = [];
+    const refs = new Map();
 
-    this.conn.exec("BEGIN");
+    this.conn.exec("BEGIN IMMEDIATE");
     try {
+      const before = preview ? this.getTasks() : null;
       for (let idx = 0; idx < ops.length; idx++) {
         const op = ops[idx] || {};
         const action = String(op.action ?? "").trim().toLowerCase();
         const targetId = op.id !== undefined ? Number(op.id) : op.task_id !== undefined ? Number(op.task_id) : null;
+        if (action !== "create" && op.ref != null) throw new Error("只有 create 操作可以声明 ref");
+        if ((action === "delete" || action === "restore") && hasLinks(op)) {
+          throw new Error("删除或恢复时不能同时设置任务关系，请单独使用 update");
+        }
 
         if (action === "create") {
           const input = normalizeCreateInput(op);
@@ -1694,7 +1642,10 @@ export class AgentTaskDb {
             input.due_at,
             input.recurrence,
           );
-          createdIds.push(Number(info.lastInsertRowid));
+          const id = Number(info.lastInsertRowid);
+          writeLinks(this, id, op, refs, now, device);
+          registerRef(refs, op.ref, id);
+          createdIds.push(id);
         } else if (action === "update" || action === "move" || action === "complete") {
           if (!Number.isFinite(targetId)) throw new Error(`第 ${idx + 1} 项 ${action} 缺少 id`);
           const row = this.stmt(
@@ -1708,20 +1659,22 @@ export class AgentTaskDb {
           const existing = rowToTask(row);
           const baseTitle =
             typeof op.title === "string" && op.title.trim() ? op.title.trim() : existing.title;
-          const newDesc = op.description !== undefined ? String(op.description) : existing.description;
+          const newDesc = op.description != null ? String(op.description) : existing.description;
           const newTitle =
             Array.isArray(op.tags) && op.tags.length > 0
               ? appendTagsToTitle(baseTitle, newDesc, op.tags)
               : baseTitle;
-          const newQ = op.quadrant !== undefined ? validQuadrant(op.quadrant) : existing.quadrant;
+          validateTaskText(newTitle, newDesc);
+          const newQ = op.quadrant != null ? validQuadrant(op.quadrant) : existing.quadrant;
           if (!newQ) throw new Error(`第 ${idx + 1} 项无效象限`);
-          const newP = op.priority !== undefined ? clamp(Number(op.priority), 0, 100) : existing.priority;
+          const newP = op.priority ?? existing.priority;
+          if (!Number.isFinite(newP) || newP < 0 || newP > 100) throw new Error("优先级必须在 0 到 100 之间");
           const newDue = Object.prototype.hasOwnProperty.call(op, "due_at")
             ? op.due_at === null
               ? null
-              : Math.trunc(Number(op.due_at))
+              : Number(op.due_at)
             : existing.due_at;
-          if (newDue !== null && (!Number.isFinite(newDue) || newDue <= 0)) {
+          if (newDue !== null && (!Number.isSafeInteger(newDue) || newDue < 0)) {
             throw new Error(`第 ${idx + 1} 项截止时间无效`);
           }
           const newRec = Object.prototype.hasOwnProperty.call(op, "recurrence")
@@ -1751,6 +1704,7 @@ export class AgentTaskDb {
             }
           }
 
+          writeLinks(this, targetId, op, refs, now, device);
           const targetDone =
             action === "complete"
               ? op.done !== undefined
@@ -1795,7 +1749,7 @@ export class AgentTaskDb {
                     newRec,
                   );
                   spawnedTasks.push({
-                    id: Number(info.lastInsertRowid),
+                    id: Number(info.lastInsertRowid), plan: null,
                     title: newTitle,
                     description: newDesc,
                     quadrant: newQ,
@@ -1839,6 +1793,13 @@ export class AgentTaskDb {
           throw new Error(`第 ${idx + 1} 项不支持的操作类型: ${action}`);
         }
       }
+      if (ops.some(hasLinks)) buildPlans(this, true, refs);
+      if (preview) {
+        const result = previewChanges(before, this.getTasks(), [...createdIds, ...spawnedTasks.map((t) => t.id)],
+          [...createdIds, ...updatedIds, ...deletedIds, ...restoredIds]);
+        this.conn.exec("ROLLBACK");
+        return result;
+      }
       this.conn.exec("COMMIT");
       return {
         ok: true,
@@ -1852,6 +1813,8 @@ export class AgentTaskDb {
     } catch (err) {
       this.conn.exec("ROLLBACK");
       throw err;
+    } finally {
+      if (preview) this.lastStamp = previousStamp;
     }
   }
 
@@ -1866,60 +1829,18 @@ export class AgentTaskDb {
       4: { pendingCount: 0, doneCount: 0, tasks: [] },
     };
 
-    if (includeDone) {
-      const rows = this.stmt(
-        `SELECT id, title, description, quadrant, priority,
-                importance_score, urgency_score, done,
-                created_at, completed_at, due_at, recurrence
-         FROM tasks
-         WHERE deleted_at IS NULL
-         ORDER BY done ASC, priority DESC, id ASC`,
-      ).all();
-      for (const row of rows) {
-        const isDone = Number(row.done) !== 0;
-        const isOverdue = !isDone && row.due_at !== null && row.due_at !== undefined && Number(row.due_at) < now;
-        const bucket = buckets[Number(row.quadrant)];
-        if (bucket) {
-          if (isDone) bucket.doneCount++;
-          else bucket.pendingCount++;
-        }
-        const needInBucket = Boolean(bucket && bucket.tasks.length < maxPerQuadrant);
-        if (isOverdue || needInBucket) {
-          const task = rowToTask(row);
-          if (isOverdue) overdue.push(task);
-          if (needInBucket) bucket.tasks.push(task);
-        }
-      }
-    } else {
-      const rows = this.stmt(
-        `SELECT id, title, description, quadrant, priority,
-                importance_score, urgency_score, done,
-                created_at, completed_at, due_at, recurrence
-         FROM tasks
-         WHERE deleted_at IS NULL AND done = 0
-         ORDER BY done ASC, priority DESC, id ASC`,
-      ).all();
-      for (const row of rows) {
-        const isOverdue = row.due_at !== null && row.due_at !== undefined && Number(row.due_at) < now;
-        const bucket = buckets[Number(row.quadrant)];
-        if (bucket) bucket.pendingCount++;
-        const needInBucket = Boolean(bucket && bucket.tasks.length < maxPerQuadrant);
-        if (isOverdue || needInBucket) {
-          const task = rowToTask(row);
-          if (isOverdue) overdue.push(task);
-          if (needInBucket) bucket.tasks.push(task);
-        }
-      }
-      const doneCounts = this.stmt(
-        `SELECT quadrant, COUNT(*) AS cnt
-         FROM tasks
-         WHERE deleted_at IS NULL AND done = 1
-         GROUP BY quadrant`,
-      ).all();
-      for (const r of doneCounts) {
-        const bucket = buckets[Number(r.quadrant)];
-        if (bucket) bucket.doneCount = Number(r.cnt);
-      }
+    const tasks = this.filterTasks({ include_done: includeDone });
+    for (const task of tasks) {
+      const bucket = buckets[task.quadrant];
+      if (task.done) bucket.doneCount++;
+      else bucket.pendingCount++;
+      if (!task.done && task.due_at !== null && task.due_at < now) overdue.push(task);
+      if (bucket.tasks.length < maxPerQuadrant) bucket.tasks.push(task);
+    }
+    if (!includeDone) {
+      const counts = this.stmt(`SELECT quadrant, COUNT(*) AS cnt FROM tasks
+        WHERE deleted_at IS NULL AND done = 1 GROUP BY quadrant`).all();
+      for (const r of counts) buckets[r.quadrant].doneCount = Number(r.cnt);
     }
 
     const quadrants = [1, 2, 3, 4].map((q) => ({

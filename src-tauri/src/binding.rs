@@ -17,6 +17,8 @@ mod desktop {
     const BUNDLED_FILES: &[(&str, &str)] = &[
         ("paths.mjs", include_str!("../../agent/paths.mjs")),
         ("db.mjs", include_str!("../../agent/db.mjs")),
+        ("planning.mjs", include_str!("../../agent/planning.mjs")),
+        ("task-edges.sql", include_str!("../../agent/task-edges.sql")),
         ("ai.mjs", include_str!("../../agent/ai.mjs")),
         ("updater.mjs", include_str!("../../agent/updater.mjs")),
         ("bind.mjs", include_str!("../../agent/bind.mjs")),
@@ -43,7 +45,8 @@ mod desktop {
     pub fn sync_bundled_agent_files(data_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
         let agent_dir = data_dir.join("agent");
         let marker_path = agent_dir.join(BUNDLE_MARKER);
-        let version = env!("CARGO_PKG_VERSION");
+        // The bundled protocol can change between builds of the same app version.
+        let version = concat!(env!("CARGO_PKG_VERSION"), "-agent-3");
 
         let mcp_path = agent_dir.join("mcp-server.mjs");
         let skill_path = agent_dir.join("skill").join("SKILL.md");
@@ -52,7 +55,7 @@ mod desktop {
             .map(|s| s.trim() == version)
             .unwrap_or(false);
 
-        if !marker_ok || !mcp_path.exists() || !skill_path.exists() {
+        if !marker_ok || BUNDLED_FILES.iter().any(|(file, _)| !agent_dir.join(file).is_file()) {
             for (rel, content) in BUNDLED_FILES {
                 let target = agent_dir.join(rel);
                 if let Some(parent) = target.parent() {
@@ -450,22 +453,24 @@ mod desktop {
             std::fs::create_dir_all(&home).unwrap();
 
             let claude_json = home.join(".claude.json");
+            let model_value = uuid::Uuid::new_v4().to_string();
+            let bridge_value = uuid::Uuid::new_v4().to_string();
             std::fs::write(
                 &claude_json,
-                r#"{
+                json!({
                     "mcpServers": {
                         "eisenhower-matrix": {
                             "command": "node",
                             "args": ["/old/path/mcp-server.mjs"],
                             "disabled": false,
                             "env": {
-                                "OPENAI_API_KEY": "sk-keep-me",
-                                "EISENHOWER_AGENT_TOKEN": "tok-keep-me",
+                                "OPENAI_API_KEY": model_value,
+                                "EISENHOWER_AGENT_TOKEN": bridge_value,
                                 "CUSTOM_FLAG": "1"
                             }
                         }
                     }
-                }"#,
+                }).to_string(),
             )
             .unwrap();
 
@@ -476,8 +481,8 @@ mod desktop {
             let entry = &after["mcpServers"]["eisenhower-matrix"];
             assert_eq!(entry["command"], "node");
             assert_eq!(entry["disabled"], false);
-            assert_eq!(entry["env"]["OPENAI_API_KEY"], "sk-keep-me");
-            assert_eq!(entry["env"]["EISENHOWER_AGENT_TOKEN"], "tok-keep-me");
+            assert_eq!(entry["env"]["OPENAI_API_KEY"], model_value);
+            assert_eq!(entry["env"]["EISENHOWER_AGENT_TOKEN"], bridge_value);
             assert_eq!(entry["env"]["CUSTOM_FLAG"], "1");
 
             let _ = std::fs::remove_dir_all(&root);

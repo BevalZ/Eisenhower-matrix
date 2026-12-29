@@ -60,6 +60,7 @@
 | 功能 | 说明 |
 |------|------|
 | 🤖 **AI 自动分类** | 对话式描述任务，JevAI 从重要性、紧急性两个维度评分，自动归入四象限并给出象限内优先级 |
+| 🔗 **任务关系与执行顺序** | 支持父子任务、前置依赖和双向关联。Agent 能预演新增或更新对优先级和阻塞状态的影响，并按依赖顺序建议先做什么。[使用示例](docs/agent-integration.md#任务关系与执行顺序) |
 | 📊 **四象限看板** | 拖拽跨象限移动和同象限排序（落点预览、平滑让位、边缘自动滚动、Esc 取消）；支持键盘操作 |
 | ✏️ **快速录入与编辑** | 象限标题栏「+」只填标题即可添加；任务可随时编辑；删除和清除已完成都能撤销 |
 | 🌗 **双主题** | 浅色 / 深色一键切换，自动记忆偏好 |
@@ -113,7 +114,7 @@
 ### 前置要求
 
 - **Rust** ≥ 1.90（Tauri 2.12 的要求，[rustup.rs](https://rustup.rs/)）
-- **Node.js** ≥ 20
+- **Node.js** ≥ 20。运行 Agent 和完整测试时请使用与 CI 一致的 Node.js 22 最新补丁版。
 - **系统依赖**：
   - **Windows**: 安装 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)（Win10/11 通常已预装）
   - **macOS**: Xcode Command Line Tools（`xcode-select --install`）
@@ -131,11 +132,14 @@
 git clone https://github.com/BevalZ/Eisenhower-matrix.git
 cd Eisenhower-matrix
 
-# 安装依赖
-npm install
+# 检查当前仓库，再按锁文件安装依赖
+npm run check:secrets
+npm ci
 
-# 单元测试（前端 + Rust）
+# 本地回归
+npm run test:secrets
 npm test
+npm run test:agent
 (cd src-tauri && cargo test)
 
 # 开发模式
@@ -147,7 +151,13 @@ npm run tauri build
 
 构建产物位于 `src-tauri/target/release/bundle/`。
 
-性能回归：`npm run perf` 检查批量排序、刷新和拖拽的操作数量；`npm run perf:bundle` 构建并检查两个窗口的初始资源预算。机制、测量结果及浏览器验证命令见 [性能报告](docs/performance.md)。
+性能回归可运行 `npm run perf` 和 `npm run perf:bundle`，分别检查批量排序、刷新和拖拽的操作数量及两个窗口的初始资源预算。测量结果和浏览器验证命令见[性能报告](docs/performance.md)。
+
+### 提交前检查凭据
+
+`npm run check:secrets` 在本机检查暂存区的改动、工作区的已跟踪文件和未被 Git 忽略的新文件。只检查本次暂存内容可运行 `npm run check:secrets -- --staged`。即使暂存后又改回磁盘文件，检查仍会读取暂存的版本。发现问题后，清除对应内容并重新暂存，再运行检查。
+
+检查会标记常见密钥、认证头、带凭据的地址，以及本地数据库、签名材料和 Agent 连接文件等敏感路径。报告只显示位置和类别，疑似含凭据的文件名会被隐藏。检查按规则匹配，不扫描 Git 历史，也不能覆盖所有格式。请勿将本地凭据放入源码、前端环境变量或静态资源。开发服务器会拦截已列出的敏感路径，前端构建也已关闭环境变量自动注入和 `public/` 目录复制。
 
 ### 不在本地构建：用 GitHub Actions 出测试包
 
@@ -231,6 +241,8 @@ base64 -w0 upload-keystore.jks > keystore.b64      # Windows: [Convert]::ToBase6
 
 ### WebDAV 同步
 
+**同步前请确认是否发送 AI 密钥。** 「设置 → WebDAV → 同步时发送当前 AI 服务的 API Key」默认开启，同时影响 WebDAV 和多端同步。开启后，已保存的当前密钥会随任务发出，并以明文写入 WebDAV 文件。关闭后，本机仍会发送模型和接口地址等配置。这个开关不会删除已上传的副本，也不会阻止接收其他设备发来的密钥。
+
 在「WebDAV 同步」标签页填入：
 - **服务器地址**：完整的备份文件路径，如 `https://dav.example.com/eisenhower/backup.json`
 - **用户名 / 密码**：WebDAV 凭证
@@ -246,7 +258,7 @@ base64 -w0 upload-keystore.jks > keystore.b64      # Windows: [Convert]::ToBase6
 3. 两台设备都点击「开始接受同步」。应用会监听本机 Tailscale 地址，并大约每 45 秒与在线设备自动对齐；也可以手动同步某一台或全部在线设备。
 4. Tailscale ACL 需要允许设备之间访问该 TCP 端口。macOS 首次监听时，系统可能会询问是否允许应用接受网络连接。
 
-合并规则是按任务的修改时间后写覆盖；时间相同则用设备 ID 打破平局。删除会保留墓碑，所以删除也能同步到其他设备。API Key 和 WebDAV 密码不会同步。
+合并时保留修改时间较晚的任务，时间相同时按设备 ID 决定。删除记录也会同步。WebDAV 登录密码不会写入任务同步数据。若不希望通过多端同步发送 AI 密钥，请在每台设备的「设置 → WebDAV」中关闭对应开关。
 
 如果两台设备在第一次同步前各自已经有任务，这些旧任务会各自生成 uid，可能变成重复项。可以先删掉多余任务，或者先用 JSON 导出，把其中一台的数据导入另一台，再开始同步。
 
@@ -291,7 +303,7 @@ base64 -w0 upload-keystore.jks > keystore.b64      # Windows: [Convert]::ToBase6
 | macOS | `~/Library/Application Support/eisenhower-matrix/tasks.db` |
 | Windows | `%APPDATA%\eisenhower-matrix\tasks.db` |
 
-API Key 和 WebDAV 密码保存在系统凭据管理器（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service），不写进数据库；系统凭据不可用时才回退到数据库。
+桌面端优先把 API Key 和 WebDAV 密码保存在系统凭据管理器中，系统凭据不可用时会回退到本机数据库。独立 Node Agent 设置的 API Key 会先以明文存入数据库，桌面端启动时会尝试将其迁移到系统凭据管理器。
 
 > **隐私**：任务数据只存在本机和你自己的同步目标里。使用 AI 分类时，向导里填写的任务内容会发送给 TypeSafe AI；快速添加和手动选象限不联网。
 

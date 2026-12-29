@@ -105,6 +105,12 @@ defineExpose({ focusInput });
         :aria-pressed="filter.dueTodayOrOverdue"
         @click="filter.dueTodayOrOverdue = !filter.dueTodayOrOverdue"
       >今日或逾期</button>
+      <select v-if="tasks.some(t => t.plan) || filter.readiness !== 'all'" v-model="filter.readiness"
+        aria-label="执行状态" class="chip" :class="{ active: filter.readiness !== 'all' }">
+        <option value="all">全部状态</option>
+        <option value="ready">无等待项</option>
+        <option value="blocked">等待中</option>
+      </select>
       <span class="sep" aria-hidden="true"></span>
       <button
         v-for="q in ([1, 2, 3, 4] as Quadrant[])"
@@ -210,6 +216,7 @@ defineExpose({ focusInput });
   color: var(--text-secondary);
   transition: all var(--dur-fast) var(--ease);
 }
+select.chip { width: auto; }
 .chip:hover {
   border-color: var(--primary);
   color: var(--primary);

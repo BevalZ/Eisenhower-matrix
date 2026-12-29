@@ -60,8 +60,11 @@ async (page) => {
     window.perfFixture = { calls, tasks, listeners, stamps,
       /** Simulate an edit arriving from another window (as the native sync does). */
       edit(id, patch) { Object.assign(tasks.find((t) => t.id === id), patch); bump(id); },
-      emit() {
-        for (const [id, event] of listeners) callbacks.get(id)?.({ event, id, payload: null });
+      invalidate() { generation++; },
+      emit(name = 'tasks-changed') {
+        for (const [id, event] of listeners) {
+          if (event === name) callbacks.get(id)?.({ event, id, payload: null });
+        }
       } };
   });
   await page.setViewportSize({ width: 1100, height: 750 });

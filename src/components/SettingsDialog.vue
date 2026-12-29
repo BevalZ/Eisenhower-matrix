@@ -439,11 +439,11 @@ async function saveWd() {
   setTimeout(() => (webdavSaved.value = false), 2000);
 }
 
-/** 是否把 AI 配置（含 API Key）跟着同步一起走。 */
+/** 这个开关只控制本机是否随同步数据发送 AI 密钥。 */
 async function toggleAiKeySync(enabled: boolean) {
   try {
     await setSyncAiKey(enabled);
-    flash(syncMsg, enabled ? "已开启 AI 配置同步" : "已关闭 AI 配置同步");
+    flash(syncMsg, enabled ? "同步时将发送 API Key" : "同步时将不再发送 API Key");
   } catch (err) {
     syncMsg.value = `设置失败: ${errorText(err)}`;
   }
@@ -835,11 +835,11 @@ async function doRestore() {
                 :checked="settings.sync_ai_key !== false"
                 @change="toggleAiKeySync(($event.target as HTMLInputElement).checked)"
               />
-              同时同步 AI 配置与 API Key
+              同步时发送当前 AI 服务的 API Key
             </label>
             <p class="hint">
-              勾上以后，AI 服务、接口地址、模型和 API Key 会跟着任务一起同步，新设备不用再填一遍。
-              注意：Key 是<b>明文</b>写进 WebDAV 文件里的，用公共网盘时请自行权衡。
+              适用于 WebDAV 和多端同步。开启后，API Key 会以<b>明文</b>写入 WebDAV 文件。
+              关闭后仍会同步模型和接口地址，已上传的密钥不会自动删除。
             </p>
             <p v-if="syncMsg" class="sync-msg">{{ syncMsg }}</p>
           </div>
@@ -1188,7 +1188,7 @@ h3 { font-size: 16px; font-weight: 700; }
   background: var(--primary-light);
   color: var(--primary);
 }
-/* 复选框行（例如「同时同步 AI 配置与 API Key」） */
+/* 复选框行 */
 .save-opt {
   display: inline-flex;
   align-items: center;

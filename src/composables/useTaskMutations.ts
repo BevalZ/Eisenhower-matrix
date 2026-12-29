@@ -48,6 +48,7 @@ export function useTaskMutations() {
     writeTasks,
     loadTasks,
     reloadTasksFully,
+    refreshPlans,
     restoreTasks,
     invalidateTaskCache,
   } = useTasks();
@@ -56,6 +57,7 @@ export function useTaskMutations() {
   async function createTask(input: TaskInput): Promise<Task> {
     const task = await writeTasks<Task>("create_task", { input });
     tasks.value = [...tasks.value, task];
+    if (task.plan) await refreshPlans();
     return task;
   }
 
@@ -70,7 +72,8 @@ export function useTaskMutations() {
       due_at: task.due_at,
       recurrence: task.recurrence ?? null,
     };
-    Object.assign(task, { ...input, title: input.title.trim() });
+    const { parent_id, depends_on_ids, related_ids, ...fields } = input;
+    Object.assign(task, { ...fields, title: input.title.trim() });
     try {
       await writeTasks("update_task", { input });
     } catch (err) {
@@ -78,6 +81,7 @@ export function useTaskMutations() {
       throw err;
     }
     learnFromMove(task, prev.quadrant, input.quadrant);
+    if (parent_id !== undefined || depends_on_ids || related_ids) await refreshPlans();
   }
 
   async function clearDone() {
@@ -85,9 +89,11 @@ export function useTaskMutations() {
       toast.show("没有已完成的任务");
       return;
     }
+    const linked = tasks.value.some((t) => t.done && t.plan);
     tasks.value = tasks.value.filter((t) => !t.done);
     try {
       const ids = await writeTasks<number[]>("clear_done_tasks");
+      if (linked) await refreshPlans();
       toast.show(`已清除 ${ids.length} 个已完成任务`, {
         action: { label: "撤销", run: () => restoreTasks(ids) },
       });

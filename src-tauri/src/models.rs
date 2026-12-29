@@ -1,5 +1,49 @@
 use serde::{Deserialize, Serialize};
 
+/// Stored on the task that declares a link. Local numeric IDs never cross devices.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredLinks {
+    pub parent_uid: Option<String>,
+    pub depends_on_uids: Vec<String>,
+    pub related_uids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TaskRef {
+    Id(i64),
+    Alias(String),
+}
+
+/// Missing fields mean "keep". null clears the parent, [] clears a list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TaskLinkPatch {
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option", skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Option<TaskRef>>,
+    #[serde(default, deserialize_with = "task_refs", skip_serializing_if = "Option::is_none")]
+    pub depends_on_ids: Option<Vec<TaskRef>>,
+    #[serde(default, deserialize_with = "task_refs", skip_serializing_if = "Option::is_none")]
+    pub related_ids: Option<Vec<TaskRef>>,
+}
+
+fn task_refs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<TaskRef>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
+
+/// Direct links resolved to local IDs, independent of filtering and pagination.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskPlan {
+    pub parent_id: Option<i64>,
+    pub depends_on_ids: Vec<i64>,
+    pub related_ids: Vec<i64>,
+    pub child_ids: Vec<i64>,
+    pub dependent_ids: Vec<i64>,
+    pub blocked_by_ids: Vec<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: i64,
@@ -18,6 +62,8 @@ pub struct Task {
     /// Optional recurrence rule: "daily" | "weekly" | "monthly" | "every:N" (1..=365).
     #[serde(default)]
     pub recurrence: Option<String>,
+    #[serde(default)]
+    pub plan: Option<TaskPlan>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -32,6 +78,8 @@ pub struct TaskInput {
     pub due_at: Option<i64>,
     #[serde(default)]
     pub recurrence: Option<String>,
+    #[serde(flatten)]
+    pub links: TaskLinkPatch,
 }
 
 /// Fields editable after creation.
@@ -46,6 +94,8 @@ pub struct TaskUpdate {
     pub due_at: Option<i64>,
     #[serde(default)]
     pub recurrence: Option<String>,
+    #[serde(flatten)]
+    pub links: TaskLinkPatch,
 }
 
 /// One row of a drag-and-drop reorder: the task's new quadrant and priority.
@@ -375,6 +425,8 @@ pub struct BackupTask {
     pub due_at: Option<i64>,
     #[serde(default)]
     pub recurrence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<StoredLinks>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -405,10 +457,12 @@ pub struct SyncTask {
     /// Missing from peers older than schema 2; see SyncEnvelope::schema.
     #[serde(default)]
     pub recurrence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<StoredLinks>,
 }
 
-/// Sync payload schema. 0 = before due dates, 1 = has `due_at`, 2 = has `recurrence`.
-pub const SYNC_SCHEMA: u32 = 2;
+/// Sync payload schema. 0 = before due dates, 1 = has `due_at`, 2 = has `recurrence`, 3 = UID-based links.
+pub const SYNC_SCHEMA: u32 = 3;
 
 /// AI 配置随同步一起走，这样换设备不必重新填一遍 Key。
 /// `api_key` 只在用户允许「同步 AI 密钥」时才有值，且是**明文**，会落在 WebDAV 文件里。
@@ -614,6 +668,8 @@ pub struct AgentTaskCreate {
     pub recurrence: Option<String>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub links: TaskLinkPatch,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -636,9 +692,11 @@ pub struct AgentTaskPatch {
     pub done: Option<bool>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub links: TaskLinkPatch,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct AgentBatchOp {
     /// "create" | "update" | "move" | "complete" | "delete" | "restore"
     pub action: String,
@@ -666,6 +724,8 @@ pub struct AgentBatchOp {
     pub done: Option<bool>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub links: TaskLinkPatch,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -701,31 +761,29 @@ pub struct AgentProposal {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
-    pub description: String,
-    #[serde(default = "default_quadrant")]
-    pub quadrant: i64,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub quadrant: Option<i64>,
     #[serde(default)]
     pub priority: Option<f64>,
     #[serde(default)]
     pub importance_score: Option<f64>,
     #[serde(default)]
     pub urgency_score: Option<f64>,
-    #[serde(default)]
-    pub due_at: Option<i64>,
-    #[serde(default)]
-    pub recurrence: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option", skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option", skip_serializing_if = "Option::is_none")]
+    pub recurrence: Option<Option<String>>,
     #[serde(default)]
     pub done: Option<bool>,
     #[serde(default)]
     pub reason: String,
+    #[serde(flatten)]
+    pub links: TaskLinkPatch,
 }
 
 fn default_proposal_action() -> String {
     "create".into()
-}
-
-fn default_quadrant() -> i64 {
-    2
 }
 
 /// Payload pushed into the `agent-popup` mini window.
@@ -744,6 +802,9 @@ pub struct AgentPopupPayload {
     pub quadrant: Option<i64>,
     #[serde(default)]
     pub task_ids: Vec<i64>,
+    /// Session-only explanations supplied by the Agent, keyed by local task ID.
+    #[serde(default)]
+    pub task_notes: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub include_done: bool,
     #[serde(default)]
@@ -769,6 +830,7 @@ impl Default for AgentPopupPayload {
             message: String::new(),
             quadrant: None,
             task_ids: Vec::new(),
+            task_notes: Default::default(),
             include_done: false,
             proposals: Vec::new(),
             always_on_top: Some(true),
@@ -913,6 +975,32 @@ pub const URGENCY_LABELS: [&str; 5] = [
 pub fn label_for(score: f64, labels: &[&str; 5]) -> String {
     let idx = score.round().clamp(0.0, 4.0) as usize;
     labels[idx].to_string()
+}
+
+/// The same defaults and weighting apply to individual, batch and reviewed creates.
+pub fn agent_task_scores(
+    quadrant: Option<i64>,
+    priority: Option<f64>,
+    importance_score: Option<f64>,
+    urgency_score: Option<f64>,
+) -> (i64, f64, f64, f64) {
+    let imp = importance_score.unwrap_or(2.5).clamp(0.0, 4.0);
+    let urg = urgency_score.unwrap_or(2.5).clamp(0.0, 4.0);
+    let scored = importance_score.is_some() && urgency_score.is_some();
+    let q = quadrant.filter(|q| (1..=4).contains(q)).unwrap_or_else(|| {
+        if scored { scores_to_quadrant(imp, urg) } else { 2 }
+    });
+    let default_priority = if scored {
+        compute_priority(imp, urg)
+    } else {
+        match q {
+            1 => 70.0,
+            2 => 60.0,
+            3 => 40.0,
+            _ => 20.0,
+        }
+    };
+    (q, imp, urg, priority.unwrap_or(default_priority).clamp(0.0, 100.0))
 }
 
 /// Map importance (0-4) and urgency (0-4) scores to quadrant (1-4).

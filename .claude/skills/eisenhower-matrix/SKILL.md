@@ -1,14 +1,45 @@
 ---
 name: eisenhower-matrix
-description: 使用 Eisenhower Matrix（四象限任务管理器）读取待办上下文、多维度筛选与深度效率统计复盘、学习用户分类偏好、弹出置顶迷你交互小窗口与用户双向协同、管理周期性任务与回收站恢复、用自然语言动态配置决策模型（接口/端口/模型名/模型功能偏好/API Key），以及检查软件更新。每当用户提到任务清单、待办事项、四象限、优先级梳理、周报/月报/效率复盘、积压任务清理、把对话整理成待办、弹出任务窗口、今日计划、配置/切换决策模型或检查 Eisenhower Matrix 更新时使用本技能。
+description: 通过 Eisenhower Matrix 查询待办、调研项目进展、梳理优先级和任务关系、展示结论并收集用户反馈。适用于四象限、今日计划、项目梳理、积压清理、周报复盘、将对话整理成待办、任务小窗、决策模型配置和检查软件更新。
 ---
 
 # Eisenhower Matrix 四象限协同技能
 
-本技能将 **Eisenhower Matrix** 软件能力完整绑定给 Agent，支持：
-- 「读上下文与深度分析 → 对话整理 → 弹迷你小窗口人机确认 → 回传结果继续对话」的闭环；
-- 「多维切片查询 + 自定义窗口统计（环比/周期耗时/按时率/Streak/星期分布/长期积压/学习画像）」的数据分析能力；
-- 「自然语言动态配置决策模型（任意接口/本地端口/模型名/模型功能与决策偏好）」的无硬编码扩展能力。
+## 先查事实，再由 Agent 梳理
+
+1. 根据用户的问题限定范围。已知编号直接用 `eisenhower_list_tasks(ids=[...])`。按项目或关键词调研时先用 `eisenhower_list_tasks(compact=true, tag="项目名")` 或 `q`。保持筛选和排序不变，用上一页的 `next_offset` 作为下一页的 `offset`，直到它是 `null`。每页默认 30 条，最多 100 条。概览和单页都可能不完整。
+2. 用 `ids` 合并读取候选任务和相关编号，省略 `compact` 取完整描述。查看任务的 `priority`、`due_at` 和 `plan`。独立任务的 `plan` 为 `null`。其余任务列出父子、前置、后续、关联和 `blocked_by_ids`（尚未完成的直接前置和子任务）。可用 `blocked=true|false`、`parent_id` 缩小范围。按需查 `eisenhower_get_task_history(id=...)` 核实延期、换象限或重开。事件只说明发生了什么，原因需要核实。
+3. 由你结合用户目标、实际期限、等待项和现有排序提出建议。沿等待项查到能推进的环节，注明相关任务编号、证据和待确认点。无等待项只说明没有已记录的阻碍。默认只查询未完成任务，复盘、历史或用户要求查看已完成时才加 `include_done=true`、`done=true` 或完成时间范围。
+4. 只调研或展示时到此为止，按需用下方小窗与用户沟通。不要为表达建议改变任务排序、添加依赖或调用分类模型。
+
+## 把结论展示给用户
+
+调用 `eisenhower_open_popup`。用 `message` 概括结论，`task_ids` 指定展示顺序，`task_notes` 按编号给出逐项依据或问题。两处说明均为本次小窗的纯文本，不写入任务。以下编号为示例，请用查询结果替换。
+
+```json
+{
+  "mode": "focus",
+  "title": "上线前还差什么",
+  "message": "先核对构建结果，再验收。文档可并行。",
+  "task_ids": [12, 17, 20],
+  "task_notes": {
+    "12": "构建结果是 #17 的前置。流水线是否已通过？",
+    "17": "等 #12 完成后再验收。",
+    "20": "仅关联发布任务，可独立整理文档。"
+  }
+}
+```
+
+- `focus` 只展示指定任务。需要用户选择时用 `pick` 和 `wait=true`，将候选项置顶并预选，用户可另选其他任务。检查 `status`、`result.selected_tasks`、`result.note`。选择只代表反馈。异步回复可用 `eisenhower_poll_events(since_seq=...)` 查询，按 `session_id` 匹配。取消或超时不代表同意写入。
+- 用户要修改时先查重，用 `eisenhower_propose_changes(proposals=[...], wait=true)` 展示增改，逐项写 `reason`。检查返回的 `result.errors`、`applied_tasks` 和 `rejected_count`，按实际结果回复。用户已明确授权直接执行时可用 `eisenhower_batch_mutate(ops=[...])`，单批最多 100 项。
+- 仅当需要验证复杂关系或用户要求预演时，显式调用 `eisenhower_preview_changes(ops=[...])`。它校验并回滚，返回变动事实，解释影响由你完成。正式提交沿用原 `ref`，不要使用预演中的临时编号。
+
+## 更新规则
+
+- 象限和优先级取决于用户的实际目标。只希望先做某项可调整 `priority`（0–100，同象限分高在前）。有明确先后要求才用 `depends_on_ids`。拆分项目用 `parent_id`，仅供参考用双向 `related_ids`。同标签不代表有依赖。
+- 只传发生变化的字段。列表整组替换，追加时先合并已有编号。解除父任务传 `parent_id: null`，清空列表传 `[]`。截止时间用 Unix 毫秒，清除传 `due_at: null`。切勿猜测任务编号。审核提案更新目标用 `task_id`，批量操作用 `id`。
+- 一批内先创建被引用项，声明唯一的 `ref`，后续使用 `"@名称"`。例如 `[{"action":"create","ref":"qa","title":"验证","quadrant":1,"priority":90},{"action":"create","title":"部署","depends_on_ids":["@qa"],"quadrant":1,"priority":85}]`。旧服务不支持关系时提示升级重启，避免丢弃字段重试。
+- 无精简分页支持时，可先用带筛选和 `limit` 的普通查询，注明覆盖范围。小窗不支持逐项说明时，可把结论和任务编号写进 `message`。
 
 ## 四象限分类准则
 
@@ -23,7 +54,7 @@ description: 使用 Eisenhower Matrix（四象限任务管理器）读取待办�
 
 1. **首选 MCP Server (`eisenhower-matrix`)**：
    - `eisenhower_get_digest`（低 Token 摘要首选）：一次调用获取浓缩日报（`period="daily"`）或周报（`period="weekly"`），包含关键指标与环比、Top 5 焦点、已完成战果、积压与拖延风险（`risk_watch`）、Top 8 `#标签` 投入分布和学习画像。早晚报、周报和定时汇总优先用它。
-   - `eisenhower_get_context`：获取统计、逾期、四象限未完成待办、用户学习画像摘要（`learning`）与最近用户消息（推荐交互前调用；默认 `include_done: false` 仅返回未完成项目）。
+   - `eisenhower_get_context`：获取统计、逾期、四象限未完成待办、用户学习画像摘要（`learning`）与最近用户消息（默认 `include_done: false` 仅返回未完成项目）。
    - `eisenhower_get_triage`：获取「今日聚焦」摘要（已逾期、今日截止、建议升级象限 Q2→Q1 / Q4→Q3、Q1 Top 5 焦点）。
    - `eisenhower_get_analytics`（深度统计与行为洞察）：按自定义 `days`（1–365，默认 30）与 `stale_days`（默认 7）返回新增/完成/净积压变化与上一周期环比、逐日序列（`daily_series`）、周期耗时均值/中位数及各象限耗时、按 `#标签`/项目维度分布（`by_tag`）、按时完成率、当前/历史最长连续完成天数（`streak`）、周一至周日高产分布（`weekday_completed`）、周期性任务统计、隐形行为洞察（窗口内延期次数 `postpone_events_in_window`、Q2→Q1 救火升级次数 `q2_to_q1_escalations_in_window`、返工重开次数 `reopen_events_in_window`、拖延黑洞任务 `procrastination_tasks` Top 15）、长期积压（`stale_tasks` Top 20）与回收站计数。
    - `eisenhower_get_task_history`：查询单条任务的行为轨迹（延期、跨象限移动、返工重开），定位反复拖延原因。
@@ -45,6 +76,11 @@ description: 使用 Eisenhower Matrix（四象限任务管理器）读取待办�
      - `node <cli.mjs> history <id>` / `node <cli.mjs> learning`
      - `node <cli.mjs> list --quadrant 1 --tag 支付 --due-within-hours 48 --sort due_asc`（默认仅未完成；复盘已完成加 `--done true` 或 `--completed-after <ISO>`；查看回收站加 `--deleted`）
      - `node <cli.mjs> add "任务标题" --quadrant 1 --due tomorrow --recurrence weekly --tags 支付,核心`
+     - `node <cli.mjs> list --compact --tag 支付 --limit 20`（下一页加 `--offset <next_offset>`） / `node <cli.mjs> list --ids 12,17`
+     - `node <cli.mjs> popup --mode focus --task-ids 12,17 --task-notes '{"12":"先核对构建","17":"等待 #12"}' --wait`
+     - `node <cli.mjs> list --blocked false --limit 5` / `node <cli.mjs> list --parent 12`
+     - `node <cli.mjs> update 17 --parent 12 --depends-on 13,14 --related 16 --priority 85`（用 `none` 清除对应关系）
+     - `node <cli.mjs> preview --ops '[{"action":"update","id":17,"depends_on_ids":[13,14]}]'`
      - `node <cli.mjs> batch --ops '[{"action":"complete","id":1},{"action":"move","id":2,"quadrant":1}]'`
      - `node <cli.mjs> restore 12 15`
      - `node <cli.mjs> popup --mode pick --title "选择今日重点" --wait`
@@ -53,28 +89,7 @@ description: 使用 Eisenhower Matrix（四象限任务管理器）读取待办�
      - `node <cli.mjs> classify "明天上线前修复支付回调超时"`
      - `node <cli.mjs> check-update`
 
-## 推荐交互 SOP
+## 复盘和配置
 
-0. **查询与输出规范（默认仅输出未完成项目）**：
-   - 当用户询问任务、项目、待办、工作进度或四象限列表时，**默认只查询并输出未完成项目**（不传 `include_done: true`、不传 `done: true`），回复中也不要罗列已完成项目。
-   - **仅当用户明确提及或暗示（hint）需要查看已完成项目时**（例如提到“已完成”“做完了哪些”“归档/历史”“本周复盘/周报/月报/战果”“包括已完成的全部项目”等），才传 `include_done: true`、`done: true`、`completed_after` 或调用 `eisenhower_get_analytics` 输出已完成数据与复盘。
-1. **效率复盘与周报/月报（发挥深度统计优势）**：
-   - 调用 `eisenhower_get_analytics(days=7|30|90)` + `eisenhower_get_learning_stats`（如需列出战果清单再配合 `eisenhower_list_tasks(completed_after=..., sort="completed_desc")`）。
-   - 重点解读：新增 vs 完成与净积压变化（对比上一周期环比）、周期耗时均值/中位数、按时完成率、当前/最佳连续完成天数、周一至周日节奏峰谷、Q1/Q2 投入占比与长期积压任务（`stale_tasks`），给出 3 条具体可执行的优化动作。
-2. **长期积压断舍离**：
-   - 调用 `eisenhower_get_analytics(stale_days=7)` 查看超期未动任务，逐条建议降级象限、设定截止日期、拆解或删除，再通过 `eisenhower_propose_changes` 弹出审核窗让用户一键执行；若误删可用 `eisenhower_list_tasks(deleted_only=true)` + `eisenhower_restore_tasks` 找回。
-3. **用自然语言配置或切换决策模型（禁止硬编码 JevAI）**：
-   - 当用户说“把决策模型改成本地 11434 端口的 qwen3:8b”、“换成 DeepSeek 接口 `https://api.deepseek.com/v1`”、“换 Claude 决策模型”或“让模型更偏向研发稳定性和深度工作”时：
-   - 直接解析用户口述中的**协议**（`openai` / `anthropic` / `jevai`，默认按接口或模型名推断）、**接口地址或本地端口**（`base_url` 或 `port`）、**模型名称**（`model`）、**模型功能与决策偏好说明**（`capabilities`）和可选 **API Key**，调用 `eisenhower_configure_ai_model`（必要时加 `test: true`）写入并反馈结果。
-   - 不要在回复中明文回显用户提供的 API Key。
-4. **从对话提取待办（默认走人机确认）**：
-   - 先调用 `eisenhower_get_context` 避免重复建任务，并参考返回的 `learning` 偏差（`importance_bias` / `urgency_bias`）贴合用户标准判断优先级。
-   - 整理出结构化提案（每条写清 `title`、`quadrant`、`reason`，必要时给 `due_at` 和 `recurrence`）。
-   - 调用 `eisenhower_propose_changes(wait=true)` 弹出迷你小窗口，让用户勾选、改象限、写附言。
-   - 收到返回的 `applied_tasks`、`rejected_count`、`note` 后，在对话中给出简洁总结并按用户附言继续推进。
-5. **每日四象限梳理与选焦点**：
-   - 调用 `eisenhower_get_triage` 与 `eisenhower_get_context` 查看逾期任务、今日截止、建议升级象限与 Q1/Q2 待办。
-   - 给出精炼的今日 3 个核心聚焦建议，并用 `eisenhower_open_popup(mode="pick", wait=true)` 让用户勾选确认。
-6. **安全与礼仪**：
-   - 删除或批量改动已有任务前，优先用 `eisenhower_propose_changes` 经由小窗口让用户确认，除非用户明确指令直接执行。
-   - 涉及时间或截止日期时，转换为 Unix 毫秒时间戳（`due_at`），不要猜测不存在的任务 ID。
+- 周报先取 `eisenhower_get_digest(period="weekly")`，如需核实趋势再查 `eisenhower_get_analytics` 和历史。按需用 `eisenhower_get_context` 的 `learning` 或 `eisenhower_get_learning_stats` 了解用户对分类的修正。
+- 只有用户要求时才配置或测试决策模型，使用用户给出的服务地址、协议和模型。不要在回复中回显 API Key。

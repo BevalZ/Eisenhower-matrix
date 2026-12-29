@@ -4,11 +4,12 @@ import {
   filterPopupTasks,
   formatTasksForAgent,
   normalizePopupPayload,
+  orderPopupTasks,
+  missingProposalRef,
   resolvePopupTransport,
   type AgentPopupTransport,
 } from "../agentBridge";
 import { dueLabel, dueState } from "../due";
-import { compareTasks } from "../ordering";
 import { recurrenceLabel } from "../recurrence";
 import { createRefreshQueue } from "../refreshQueue";
 import { reconcileTasks } from "../taskSnapshot";
@@ -62,23 +63,21 @@ const ACTION_LABELS: Record<AgentProposal["action"], string> = {
   delete: "删除",
 };
 
-const sortedTasks = computed(() => [...tasks.value].sort(compareTasks));
+const focus = computed(() => payload.value.mode === "focus");
+const sortedTasks = computed(() => orderPopupTasks(tasks.value, payload.value));
 
 const filteredTasks = computed(() =>
   filterPopupTasks(sortedTasks.value, {
     quadrant: quadrantFilter.value,
     includeDone: showDone.value,
-    taskIds: payload.value.mode === "focus" ? payload.value.task_ids : undefined,
+    now: clockNow.value,
     query: searchQuery.value,
   }),
 );
 
 const groupedByQuadrant = computed<Record<Quadrant, Task[]>>(() => {
   const map: Record<Quadrant, Task[]> = { 1: [], 2: [], 3: [], 4: [] };
-  const kw = searchQuery.value.trim().toLowerCase();
-  for (const task of sortedTasks.value) {
-    if (!showDone.value && task.done) continue;
-    if (kw && !`${task.title} ${task.description}`.toLowerCase().includes(kw)) continue;
+  for (const task of filteredTasks.value) {
     map[task.quadrant].push(task);
   }
   return map;
@@ -89,7 +88,7 @@ const counts = computed(() => {
   let pending = 0;
   let overdue = 0;
   const byQ: Record<Quadrant, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
-  for (const t of tasks.value) {
+  for (const t of sortedTasks.value) {
     if (t.done) continue;
     pending++;
     byQ[t.quadrant]++;
@@ -99,8 +98,24 @@ const counts = computed(() => {
 });
 
 const acceptedProposals = computed(() => proposals.value.filter((p) => p.accepted));
+const missingRef = computed(() => missingProposalRef(acceptedProposals.value));
+const taskIndex = computed(() => new Map(tasks.value.map((t) => [t.id, t])));
+const selectedChanges = computed(() => acceptedProposals.value.map(({ accepted: _keep, ...rest }) => rest));
+function proposedTarget(id: number | string) {
+  const title = typeof id === "number" ? taskIndex.value.get(id)?.title
+    : proposals.value.find((p) => p.ref && "@" + p.ref === id)?.title;
+  const label = typeof id === "number" ? "#" + id : id;
+  return title ? `${label} ${title}` : label;
+}
+function describeLinks(p: AgentProposal) {
+  const result = [];
+  if (p.parent_id !== undefined) result.push(p.parent_id === null ? "解除父任务" : "父任务 " + proposedTarget(p.parent_id));
+  if (p.depends_on_ids) result.push(p.depends_on_ids.length ? "前置 " + p.depends_on_ids.map(proposedTarget).join("、") : "清空前置");
+  if (p.related_ids) result.push(p.related_ids.length ? "关联 " + p.related_ids.map(proposedTarget).join("、") : "清空关联");
+  return result;
+}
 const selectedTasks = computed(() =>
-  sortedTasks.value.filter((t) => selectedIds.value.has(t.id)),
+  sortedTasks.value.filter((t) => selectedIds.value.has(t.id) && (!t.done || showDone.value)),
 );
 
 function flashStatus(msg: string) {
@@ -112,6 +127,11 @@ function flashStatus(msg: string) {
 }
 
 function applyPayload(next: AgentPopupPayload) {
+  if (next.session_id !== payload.value.session_id) {
+    agentNote.value = searchQuery.value = errorMsg.value = statusMsg.value = "";
+    quickAdd.open = false;
+    boardLayout.value = "list";
+  }
   payload.value = next;
   alwaysOnTop.value = next.always_on_top ?? true;
   showDone.value = next.include_done;
@@ -124,16 +144,16 @@ function applyPayload(next: AgentPopupPayload) {
   } else {
     activeTab.value = "board";
   }
-  if (next.task_ids.length > 0 && next.mode === "pick") {
-    selectedIds.value = new Set(next.task_ids);
-  }
+  selectedIds.value = new Set(next.mode === "pick" ? next.task_ids : []);
   document.title = next.title || "四象限 · Agent 迷你窗";
 }
 
 const taskRefresh = createRefreshQueue(
-  () => transport.getTasks(),
+  () => transport.getTasks(focus.value && payload.value.task_ids.length ? payload.value.task_ids : undefined),
   (incoming) => {
     tasks.value = reconcileTasks(tasks.value, incoming);
+    const valid = new Set(incoming.filter((t) => !t.done || showDone.value).map((t) => t.id));
+    for (const id of selectedIds.value) if (!valid.has(id)) selectedIds.value.delete(id);
   },
 );
 
@@ -152,6 +172,7 @@ async function toggleDone(task: Task) {
   task.done = !prev;
   try {
     await transport.toggleTaskDone(task.id);
+    if (task.plan) await refreshTasks();
   } catch (err) {
     task.done = prev;
     errorMsg.value = `切换失败：${err instanceof Error ? err.message : String(err)}`;
@@ -219,32 +240,32 @@ async function sendToAgent(action: "submitted" | "cancelled" | "message") {
   submitting.value = true;
   errorMsg.value = "";
   try {
-    const isReviewSubmit = action === "submitted" && proposals.value.length > 0;
-    const accepted = isReviewSubmit
-      ? acceptedProposals.value.map(({ accepted: _keep, ...rest }) => rest)
-      : [];
+    const isReviewSubmit = action === "submitted" && activeTab.value === "review" && proposals.value.length > 0;
+    if (isReviewSubmit && missingRef.value) return;
+    const accepted = isReviewSubmit ? selectedChanges.value : [];
     const rejectedCount = isReviewSubmit ? proposals.value.length - accepted.length : 0;
 
     const submission = await transport.submitPopup({
       session_id: payload.value.session_id,
       action,
       note: agentNote.value.trim(),
-      selected_task_ids: [...selectedIds.value],
+      selected_task_ids: action === "cancelled" ? [] : selectedTasks.value.map((t) => t.id),
       accepted_proposals: accepted,
       rejected_count: rejectedCount,
       close_after: false,
     });
 
-    if (submission.applied_tasks.length > 0) {
-      await refreshTasks();
+    if (submission.session_id !== payload.value.session_id) return;
+    if (submission.applied_tasks.length > 0 || (action !== "message" && !submission.errors.length)) {
+      if (accepted.length) await refreshTasks();
       proposals.value = [];
-      activeTab.value = "board";
+      if (activeTab.value === "review") activeTab.value = "board";
     }
     payload.value = { ...payload.value, waiting: false };
     agentNote.value = "";
 
     if (submission.errors.length > 0) {
-      errorMsg.value = `部分执行失败：${submission.errors.join("；")}`;
+      errorMsg.value = `执行失败：${submission.errors.join("；")}`;
     } else if (action === "cancelled") {
       flashStatus("已取消并通知 Agent");
     } else if (submission.applied_tasks.length > 0) {
@@ -335,9 +356,10 @@ function onVisibilityChange() {
 onMounted(async () => {
   document.addEventListener("visibilitychange", onVisibilityChange);
   onVisibilityChange();
-  const [stateRes] = await Promise.allSettled([transport.getPopupState(), refreshTasks()]);
-  if (stateRes.status === "fulfilled") {
-    applyPayload(stateRes.value);
+  try {
+    applyPayload(await transport.getPopupState());
+  } catch (err) {
+    errorMsg.value = `加载小窗失败：${err instanceof Error ? err.message : String(err)}`;
   }
   unsubscribe = transport.subscribe({
     onTasksChanged: () => {
@@ -353,6 +375,7 @@ onMounted(async () => {
       void refreshTasks();
     },
   });
+  await refreshTasks();
 });
 
 onUnmounted(() => {
@@ -437,7 +460,7 @@ onUnmounted(() => {
           :class="{ active: activeTab === 'board' }"
           @click="activeTab = 'board'"
         >
-          四象限
+          {{ focus ? '焦点' : '四象限' }}
         </button>
         <button
           type="button"
@@ -446,11 +469,11 @@ onUnmounted(() => {
           @click="activeTab = 'pick'"
         >
           选择回传
-          <span v-if="selectedIds.size" class="badge">{{ selectedIds.size }}</span>
+          <span v-if="selectedTasks.length" class="badge">{{ selectedTasks.length }}</span>
         </button>
       </div>
 
-      <div v-if="activeTab === 'board'" class="bar-right">
+      <div v-if="activeTab === 'board' && !focus" class="bar-right">
         <button
           type="button"
           class="tiny-btn"
@@ -502,13 +525,16 @@ onUnmounted(() => {
       <!-- Review mode: Agent proposals -->
       <div v-if="activeTab === 'review'" class="review-panel">
         <div class="review-toolbar">
-          <span class="hint">勾选要应用的提案，可直接调整象限或标题</span>
+          <span class="hint">勾选提案，可调整标题、象限和优先级</span>
           <div class="inline-actions">
             <button type="button" class="link-btn" @click="toggleAllProposals(true)">全选</button>
             <button type="button" class="link-btn" @click="toggleAllProposals(false)">全不选</button>
           </div>
         </div>
 
+        <p v-if="missingRef" role="alert" class="missing-ref">
+          请先勾选 {{ proposedTarget(missingRef) }}，或取消引用它的提案。
+        </p>
         <div v-if="!proposals.length" class="empty-state">暂无待审核的 Agent 提案</div>
 
         <article
@@ -521,6 +547,8 @@ onUnmounted(() => {
             <label class="check-wrap">
               <input v-model="item.accepted" type="checkbox" />
               <span class="action-tag" :class="`act-${item.action}`">{{ ACTION_LABELS[item.action] }}</span>
+              <span v-if="item.task_id">#{{ item.task_id }}</span>
+              <span v-if="item.ref" class="ref-label">@{{ item.ref }}</span>
             </label>
             <div class="q-picker">
               <button
@@ -528,7 +556,7 @@ onUnmounted(() => {
                 :key="q"
                 type="button"
                 class="q-chip"
-                :class="[`q${q}`, { active: item.quadrant === q }]"
+                :class="[`q${q}`, { active: (item.quadrant ?? taskIndex.get(item.task_id ?? 0)?.quadrant) === q }]"
                 @click="item.quadrant = q"
               >
                 Q{{ q }}
@@ -540,13 +568,21 @@ onUnmounted(() => {
             type="text"
             class="proposal-title-input"
             :disabled="!item.accepted || item.action === 'delete'"
-            placeholder="任务标题"
+            :placeholder="taskIndex.get(item.task_id ?? 0)?.title || '任务标题'"
           />
-          <div v-if="item.recurrence" class="proposal-meta">
-            <span class="rec-tag">↻ {{ recurrenceLabel(item.recurrence) }}</span>
+          <div v-if="item.action !== 'delete'" class="proposal-meta">
+            <label>优先级
+              <input class="proposal-priority" type="number" min="0" max="100" step="any"
+                :value="item.priority" :disabled="!item.accepted"
+                :placeholder="String(taskIndex.get(item.task_id ?? 0)?.priority ?? '默认')"
+                @input="item.priority = ($event.target as HTMLInputElement).value === '' ? null : ($event.target as HTMLInputElement).valueAsNumber" />
+            </label>
+            <span v-if="item.due_at !== undefined">{{ item.due_at ? '截止 ' + new Date(item.due_at).toLocaleString('zh-CN') : '清除截止时间' }}</span>
+            <span v-if="item.recurrence" class="rec-tag">↻ {{ recurrenceLabel(item.recurrence) }}</span>
           </div>
+          <p v-for="line in describeLinks(item)" :key="line" class="proposal-links">{{ line }}</p>
           <p v-if="item.description" class="proposal-desc">{{ item.description }}</p>
-          <p v-if="item.reason" class="proposal-reason">理由：{{ item.reason }}</p>
+          <p v-if="item.reason" class="task-note"><strong>Agent</strong> {{ item.reason }}</p>
         </article>
       </div>
 
@@ -636,7 +672,7 @@ onUnmounted(() => {
         <div v-else class="task-list">
           <div v-if="!filteredTasks.length" class="empty-state">当前筛选下没有任务</div>
           <article
-            v-for="task in filteredTasks"
+            v-for="(task, index) in filteredTasks"
             :key="task.id"
             class="mini-card"
             :class="{
@@ -654,12 +690,13 @@ onUnmounted(() => {
                 @change="toggleSelect(task.id)"
               />
               <input
-                v-else
+                v-else-if="!focus"
                 type="checkbox"
                 :checked="task.done"
                 title="切换完成状态"
                 @change="toggleDone(task)"
               />
+              <span v-else class="rank">{{ index + 1 }}</span>
             </div>
 
             <div class="card-main">
@@ -667,10 +704,17 @@ onUnmounted(() => {
                 <span class="q-tag" :class="`q${task.quadrant}`">Q{{ task.quadrant }}</span>
                 <span class="card-title">{{ task.title }}</span>
               </div>
-              <p v-if="task.description" class="card-desc">{{ task.description }}</p>
+              <p v-if="payload.task_notes[task.id]" class="task-note"><strong>Agent</strong> {{ payload.task_notes[task.id] }}</p>
+              <details v-if="task.description && payload.task_notes[task.id]">
+                <summary>任务原文</summary>
+                <p class="card-desc">{{ task.description }}</p>
+              </details>
+              <p v-else-if="task.description" class="card-desc">{{ task.description }}</p>
               <div class="card-meta">
                 <span>#{{ task.id }}</span>
                 <span>优先级 {{ Math.round(task.priority) }}</span>
+                <span v-if="task.plan?.parent_id">父任务 #{{ task.plan.parent_id }}</span>
+                <span v-if="task.plan?.blocked_by_ids.length" class="waiting">等待 #{{ task.plan.blocked_by_ids.join('、#') }}</span>
                 <span
                   v-if="task.due_at !== null"
                   class="due-tag"
@@ -684,7 +728,7 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div v-if="activeTab === 'board'" class="card-q-switch" @click.stop>
+            <div v-if="activeTab === 'board' && !focus" class="card-q-switch" @click.stop>
               <button
                 v-for="q in QUADRANTS"
                 :key="q"
@@ -743,7 +787,7 @@ onUnmounted(() => {
             v-if="activeTab === 'review' && proposals.length > 0"
             type="button"
             class="btn btn-primary btn-sm"
-            :disabled="submitting"
+            :disabled="submitting || !!missingRef"
             @click="sendToAgent('submitted')"
           >
             确认应用 ({{ acceptedProposals.length }}) 并回复
@@ -755,7 +799,7 @@ onUnmounted(() => {
             :disabled="submitting"
             @click="sendToAgent(payload.waiting || activeTab === 'pick' ? 'submitted' : 'message')"
           >
-            {{ selectedIds.size ? `发送给 Agent (${selectedIds.size})` : "回复 Agent" }}
+            {{ selectedTasks.length ? `发送给 Agent (${selectedTasks.length})` : "回复 Agent" }}
           </button>
         </div>
       </div>
@@ -802,6 +846,7 @@ onUnmounted(() => {
 }
 
 .title-wrap {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -863,6 +908,9 @@ onUnmounted(() => {
 }
 
 .agent-banner {
+  max-height: 24vh;
+  overflow: auto;
+  flex-shrink: 0;
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -1149,14 +1197,29 @@ onUnmounted(() => {
 .action-tag.act-move { background: var(--warning-light); color: var(--warning); }
 
 .proposal-desc,
-.proposal-reason {
-  font-size: 11.5px;
+.task-note {
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   color: var(--text-secondary);
-  line-height: 1.4;
 }
 
-.proposal-reason {
+.task-note strong,
+.rank {
+  color: var(--primary);
+  font-size: 11px;
+}
+
+.rank {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.card-main summary {
   color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
 }
 
 .mini-card {
@@ -1235,7 +1298,12 @@ onUnmounted(() => {
 .due-tag.overdue { color: var(--danger); font-weight: 600; }
 .due-tag.soon { color: var(--warning); font-weight: 600; }
 .rec-tag { color: var(--primary); font-weight: 500; }
-.proposal-meta { display: flex; gap: 6px; font-size: 11px; }
+.proposal-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-secondary); }
+.proposal-priority { padding: 2px 4px; width: 65px; font-size: 12px; }
+.proposal-links, .missing-ref { font-size: 12px; color: var(--primary); overflow-wrap: anywhere; }
+.missing-ref, .waiting { color: var(--warning); }
+.ref-label { font-size: 11px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.check-wrap { min-width: 0; }
 
 .card-q-switch {
   display: flex;

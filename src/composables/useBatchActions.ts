@@ -2,7 +2,7 @@ import { useTasks } from "./useTasks";
 import { useToast } from "./useToast";
 
 export function useBatchActions() {
-  const { tasks, writeTasks, reloadTasksFully, restoreTasks } = useTasks();
+  const { tasks, writeTasks, reloadTasksFully, restoreTasks, refreshPlans } = useTasks();
   const toast = useToast();
 
   async function deleteTasksBatch(ids: number[]) {
@@ -13,6 +13,7 @@ export function useBatchActions() {
     tasks.value = tasks.value.filter((t) => !idSet.has(t.id));
     try {
       const deleted = await writeTasks<number[]>("delete_tasks_batch", { ids: removed.map((t) => t.id) });
+      if (removed.some((t) => t.plan)) await refreshPlans();
       if (deleted.length) {
         toast.show(`已删除 ${deleted.length} 个任务`, {
           action: { label: "撤销", run: () => restoreTasks(deleted) },

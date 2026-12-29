@@ -1,6 +1,42 @@
 # 性能机制与回归检查
 
-优化分两轮：**第 9 轮**（基线 `b373c96`，2026-10-25）处理刷新、批处理、拖拽几何与包体积；**第 10 轮**（基线 `4a135a3`，2026-10-29）把「整表刷新」和「全部卡片挂载」这两条主路径换成增量刷新与虚拟列表。两轮都保持 SQLite 持久化、同步冲突规则、任务排序和撤销语义。数据均为生成的测试任务，不读取真实任务库。
+第 9、10 轮建立了增量刷新和虚拟列表。本次第 11 至 13 轮针对带任务关系的看板，分别优化 Vue 刷新、SQLite 增量读取和聚焦推荐。保留 SQLite 持久化设置、同步冲突规则、任务排序和撤销语义。测试只使用生成的数据。
+
+## 第 11 至 13 轮
+
+基线为本次改动前的工作区快照，包含 `d84baaf` 之后尚未提交的任务关系功能。对照在同一台 Linux 机器上完成，使用 Node 22.23.5、Rust 1.101.0 和 Chromium 161。各项单独计时，不能把这些数字相加当成整机启动时间。
+
+| 轮次 | 1 万条任务的测试场景 | 优化前 | 优化后 |
+| --- | --- | ---: | ---: |
+| 11 | Vue 合并同序、内容未变的全量快照，所有任务带关系 | 175.3 ms | 7.5 ms |
+| 11 | Chromium 从收到变更事件到可见卡片标题更新，普通任务 | 109.3–117.8 ms | 1.5–1.6 ms |
+| 12 | Rust 读取空增量 | 35.6 µs | 1.3 µs |
+| 12 | Rust 读取一条普通任务的变更，另有 2,500 条父子关系，缓存已预热 | 2.75 ms | 0.044 ms |
+| 13 | Vue 计算首次聚焦提示的任务数 | 363.2 ms | 4.7 ms |
+| 13 | Vue 生成完整聚焦列表和前五项推荐 | 351.2 ms | 26.1 ms |
+| 13 | Rust 生成悬浮球摘要，无任务关系 | 9.77 ms | 2.24 ms |
+| 13 | Rust 生成悬浮球摘要，有 2,500 条父子关系 | 18.64 ms | 9.02 ms |
+| 13 | 悬浮球收到 100 次连续变更事件时的摘要读取次数 | 100 | 1 |
+
+- **第 11 轮优化了看板刷新**。当任务顺序未变时，直接比较原始字段和各组有序关系 ID，只通过 Vue 代理写入有变化的字段。编辑已有任务时保留数组与 ID 索引，优先级、完成状态和象限变化仍会触发排序。已挂载卡片独立更新时，按帧合并行高测量，防止虚拟列表沿用旧高度。
+- **第 12 轮减少了增量读取的扫描量**。一次 SQLite 读事务即可取得水位、关系信息和变更行。空增量只检查水位。非空增量按 `idx_tasks_updated_at` 读取变更和删除记录，按原看板顺序和删除 ID 顺序返回。只缓存被引用的 UID，包含指向已删除或暂未同步任务的引用。首次非空增量、关系时间戳变化、批量替换或其他连接提交后可能重建该集合，成本随关系数量增加。关系本身或任一端点有变化时仍回退到全量读取，保证传递依赖正确。
+- **第 13 轮减少了推荐和摘要的计算量**。启动提示只统计需处理的任务数，打开聚焦弹窗才生成完整列表。Vue、Rust 和 Node 在计算下一步推荐时都只保留排名最靠前的五项。悬浮球先读取排名和计数所需字段，再取前三项的完整详情。隐藏时暂停摘要请求，恢复可见时重新读取。
+
+### 复测方法
+
+`npm run perf` 中带关系的用例按相邻 ID 两两关联，每 83 条设置一个到期时间。计时排除夹具生成，预热 2 次后取 7 次中位数。浏览器使用下方的 `browser-measure.js` 和 `browser-compare-ball.js` 对比两份生产构建。标题更新给出两次独立运行的中位数范围，每次预热 2 次再测 7 次，包含模拟 IPC 和 Vue 更新，不包含原生数据库耗时。
+
+Rust 基准使用内存 SQLite，预热 2 次后取 11 次中位数。可在项目根目录执行以下命令复测。
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib \
+  --config 'profile.test.package.eisenhower-matrix.opt-level=2' \
+  --config 'profile.test.package.libsqlite3-sys.opt-level=2' \
+  --config 'profile.test.package.rusqlite.opt-level=2' \
+  benchmark_board_reads -- --ignored --nocapture
+```
+
+浏览器检查还覆盖了 120 条小看板、1,000 条任务的远端描述换行、跨象限拖拽、深处滚动和键盘移动，以及 1 万条任务的依赖推荐与实时筛选。万条任务初始仍挂载 44 张卡片，两份构建都能滚动到底。主窗口初始 JS 从 131,692 B 增至 132,502 B，悬浮球从 105,388 B 增至 105,820 B，均在原有预算内。以上为合成测试，未测真实设备磁盘延迟或原生 WebView 内存。
 
 ## 已落实的机制
 
@@ -16,7 +52,7 @@
 | 键盘移动 | 移动到窗口外的行时先滚动到该行再聚焦（`ensureVisible`） | 只在窗口模式下需要；全量模式是空操作 |
 | 看板布局 | 网格行使用 `minmax(0, 1fr)`，设置 `min-height: 0` | 大列表在象限内滚动，避免整个网格被内容撑高 |
 | 提醒时钟 | 只对「有截止时间」的任务构建签名，签名变化才重新检查 | 去重缓存仍按当前任务清理，首次加载前不清缓存 |
-| 初始加载 | 设置、统计、向导、编辑按需加载；悬浮球独立入口 | 悬浮球不实例化任务状态、不订阅任务同步、不拉取任务列表 |
+| 初始加载 | 设置、统计、向导、编辑按需加载，悬浮球独立入口 | 悬浮球订阅任务变化，只读取摘要，不加载完整任务列表 |
 | 生命周期 | 异步事件注册归属组件作用域；晚到的注册也会释放 | 关闭组件后忽略回调；隐藏主窗口延后远端刷新并暂停提醒定时器 |
 | 本地写入时间戳 | 每次写入取「墙钟或上一个戳 +1」中较大者（`last_stamp`），保证严格递增 | 导入/合并后重新对齐表内最大时间戳，跨设备冲突仍按 `(updated_at, updated_by)` 决胜 |
 | SQLite | 导入、排序、恢复复用预编译语句；同步缓存语句且只读冲突判断元数据；读取用 `prepare_cached` | 保留事务原子性、时间戳与设备 ID 决胜、旧协议保留本地截止时间 |
@@ -32,7 +68,7 @@
 - 导入备份、WebDAV 覆盖恢复、多端合并会重写整表或带入对端较旧/较新的时间戳，这些路径把 `generation` +1，拿着旧游标的前端会收到 `full: true` 的全量快照。
 - 前端另有两条兜底：应用启动、以及每 20 次增量之后强制一次全量；导入/同步/清除已完成等批量命令后立即丢弃游标。
 
-## 测量结果
+## 第 9、10 轮历史测量结果
 
 Windows、Node 26.1.0、Vue 3、Vite 5.4.21；浏览器为 Edge；窗口 1100 × 750。耗时是单机合成基准，不代表所有设备；硬性检查使用操作数量、对象身份与资源预算。
 
@@ -78,15 +114,16 @@ JS 堆测量包含测试夹具；不是 Tauri 进程 RSS 或 WebView2 总内存�
 
 ```sh
 npm test          # 含操作数量、对象身份与资源生命周期回归
+npm run test:agent
 npm run perf      # 单独输出合成基准
 npm run perf:bundle
 cd src-tauri
-cargo test        # 本机缺 MSVC 链接器，实际由 CI 执行
+cargo test        # 数据库、同步、推荐和 Agent 回归
 ```
 
 `npm test` 已包含操作数量与资源生命周期回归；`npm run perf` 单独输出合成基准。包体积检查遍历 Vite manifest 的静态依赖，主窗口预算为 JS 140 KiB / CSS 24 KiB，悬浮球为 JS 110 KiB / CSS 10 KiB；超过预算会失败。CI 在前端构建后自动运行此检查。不要仅为了让 CI 通过就抬高预算。
 
-测试扫描限定 `src`，避免 `output/` 中的历史源码副本被重复计入。临时基线保留在已忽略的 `output/performance/`（自动审批阻止了递归清理），不影响构建与测试。
+测试扫描限定 `src`，避免 `output/` 中的历史源码副本被重复计入。基线构建可放在独立目录，避免影响当前工作区。
 
 浏览器验证使用 Tauri IPC 夹具，覆盖 1000 条任务、事件风暴、统计页往返、设置/向导按需加载、跨象限拖拽、键盘移动及编辑；第 10 轮追加了窗口模式的四项检查（挂载数量、滚到底部、深处卡片拖出、远端增量改动）与一个小列表对照检查：
 
@@ -99,12 +136,14 @@ npx --package @playwright/cli playwright-cli -s=performance run-code --filename 
 npx --package @playwright/cli playwright-cli -s=performance run-code --filename scripts/performance/browser-check.js
 npx --package @playwright/cli playwright-cli -s=performance run-code --filename scripts/performance/browser-check-small.js
 npx --package @playwright/cli playwright-cli -s=performance run-code --filename scripts/performance/browser-measure.js
+# 另有一份基线构建在 1422 端口时，可继续对比悬浮球
+npx --package @playwright/cli playwright-cli -s=performance run-code --filename scripts/performance/browser-compare-ball.js
 npx --package @playwright/cli playwright-cli -s=performance close
 ```
 
-运行前创建 `output/playwright/`，截图写入该目录（已忽略）。上面的命令若打印 `### Result` 即为通过（失败会抛错）。`browser-measure.js` 顺带测量 1422 端口上的基线构建（用 `git worktree add --detach <临时目录> 4a135a3` 建出来、`node_modules` 做 junction、再 `vite build` + `vite preview --port 1422`），基线没在跑时会返回 `unavailable` 而不失败。`browser-compare-ball.js` 比较两个构建的悬浮球，并检查 Android UA 下旧悬浮球窗口标签仍进入主界面。
+运行前创建 `output/playwright/`，截图写入该目录。浏览器检查失败时会抛错。`browser-measure.js` 在 1421 端口测试当前构建，另在 1422 端口查找对照构建，缺失时返回 `unavailable`。`browser-compare-ball.js` 需要两个端口都可用，覆盖连续事件、隐藏与恢复、Android UA 下旧窗口标签的兼容性。要比较自己的两次构建，在修改前保存一份生产构建并用 `vite preview --port 1422` 启动即可。第 11 至 13 轮的原始对照含未提交代码，仅检出 `d84baaf` 无法还原同一基线。
 
-## 验证范围与后续
+## 第 10 轮的验证范围与后续
 
 - 前端：110 项测试通过，类型检查、生产构建、包体积预算通过。
 - Edge 生产构建（1000 任务）：100 次同步事件只读取一次、稳定看板 DOM 变更为 0；统计页往返 4 次后监听恢复到 1；拖拽、键盘移动（含窗口列滚动定位）、编辑、弹窗通过；窗口模式挂载 36 张卡片、滚到底部能看到第 1000 张、深处卡片可拖出；远端单行改动经增量读取就地更新。小列表（120 任务）全部挂载、无占位块、拖拽照旧。

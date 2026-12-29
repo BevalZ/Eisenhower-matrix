@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAppEvent } from "../composables/useAppEvent";
+import { createRefreshQueue } from "../refreshQueue";
 import type { BallSummary } from "../types";
 
 /** Moving farther than this (CSS px) with the button held turns a press into a drag. */
@@ -13,17 +14,17 @@ const summary = ref<BallSummary | null>(null);
 let start: { x: number; y: number } | null = null;
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
-async function refreshSummary() {
-  try {
-    summary.value = await invoke<BallSummary>("get_ball_summary");
-  } catch {
-    /* ignore when backend is busy */
-  }
+const refresh = createRefreshQueue(
+  () => invoke<BallSummary>("get_ball_summary"),
+  (value) => { summary.value = value; },
+);
+
+function refreshSummary() {
+  // onVisibility requests a fresh summary when the ball becomes visible.
+  if (!document.hidden) void refresh.request().catch(() => {});
 }
 
-useAppEvent("tasks-changed", () => {
-  void refreshSummary();
-});
+useAppEvent("tasks-changed", refreshSummary);
 
 const badge = computed(() => {
   const s = summary.value;
@@ -106,8 +107,8 @@ function openQuickCapture() {
 function onVisibility() {
   clearInterval(refreshTimer);
   if (!document.hidden) {
-    void refreshSummary();
-    refreshTimer = setInterval(() => void refreshSummary(), 60_000);
+    refreshSummary();
+    refreshTimer = setInterval(refreshSummary, 60_000);
   }
 }
 

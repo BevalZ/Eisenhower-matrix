@@ -1,4 +1,5 @@
 mod models;
+mod planning;
 mod db;
 mod http;
 mod jevai;
@@ -40,8 +41,11 @@ async fn run_db<T: Send + 'static>(
 }
 
 #[tauri::command]
-async fn get_tasks(state: tauri::State<'_, AppState>) -> Result<Vec<Task>, String> {
-    run_db(state, Db::get_tasks).await
+async fn get_tasks(state: tauri::State<'_, AppState>, ids: Option<Vec<i64>>) -> Result<Vec<Task>, String> {
+    run_db(state, move |db| match ids {
+        Some(ids) => db.get_tasks_by_ids(&ids),
+        None => db.get_tasks(),
+    }).await
 }
 
 /// Incremental read for the board: the frontend passes the cursor it got last time and only
@@ -1712,6 +1716,7 @@ mod tests {
     fn auto_backup_writes_daily_snapshot_and_prunes_to_seven() {
         let db = Db::open_in_memory().unwrap();
         db.create_task(&TaskInput {
+            links: Default::default(),
             title: "backup-check".into(),
             description: String::new(),
             quadrant: 1,

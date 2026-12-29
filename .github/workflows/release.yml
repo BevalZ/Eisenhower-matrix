@@ -24,41 +24,35 @@ on:
 
 env:
   RELEASE_BODY: |
-    ## 本次更新（v3.10.0）
+    ## 本次更新（v3.11.0）
 
-    保持前端四象限零 UI 增重与主包体积零增长（`main` JS 维持 `142,857 B`），继续深化 **无感标签聚合、隐式拖延行为追踪、原子批量写操作与高信噪比 Digest 简报**（桌面端 Rust Bridge 与 Node Standalone 100% 对等）：
+    **任务关系与等待状态**
 
-    - **零 Schema 破坏的 `#标签` 无感提取与项目/主题统计**：
-      - 自动从任务标题与描述中提取 `#项目`、`#支付` 等标签（自动过滤 `#q1`–`#q4`、纯数字 `#123` 与 URL `#fragment`），保持导出与跨设备同步协议完全向后兼容
-      - Agent 创建/更新/批量写入均支持结构化 `tags: string[]`（自动将缺失的 `#标签` 追加至标题，与桌面端搜索无感统一）
-      - `GET /v1/tasks`、MCP `eisenhower_list_tasks` 与 CLI `list` 支持 `--tag` / `--tags` 精准筛选；`GET /v1/analytics` 新增 `by_tag`（Top 30 标签的待办/逾期/新增/完成/平均周期耗时）
-    - **隐式行为轨迹追踪与拖延诊断（`task_events`）**：
-      - 本地 SQLite 自动记录截止时间顺延（`due_postponed`）、跨象限移动（`quadrant_moved`）与完成后重启（`reopened`），保留 180 天并自动滚动清理
-      - `GET /v1/analytics` 新增 `postpone_events_in_window`、`q2_to_q1_escalations_in_window`、`reopen_events_in_window` 以及按拖延权重排序的 `procrastination_tasks` Top 15
-      - 新增单任务轨迹查询 `GET /v1/tasks/:id/events` / MCP `eisenhower_get_task_history` / CLI `history <id>`
-    - **原子批量混合写操作（`POST /v1/tasks/batch` / MCP `eisenhower_batch_mutate` / CLI `batch`）**：
-      - 单次 SQLite 事务内最多执行 100 条混合指令（`create` / `update` / `move` / `complete` / `delete` / `restore`），任一校验失败整批自动回滚，支持周期任务完成自动衍生下期任务与行为轨迹记录
-    - **Token 友好的浓缩晨报/周报 Digest（`GET /v1/digest` / MCP `eisenhower_get_digest` / CLI `digest`）**：
-      - 一次调用返回核心指标（`summary`）、焦点任务 Top 5（`focus_top`）、周期完成亮点 Top 15（`completed_highlights`）、风险雷达（`risk_watch`：积压/拖延/待升级）、热门标签 Top 8（`top_tags`）与学习画像（`learning`），大幅节省定时自动化与多轮对话的上下文开销
-      - 新增 MCP 资源 `eisenhower://digest/daily`、`eisenhower://digest/weekly` 与内置 Prompt `weekly-digest`
+    新建或编辑任务时，可以按标题或编号添加父任务、前置任务和双向关联。看板会显示还在等待的事项，筛选栏可切换“无等待项”和“等待中”。完成或重开前置任务后，等待状态随即更新。各任务保留自己的优先级和截止时间。
 
-    数据结构与同步协议完全向后兼容，可从 3.x 任意版本平滑升级。
+    **让 Agent 先查清楚，再提出建议**
+    - 按主题精简分页检索，读取关联任务和历史记录。小窗可以按建议顺序展示任务，并为每一项写明理由。选择结果可回传给 Agent，原有看板顺序保持不变。
+    - 新增批量变更预演，能在写入前检查循环依赖、查看哪些任务会被阻塞或解除等待。可在同一批操作中引用刚创建的任务，带关系的提案确认后整批提交。
+
+    **性能和隐私**
+    - 减少大看板刷新、任务增量读取和悬浮球更新时的重复计算。修复远端编辑后卡片高度变化时的虚拟列表测量。
+    - 普通弹窗和审核结果不再返回带访问令牌的链接。为兼容已有脚本，`serve` 启动输出仍含连接凭据，请勿分享。
+    - 设置页说明了 AI 密钥同步范围。默认开启时，当前密钥会随任务同步，并以明文写入 WebDAV 文件。可在「设置 → WebDAV」中关闭发送。
+
+    **升级提示**
+
+    建议同步更新各设备上的应用和外部 Agent，再使用任务关系。关系通过稳定任务标识跨设备保存。详见[任务关系与执行顺序](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.11.0/docs/agent-integration.md#任务关系与执行顺序)。
 
     ## 安装
 
     | 平台 | 文件 |
     |------|------|
-    | Windows | NSIS 安装版 `.exe` 或便携版 `*_portable.exe`（免安装） |
-    | macOS | `.dmg`（Apple Silicon `aarch64` / Intel `x64`） |
-    | Linux | `.AppImage` 或 `.deb` |
-    | 完整性校验 | `SHA256SUMS.txt`（终端升级自动校验） |
+    | Windows x64 | 安装版 `*-setup.exe` 或便携版 `*_portable.exe` |
+    | macOS | Apple Silicon 选 `*_aarch64.dmg`，Intel 选 `*_x64.dmg` |
+    | Linux x64 | `.AppImage` 或 `.deb` |
+    | 完整性校验 | `SHA256SUMS.txt` |
 
-    **终端一键升级（已安装用户）**：
-    ```bash
-    node agent/cli.mjs upgrade
-    ```
-
-    **智能体一键安装**：把 `https://raw.githubusercontent.com/BevalZ/Eisenhower-matrix/main/AGENT_INSTALL.md` 发给任意 Agent 即可按当前终端系统自动拉取软件并绑定 MCP 与 Skill。
+    已从源码安装的用户可在项目目录运行 `node agent/cli.mjs upgrade`。首次通过 Agent 安装请参考[安装指南](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.11.0/AGENT_INSTALL.md)。
 
 jobs:
   plan:

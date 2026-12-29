@@ -1,6 +1,19 @@
 export type Quadrant = 1 | 2 | 3 | 4;
 
+export interface TaskLinks<T = number> {
+  parent_id?: T | null;
+  depends_on_ids?: T[];
+  related_ids?: T[];
+}
+
+export interface TaskPlan extends Required<TaskLinks> {
+  child_ids: number[];
+  dependent_ids: number[];
+  blocked_by_ids: number[];
+}
+
 export interface Task {
+  plan?: TaskPlan | null;
   id: number;
   title: string;
   description: string;
@@ -15,7 +28,7 @@ export interface Task {
   recurrence?: string | null; // "daily" | "weekly" | "monthly" | "every:N"
 }
 
-export interface TaskInput {
+export interface TaskInput extends TaskLinks {
   title: string;
   description: string;
   quadrant: Quadrant;
@@ -26,7 +39,7 @@ export interface TaskInput {
   recurrence?: string | null;
 }
 
-export interface TaskUpdate {
+export interface TaskUpdate extends TaskLinks {
   id: number;
   title: string;
   description: string;
@@ -189,13 +202,14 @@ export interface AgentBridgeStatus {
   last_error: string;
 }
 
-export interface AgentProposal {
+export interface AgentProposal extends TaskLinks<number | string> {
+  ref?: string;
   id: string;
   action: AgentProposalAction;
   task_id?: number | null;
   title: string;
-  description: string;
-  quadrant: Quadrant;
+  description?: string | null;
+  quadrant?: Quadrant | null;
   priority?: number | null;
   importance_score?: number | null;
   urgency_score?: number | null;
@@ -212,6 +226,7 @@ export interface AgentPopupPayload {
   message: string;
   quadrant?: Quadrant | null;
   task_ids: number[];
+  task_notes: Record<string, string>;
   include_done: boolean;
   proposals: AgentProposal[];
   always_on_top?: boolean | null;

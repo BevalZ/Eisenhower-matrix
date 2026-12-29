@@ -1,9 +1,29 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { getDbPath, getDiscoveryPath } from "./paths.mjs";
+import { hasLinks } from "./planning.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
 
 const ENDPOINT_VERIFY_TTL_MS = 30_000;
+
+// Older bridges accept unknown JSON fields and silently discard links. Refuse
+// only the unsupported operation, without switching to a different database.
+function checkBridgeSupport(endpoint, path, body) {
+  const [route, search] = path.split("?");
+  const query = new URLSearchParams(search);
+  if (!endpoint.compactTasks && ((route === "/v1/tasks" && (query.has("compact") || query.has("offset"))) ||
+      (route === "/v1/popup" && body?.task_notes != null))) {
+    throw new Error("当前 Bridge 不支持精简分页或任务说明，请升级并重启，或先用普通 list 查询。");
+  }
+  if (endpoint.taskPlanning) return;
+  const linked = (item) => item && (item.ref != null || hasLinks(item));
+  if (route === "/v1/tasks/preview" || route === "/v1/popup/preview" ||
+      (route === "/v1/tasks" && (query.has("parent_id") || query.has("blocked"))) ||
+      linked(body) || [body?.tasks, body?.ops, body?.proposals, body?.accepted_proposals]
+        .some((group) => Array.isArray(group) && group.some(linked))) {
+    throw new Error("当前 Bridge 不支持任务关系，请升级并重启已连接的四象限应用或 Agent 服务。");
+  }
+}
 
 function extractErrorCodes(err) {
   const codes = [];
@@ -62,12 +82,26 @@ async function fetchJson(url, token, options = {}) {
       signal: controller.signal,
     });
     const text = await res.text();
-    const data = text ? JSON.parse(text) : {};
+    let data;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      // A SyntaxError can include a fragment of the response body.
+      throw new Error(`Bridge 返回的 JSON 无效（HTTP ${res.status}）`);
+    }
     if (!res.ok) {
-      const err = new Error(typeof data.error === "string" ? data.error : `HTTP ${res.status}`);
+      const message = typeof data?.error === "string" ? data.error : "";
+      const sensitive = token && (message.includes(token) || message.includes(encodeURIComponent(token)));
+      const err = new Error(message && !sensitive ? message : `HTTP ${res.status}`);
       err.isHttpError = true;
       err.status = res.status;
       throw err;
+    }
+    // Older standalone bridges included their bearer URL in popup results.
+    // Strip connection metadata before either the CLI or MCP serializes it.
+    if (data && typeof data === "object" && /\/v1\/(?:popup|health)(?:\?|$)/.test(url)) {
+      delete data.popup_url;
+      delete data.token;
     }
     return data;
   } finally {
@@ -117,7 +151,7 @@ async function tryLaunchDesktopApp() {
     const disc = readDiscovery();
     if (disc) {
       const ok = await probeBridge(disc.url, disc.token);
-      if (ok) return { url: disc.url, token: disc.token, mode: ok.mode || "tauri" };
+      if (ok) return { url: disc.url, token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks };
     }
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -154,6 +188,8 @@ export class EisenhowerBridgeClient {
         }
         const ok = await probeBridge(this.endpoint.url, this.endpoint.token);
         if (ok) {
+          this.endpoint.taskPlanning = ok.task_planning;
+          this.endpoint.compactTasks = ok.compact_tasks;
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
         }
@@ -169,7 +205,7 @@ export class EisenhowerBridgeClient {
       if (envUrl) {
         const ok = await probeBridge(envUrl, envToken);
         if (ok) {
-          this.endpoint = { url: envUrl.replace(/\/+$/, ""), token: envToken, mode: ok.mode || "remote" };
+          this.endpoint = { url: envUrl.replace(/\/+$/, ""), token: envToken, mode: ok.mode || "remote", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks };
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
         }
@@ -180,7 +216,7 @@ export class EisenhowerBridgeClient {
       if (disc) {
         const ok = await probeBridge(disc.url, disc.token);
         if (ok) {
-          this.endpoint = { url: disc.url.replace(/\/+$/, ""), token: disc.token, mode: ok.mode || "tauri" };
+          this.endpoint = { url: disc.url.replace(/\/+$/, ""), token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks };
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
         }
@@ -206,6 +242,8 @@ export class EisenhowerBridgeClient {
       url: this.standalone.url,
       token: this.standalone.token,
       mode: "standalone",
+      taskPlanning: true,
+      compactTasks: true,
     };
     this.endpointVerifiedAt = Date.now();
     return this.endpoint;
@@ -215,6 +253,7 @@ export class EisenhowerBridgeClient {
     const prevEndpoint = this.endpoint;
     const prevVerifiedAt = this.endpointVerifiedAt;
     const ep = await this.ensureConnected({ launchDesktopIfConfigured: launchDesktop });
+    checkBridgeSupport(ep, path, body);
     const reusedCachedEndpoint =
       prevEndpoint !== null &&
       ep === prevEndpoint &&
@@ -235,6 +274,7 @@ export class EisenhowerBridgeClient {
         }
         if (isSafeToRetry(method, err)) {
           const nextEp = await this.ensureConnected({ launchDesktopIfConfigured: launchDesktop });
+          checkBridgeSupport(nextEp, path, body);
           const data = await fetchJson(`${nextEp.url}${path}`, nextEp.token, { method, body, timeoutMs });
           if (nextEp.mode !== "standalone") {
             this.endpointVerifiedAt = Date.now();

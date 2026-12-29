@@ -3,6 +3,7 @@ import type { Quadrant, Task } from "./types";
 export interface BoardFilter {
   query: string;
   onlyUndone: boolean;
+  readiness: "all" | "ready" | "blocked";
   dueTodayOrOverdue: boolean;
   quadrant: Quadrant | null;
 }
@@ -11,6 +12,7 @@ export function emptyBoardFilter(): BoardFilter {
   return {
     query: "",
     onlyUndone: false,
+    readiness: "all",
     dueTodayOrOverdue: false,
     quadrant: null,
   };
@@ -20,6 +22,7 @@ export function isBoardFilterActive(filter: BoardFilter): boolean {
   return (
     filter.query.trim().length > 0 ||
     filter.onlyUndone ||
+    filter.readiness !== "all" ||
     filter.dueTodayOrOverdue ||
     filter.quadrant !== null
   );
@@ -45,6 +48,7 @@ export function buildBoardFilterPredicate(
   return (task: Task) => {
     if (filter.quadrant !== null && task.quadrant !== filter.quadrant) return false;
     if (filter.onlyUndone && task.done) return false;
+    if (filter.readiness !== "all" && (task.done || (filter.readiness === "blocked") !== Boolean(task.plan?.blocked_by_ids.length))) return false;
     if (filter.dueTodayOrOverdue) {
       if (task.done || task.due_at == null || task.due_at > dayEnd) return false;
     }

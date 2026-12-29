@@ -5,7 +5,8 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyAiConfigPatch, classifyWithDb, readAiConfig } from "./ai.mjs";
-import { AgentTaskDb } from "./db.mjs";
+import { AgentTaskDb, extractTags } from "./db.mjs";
+import { hasLinks } from "./planning.mjs";
 import { getDbPath } from "./paths.mjs";
 import { fetchLatestRelease, savePendingUpdateToDb } from "./updater.mjs";
 
@@ -170,6 +171,9 @@ function fallbackPopupHtml() {
   .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
   button { padding: 6px 12px; border-radius: 7px; border: 1px solid #d0d5dd; background: #fff; cursor: pointer; }
   button.primary { background: #3457d5; color: #fff; border-color: #3457d5; }
+  button:disabled { opacity: .55; cursor: default; }
+  .card span, .banner { overflow-wrap: anywhere; white-space: pre-wrap; }
+  .card small { display: block; color: #3457d5; line-height: 1.5; font-size: 12px; margin-top: 4px; }
 </style>
 </head>
 <body>
@@ -188,10 +192,17 @@ const headers = { "Content-Type": "application/json", Authorization: "Bearer " +
 let state = { session_id: "", proposals: [], mode: "board" };
 let tasks = [];
 const selected = new Set();
+const confirmButton = document.getElementById("submit");
+let submitting = false;
 
 async function api(path, opts) {
   const res = await fetch(path, { ...opts, headers: { ...headers, ...(opts?.headers || {}) } });
-  return res.json();
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error || "HTTP " + res.status);
+  return body;
+}
+function acceptedProposals() {
+  return Array.from(document.querySelectorAll("input[data-p]:checked"), el => state.proposals[Number(el.dataset.p)]);
 }
 function render() {
   document.getElementById("title").textContent = state.title || "四象限 · Agent 迷你窗";
@@ -203,7 +214,13 @@ function render() {
     state.proposals.forEach((p, i) => {
       const div = document.createElement("div");
       div.className = "card";
-      div.innerHTML = '<input type="checkbox" checked data-p="' + i + '"><span class="q">Q' + p.quadrant + '</span><span>' + (p.title || "") + '</span>';
+      div.innerHTML = '<input type="checkbox" checked data-p="' + i + '"><span></span>';
+      const parts = [p.action, p.task_id && "#" + p.task_id, p.title, p.ref && "@" + p.ref,
+        p.quadrant && "Q" + p.quadrant, p.priority != null && "优先级 " + p.priority,
+        p.parent_id !== undefined && "父任务 " + (p.parent_id ?? "清除"),
+        p.depends_on_ids && "前置 " + (p.depends_on_ids.join(", ") || "清除"),
+        p.related_ids && "关联 " + (p.related_ids.join(", ") || "清除"), p.reason];
+      div.querySelector("span").textContent = parts.filter(Boolean).join(" · ");
       list.appendChild(div);
     });
   } else {
@@ -211,7 +228,13 @@ function render() {
       const div = document.createElement("div");
       div.className = "card";
       const checked = selected.has(t.id) ? "checked" : "";
-      div.innerHTML = '<input type="checkbox" ' + checked + ' data-t="' + t.id + '"><span class="q">Q' + t.quadrant + '</span><span>' + t.title + '</span>';
+      div.innerHTML = '<input type="checkbox" ' + checked + ' data-t="' + t.id + '"><span class="q">Q' + t.quadrant + '</span><span></span>';
+      div.lastElementChild.textContent = t.title + (t.plan?.blocked_by_ids.length ? " · 等待 #" + t.plan.blocked_by_ids.join(", #") : "");
+      if (state.task_notes?.[t.id]) {
+        const note = document.createElement("small");
+        note.textContent = "Agent · " + state.task_notes[t.id];
+        div.lastElementChild.appendChild(note);
+      }
       div.querySelector("input").addEventListener("change", (e) => {
         if (e.target.checked) selected.add(t.id); else selected.delete(t.id);
       });
@@ -221,31 +244,53 @@ function render() {
 }
 async function init() {
   state = await api("/v1/popup/state");
-  const res = await api(state.include_done ? "/v1/tasks?include_done=true" : "/v1/tasks");
-  tasks = res.tasks || [];
+  if (!state.proposals?.length) {
+    const query = new URLSearchParams({ include_done: String(state.include_done) });
+    if (state.quadrant) query.set("quadrant", state.quadrant);
+    if (state.mode === "focus" && state.task_ids.length) query.set("ids", state.task_ids.join(","));
+    const res = await api("/v1/tasks?" + query);
+    const rows = new Map(res.tasks.map(t => [t.id, t]));
+    if (state.mode === "focus" || state.mode === "pick") {
+      for (const id of state.task_ids) {
+        if (!rows.has(id)) continue;
+        tasks.push(rows.get(id));
+        rows.delete(id);
+        if (state.mode === "pick") selected.add(id);
+      }
+    }
+    tasks.push(...rows.values());
+  }
   render();
 }
 async function send(action) {
-  const accepted = [];
-  if (state.proposals && state.proposals.length && action !== "cancelled") {
-    document.querySelectorAll("input[data-p]").forEach((el) => {
-      if (el.checked) accepted.push(state.proposals[Number(el.dataset.p)]);
+  if (submitting) return;
+  submitting = true;
+  const accepted = action === "cancelled" ? [] : acceptedProposals();
+  const banner = document.getElementById("banner");
+  banner.style.display = "block";
+  try {
+    const result = await api("/v1/popup/submit", {
+      method: "POST",
+      body: JSON.stringify({
+        session_id: state.session_id || "",
+        action,
+        note: document.getElementById("note").value.trim(),
+        selected_task_ids: action === "cancelled" ? [] : tasks.filter(t => selected.has(t.id)).map(t => t.id),
+        accepted_proposals: accepted,
+        rejected_count: Math.max(0, (state.proposals?.length || 0) - accepted.length),
+        close_after: false
+      })
     });
+    banner.textContent = result.errors?.join(" · ") || "已回传给 Agent。";
+    if (state.proposals.length && !result.errors?.length) {
+      document.getElementById("list").replaceChildren();
+      confirmButton.disabled = true;
+    }
+  } catch (error) {
+    banner.textContent = error.message;
+  } finally {
+    submitting = false;
   }
-  await api("/v1/popup/submit", {
-    method: "POST",
-    body: JSON.stringify({
-      session_id: state.session_id || "",
-      action,
-      note: document.getElementById("note").value.trim(),
-      selected_task_ids: [...selected],
-      accepted_proposals: accepted,
-      rejected_count: Math.max(0, (state.proposals?.length || 0) - accepted.length),
-      close_after: false
-    })
-  });
-  document.getElementById("banner").style.display = "block";
-  document.getElementById("banner").textContent = "已回传给 Agent。";
 }
 document.getElementById("submit").addEventListener("click", () => send("submitted"));
 document.getElementById("cancel").addEventListener("click", () => send("cancelled"));
@@ -277,6 +322,7 @@ export class StandaloneAgentServer {
       message: "",
       quadrant: null,
       task_ids: [],
+      task_notes: {},
       include_done: false,
       proposals: [],
       always_on_top: true,
@@ -304,6 +350,13 @@ export class StandaloneAgentServer {
 
   recordSubmission(submission) {
     const id = submission.session_id;
+    if (this.currentPopup.session_id === id) {
+      this.currentPopup.waiting = false;
+      if (submission.action === "cancelled" || (submission.action === "submitted" && !submission.errors.length)) {
+        this.currentPopup.proposals = [];
+        if (this.currentPopup.mode === "review") this.currentPopup.mode = "board";
+      }
+    }
     const waiters = this.waiters.get(id);
     if (waiters) {
       this.waiters.delete(id);
@@ -511,8 +564,9 @@ export class StandaloneAgentServer {
         ok: true,
         service: "eisenhower-matrix",
         mode: "standalone",
+        task_planning: true,
+        compact_tasks: true,
         url: this.url,
-        popup_url: this.popupUrl(),
       };
     }
 
@@ -587,6 +641,21 @@ export class StandaloneAgentServer {
     }
 
     if (method === "GET" && pathname === "/v1/tasks") {
+      if (query.sort === "execution") throw new Error("请由 Agent 决定顺序，用 task_ids 在小窗呈现");
+      if (["true", "1", "yes"].includes(query.compact?.trim().toLowerCase())) {
+        const offset = Number(query.offset ?? 0);
+        const limit = Number(query.limit ?? 30);
+        if (!/^\d+$/.test(query.offset ?? "0") || !Number.isSafeInteger(offset) ||
+            !/^\d+$/.test(query.limit ?? "30") || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+          throw new Error("精简查询需要非负整数 offset 和 1–100 的 limit");
+        }
+        const rows = this.db.filterTasks({ ...query, limit: limit + 1 }, offset);
+        const tasks = rows.slice(0, limit).map(({ id, title, description, quadrant, priority, done, due_at, plan }) => ({
+          id, title, quadrant, priority, done, due_at, tags: extractTags(title, description), plan,
+        }));
+        return { count: tasks.length, tasks, next_offset: rows.length > limit ? offset + limit : null };
+      }
+      if (query.offset !== undefined) throw new Error("使用 offset 时请设置 compact=true");
       const tasks = this.db.filterTasks(query);
       return { count: tasks.length, tasks };
     }
@@ -617,30 +686,44 @@ export class StandaloneAgentServer {
       return { ok: true, restored, tasks };
     }
 
-    if (method === "POST" && pathname === "/v1/tasks/batch") {
+    if (method === "POST" && ["/v1/tasks/batch", "/v1/tasks/preview"].includes(pathname)) {
       const body = await readJsonBody(req);
-      return this.db.executeBatchOps(body.ops);
+      return this.db.executeBatchOps(body.ops, pathname === "/v1/tasks/preview");
     }
 
     if (method === "GET" && pathname === "/v1/popup/state") {
       return this.currentPopup;
     }
 
+    if (method === "POST" && pathname === "/v1/popup/preview") {
+      const { accepted_proposals } = await readJsonBody(req);
+      if (!Array.isArray(accepted_proposals)) throw new Error("accepted_proposals 必须是数组");
+      return this.db.executeBatchOps(this.db.proposalOps(accepted_proposals), true);
+    }
+
     if (method === "POST" && pathname === "/v1/popup") {
       const body = await readJsonBody(req);
+      const notes = body.task_notes === undefined ? {} : body.task_notes;
+      if (!notes || Array.isArray(notes) || typeof notes !== "object" || Object.values(notes).some((value) => typeof value !== "string")) {
+        throw new Error("task_notes 需要以任务 ID 为键、纯文本为值的对象");
+      }
       const proposals = Array.isArray(body.proposals)
         ? body.proposals.map((p, idx) => ({
             id: p.id || `p-${idx + 1}`,
             action: p.action || "create",
             task_id: p.task_id ?? null,
             title: p.title ?? "",
-            description: p.description ?? "",
-            quadrant: [1, 2, 3, 4].includes(Number(p.quadrant)) ? Number(p.quadrant) : 2,
+            description: p.description ?? null,
+            quadrant: [1, 2, 3, 4].includes(Number(p.quadrant)) ? Number(p.quadrant) : null,
             priority: p.priority ?? null,
             importance_score: p.importance_score ?? null,
             urgency_score: p.urgency_score ?? null,
-            due_at: p.due_at ?? null,
-            recurrence: p.recurrence ?? null,
+            due_at: p.due_at,
+            recurrence: p.recurrence,
+            ref: p.ref,
+            parent_id: p.parent_id,
+            depends_on_ids: p.depends_on_ids,
+            related_ids: p.related_ids,
             done: p.done ?? null,
             reason: p.reason ?? "",
           }))
@@ -659,6 +742,7 @@ export class StandaloneAgentServer {
               : "四象限 · Agent 迷你窗"),
         message: body.message ?? "",
         quadrant: [1, 2, 3, 4].includes(Number(body.quadrant)) ? Number(body.quadrant) : null,
+        task_notes: notes,
         task_ids: Array.isArray(body.task_ids) ? body.task_ids.map(Number).filter(Number.isFinite) : [],
         include_done: Boolean(body.include_done),
         proposals,
@@ -667,16 +751,16 @@ export class StandaloneAgentServer {
         created_at: Date.now(),
       };
 
-      const popupUrl = this.popupUrl();
+      // The launch URL grants access to the whole Bridge. Keep it out of
+      // ordinary responses, which may be copied into chat or terminal logs.
       const launch = body.no_browser
         ? { launched: false, launcher: null }
-        : launchBrowserPopup(popupUrl, { width: body.width, height: body.height });
+        : launchBrowserPopup(this.popupUrl(), { width: body.width, height: body.height });
 
       if (!body.wait) {
         return {
           session_id: sessionId,
           status: "opened",
-          popup_url: popupUrl,
           window_launched: launch.launched,
           launcher: launch.launcher,
           payload: this.currentPopup,
@@ -692,14 +776,12 @@ export class StandaloneAgentServer {
         return {
           session_id: sessionId,
           status: submission.action,
-          popup_url: popupUrl,
           result: submission,
         };
       }
       return {
         session_id: sessionId,
         status: "timeout",
-        popup_url: popupUrl,
         message: "等待用户交互超时，小窗口仍保持打开；可稍后查询会话结果",
       };
     }
@@ -711,12 +793,13 @@ export class StandaloneAgentServer {
       const action = body.action || "submitted";
 
       if (action !== "cancelled" && Array.isArray(body.accepted_proposals)) {
-        for (const proposal of body.accepted_proposals) {
+        const accepted = body.accepted_proposals;
+        const linked = accepted.some((p) => hasLinks(p) || p.ref != null);
+        for (const group of linked ? [accepted] : accepted.map((p) => [p])) {
           try {
-            const task = this.db.applyProposal(proposal);
-            if (task) appliedTasks.push(task);
+            appliedTasks.push(...this.db.applyProposals(group));
           } catch (err) {
-            errors.push(`${proposal?.title || "提案"}: ${err.message}`);
+            errors.push(err.message);
           }
         }
       }
@@ -739,9 +822,6 @@ export class StandaloneAgentServer {
         submitted_at: Date.now(),
       };
 
-      if (this.currentPopup.session_id === sessionId) {
-        this.currentPopup.waiting = false;
-      }
       this.recordSubmission(submission);
 
       const eventKind =
@@ -767,7 +847,6 @@ export class StandaloneAgentServer {
           errors: [],
           submitted_at: Date.now(),
         };
-        this.currentPopup.waiting = false;
         this.recordSubmission(sub);
         this.pushEvent("popup_cancelled", sub);
       }

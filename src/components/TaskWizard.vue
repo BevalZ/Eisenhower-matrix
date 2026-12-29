@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import TaskLinksEditor from "./TaskLinksEditor.vue";
+import type { TaskLinks } from "../types";
 import { ref, nextTick, reactive, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { useTasks } from "../composables/useTasks";
@@ -61,6 +63,7 @@ const analyzing = ref(false);
 const chatBox = ref<HTMLElement>();
 const custom = ref<CustomOptions>(loadCustomOptions());
 
+const links = ref<TaskLinks>({});
 const form = reactive({
   title: "",
   impact: "unsure" as Impact,
@@ -245,6 +248,7 @@ async function save() {
   const ai = result.value;
   try {
     await createTask({
+      ...links.value,
       title: form.title,
       description: form.note,
       quadrant: manualQuadrant.value,
@@ -418,6 +422,7 @@ function submit() {
           </div>
         </div>
 
+        <TaskLinksEditor v-model="links" />
         <div class="actions">
           <button class="btn btn-ghost" @click="emit('close')">取消</button>
           <button class="btn btn-primary" @click="save">保存任务</button>

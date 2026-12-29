@@ -5,7 +5,8 @@ import {
   selectDailyTriage,
   shouldPromptDailyTriage,
 } from "./triage";
-import type { Task } from "./types";
+import { compareTasks } from "./ordering";
+import type { Quadrant, Task } from "./types";
 
 function makeTask(id: number, overrides: Partial<Task> = {}): Task {
   return {
@@ -70,5 +71,42 @@ describe("daily triage", () => {
     const tomorrow = now + 24 * 3600_000;
     expect(localDayKey(tomorrow)).not.toBe(localDayKey(now));
     expect(shouldPromptDailyTriage(urgentTasks, true, tomorrow, storage)?.totalActionable).toBe(1);
+  });
+
+  it("counts exactly the dialog's actionable IDs without inspecting plans or ranking cards", () => {
+    const tasks = [
+      makeTask(1, { due_at: now - 1 }),
+      makeTask(2, { due_at: now, quadrant: 1 }),
+      makeTask(3, { due_at: now + 48 * 3600_000, quadrant: 4 }),
+      makeTask(4, { due_at: now + 48 * 3600_000 + 1 }),
+      makeTask(5, { due_at: now + 24 * 3600_000, quadrant: 3 }),
+      makeTask(6, { done: true, due_at: now - 1 }),
+      makeTask(7),
+    ];
+    const expected = selectDailyTriage(tasks, now).totalActionable;
+    expect(expected).toBe(3);
+    for (const t of tasks) {
+      Object.defineProperty(t, "plan", { get() { throw new Error("unexpected plan access"); } });
+      Object.defineProperty(t, "priority", { get() { throw new Error("unexpected ranking"); } });
+    }
+    expect(shouldPromptDailyTriage(tasks, true, now, null)?.totalActionable).toBe(expected);
+  });
+
+  it("preserves the same five Q1 tasks as the board with ties and waiting items", () => {
+    const tasks = Array.from({ length: 1500 }, (_, id) => makeTask(id, {
+      quadrant: (id % 4 + 1) as Quadrant,
+      done: id % 11 === 0,
+      priority: (id * 73) % 101,
+      due_at: id % 7 === 0 ? now + 1000 : null,
+      plan: id % 3 === 0 ? {
+        parent_id: null, related_ids: [], depends_on_ids: [], child_ids: [], dependent_ids: [],
+        blocked_by_ids: id % 5 === 0 ? [99] : [],
+      } : null,
+    }));
+    const q1 = tasks.filter((t) => !t.done && t.quadrant === 1).sort(compareTasks).slice(0, 5);
+    for (const rows of [tasks, [...tasks].reverse(), [...tasks].sort(compareTasks)]) {
+      const result = selectDailyTriage(rows, now);
+      expect(result.q1Focus).toEqual(q1);
+    }
   });
 });

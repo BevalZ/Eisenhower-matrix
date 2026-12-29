@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   applyAiConfigPatch,
   classifyWithDb,
@@ -49,9 +51,46 @@ function tempDbPath() {
   return { dir, dbPath: path.join(dir, "tasks.db") };
 }
 
+test("compact pages cover filtered tasks without descriptions or silent truncation", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const list = (args) => executeTool(client, "eisenhower_list_tasks", args);
+  try {
+    const items = Array.from({ length: 133 }, (_, i) => ({
+      title: "调研 " + i, priority: i % 5, description: "原文".repeat(100) + (i % 2 ? " #支付" : " #其他"),
+    }));
+    await executeTool(client, "eisenhower_create_tasks", { tasks: items });
+    await executeTool(client, "eisenhower_update_task", { id: 6, done: true });
+    const page = await list({ compact: true });
+    assert.equal(page.count, 30);
+    assert.equal(page.next_offset, 30);
+    assert.ok(page.tasks.every((t) => !("description" in t) && !t.done));
+    for (const filters of [{}, { q: "支付" }, { tag: "支付" }, { blocked: false }, { done: true }]) {
+      const all = await list(filters);
+      const seen = [];
+      let offset = 0;
+      do {
+        const batch = await list({ ...filters, compact: true, limit: 11, offset });
+        assert.ok(batch.count <= 11);
+        assert.ok(batch.next_offset === null || batch.next_offset === offset + 11);
+        seen.push(...batch.tasks.map(t => t.id));
+        offset = batch.next_offset;
+      } while (offset !== null);
+      assert.deepEqual(seen, all.tasks.map(t => t.id));
+    }
+    assert.deepEqual(await list({ compact: true, offset: 500 }), { count: 0, tasks: [], next_offset: null });
+    for (const bad of [{ offset: -1 }, { offset: 0.5 }, { limit: 0 }, { limit: 101 }]) {
+      await assert.rejects(list({ compact: true, ...bad }), /offset/);
+    }
+    await assert.rejects(list({ offset: 1 }), /compact/);
+    await assert.rejects(list({ ids: [] }), /ids/);
+  } finally {
+    await client.close();
+  }
+});
+
 test("StandaloneAgentServer enforces Bearer auth, serves popup HTML, and supports full CRUD", async () => {
   const { dir, dbPath } = tempDbPath();
-  const server = new StandaloneAgentServer({ dbPath, port: 0, token: "test-token-123" });
+  const server = new StandaloneAgentServer({ dbPath, port: 0 });
   const { url, token } = await server.start();
 
   try {
@@ -60,7 +99,7 @@ test("StandaloneAgentServer enforces Bearer auth, serves popup HTML, and support
     assert.equal(unauth.status, 401);
 
     // Static popup page is served.
-    const page = await fetch(`${url}/?mode=agent-popup&token=${token}`);
+    const page = await fetch(`${url}/?mode=agent-popup`);
     assert.equal(page.status, 200);
     const html = await page.text();
     assert.match(html, /<!doctype html>/i);
@@ -106,6 +145,83 @@ test("StandaloneAgentServer enforces Bearer auth, serves popup HTML, and support
   } finally {
     await server.stop();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("serve keeps its startup credentials, while health and popup responses omit them", async () => {
+  const child = spawn(process.execPath, [
+    path.join(__dirname, "cli.mjs"), "serve", "--port", "0", "--db", ":memory:",
+  ], { stdio: ["ignore", "pipe", "pipe"], timeout: 15_000 });
+  const closed = once(child, "close");
+  try {
+    let startup = "";
+    for await (const chunk of child.stdout) {
+      startup += chunk;
+      if (startup.trimEnd().endsWith("}")) break;
+    }
+    const info = JSON.parse(startup);
+    assert.equal(info.mode, "standalone");
+    assert.ok(info.token && info.popup_url);
+    const link = new URL(info.popup_url);
+    assert.ok(link.origin === info.url && link.searchParams.get("token") === info.token);
+    assert.equal(link.searchParams.get("mode"), "agent-popup");
+    async function request(route, input) {
+      const response = await fetch(info.url + route, {
+        method: input ? "POST" : "GET",
+        headers: { Authorization: `Bearer ${info.token}`, "Content-Type": "application/json" },
+        body: input ? JSON.stringify(input) : undefined,
+      });
+      assert.equal(response.status, 200);
+      const text = await response.text();
+      assert.ok(!text.includes(info.token));
+      const result = JSON.parse(text);
+      assert.ok(!("popup_url" in result) && !("token" in result));
+      return result;
+    }
+    assert.equal((await request("/v1/health")).ok, true);
+    assert.equal((await request("/v1/popup", { no_browser: true })).status, "opened");
+    const timeout = await request("/v1/popup", { no_browser: true, wait: true, timeout_ms: 1000 });
+    assert.equal(timeout.status, "timeout");
+  } finally {
+    child.kill();
+    await closed;
+  }
+});
+
+test("MCP discards connection details from older popup responses and preserves the payload", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  try {
+    const ep = await client.ensureConnected();
+    const server = client.standalone;
+    const dispatch = server.dispatch.bind(server);
+    server.dispatch = async (...args) => ({
+      ...await dispatch(...args), popup_url: server.popupUrl(), token: ep.token,
+    });
+    for (const name of ["eisenhower_open_popup", "eisenhower_propose_changes"]) {
+      const rpc = await handleRpcMessage(client, {
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name, arguments: {
+          no_browser: true, wait: false, title: "确认", proposals: [{ action: "create", title: "验证" }],
+        } },
+      });
+      assert.ok(!JSON.stringify(rpc).includes(ep.token));
+      const data = JSON.parse(rpc.result.content[0].text);
+      assert.equal(data.status, "opened");
+      assert.equal(data.payload.title, "确认");
+      assert.equal(data.payload.proposals[0].title, "验证");
+    }
+    server.dispatch = async () => { throw new Error(server.popupUrl()); };
+    await assert.rejects(
+      executeTool(client, "eisenhower_open_popup", { no_browser: true }),
+      err => err.isHttpError && err.message === `HTTP ${err.status}`,
+    );
+    server.handleRequest = (_req, res) => res.end(server.popupUrl());
+    await assert.rejects(
+      executeTool(client, "eisenhower_open_popup", { no_browser: true }),
+      err => err.message.includes("JSON 无效") && !err.message.includes(ep.token),
+    );
+  } finally {
+    await client.close();
   }
 });
 
@@ -178,6 +294,7 @@ test("MCP propose_changes + popup wait=true delivers user confirmation back to A
     // Agent's blocking MCP tool call resolves immediately with the user's result!
     const agentAnswer = await proposalPromise;
     assert.equal(agentAnswer.status, "submitted");
+    assert.ok(!JSON.stringify(agentAnswer).includes(ep.token));
     assert.equal(agentAnswer.result.applied_tasks.length, 1);
     assert.equal(agentAnswer.result.applied_tasks[0].quadrant, 2);
     assert.equal(agentAnswer.result.rejected_count, 1);
@@ -272,6 +389,29 @@ test("MCP stdio server speaks valid JSON-RPC 2.0 end-to-end", async () => {
     });
     const ctx = JSON.parse(ctxRes.result.contents[0].text);
     assert.equal(ctx.stats.total, 1);
+    const index = await rpc({
+      jsonrpc: "2.0", id: 5, method: "tools/call",
+      params: { name: "eisenhower_list_tasks", arguments: { compact: true } },
+    });
+    assert.ok(!index.result.content[0].text.includes("\n"));
+    const page = JSON.parse(index.result.content[0].text);
+    assert.equal(page.next_offset, null);
+    assert.ok(!("description" in page.tasks[0]));
+    const taskId = page.tasks[0].id;
+    const window = await rpc({
+      jsonrpc: "2.0", id: 6, method: "tools/call",
+      params: { name: "eisenhower_open_popup", arguments: {
+        no_browser: true, mode: "focus", task_ids: [taskId], task_notes: { [taskId]: "核实发布依据" },
+      } },
+    });
+    const shown = JSON.parse(window.result.content[0].text).payload;
+    assert.equal(shown.task_notes[taskId], "核实发布依据");
+    assert.deepEqual(shown.task_ids, [taskId]);
+    const detail = await rpc({
+      jsonrpc: "2.0", id: 7, method: "tools/call",
+      params: { name: "eisenhower_list_tasks", arguments: { ids: [taskId] } },
+    });
+    assert.deepEqual(JSON.parse(detail.result.content[0].text).tasks, createdBody.created);
   } finally {
     child.stdin.end();
     await new Promise((r) => child.once("exit", r));
@@ -284,7 +424,15 @@ test("handleRpcMessage handles prompts/list and prompts/get", async () => {
   const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
   try {
     const list = await handleRpcMessage(client, { jsonrpc: "2.0", id: 10, method: "prompts/list" });
-    assert.equal(list.result.prompts.length, 5);
+    assert.equal(list.result.prompts.length, 6);
+    assert.ok(list.result.prompts.some(p => p.name === "research-tasks"));
+    const research = (topic) => handleRpcMessage(client, {
+      jsonrpc: "2.0", id: 12, method: "prompts/get",
+      params: { name: "research-tasks", arguments: { topic } },
+    });
+    const body = (await research("支付上线")).result.messages[0].content.text;
+    assert.match(body, /支付上线.*compact=true.*next_offset.*task_notes.*不修改任务/);
+    assert.equal((await research(" ")).error.code, -32602);
     const prompt = await handleRpcMessage(client, {
       jsonrpc: "2.0",
       id: 11,
@@ -548,6 +696,8 @@ test("dynamic decision model configuration via MCP supports port, custom protoco
   );
 
   const { dir, dbPath } = tempDbPath();
+  const configuredValue = randomUUID();
+  const anthropicValue = randomUUID();
   const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
   try {
     // 1. Fresh DB has no built-in JevAI key and defaults to non-hardcoded OpenAI-compatible mode.
@@ -562,7 +712,7 @@ test("dynamic decision model configuration via MCP supports port, custom protoco
       port: 11434,
       model: "qwen3:8b",
       capabilities: "偏向研发架构与线上稳定性，行政杂务优先放到 Q3/Q4",
-      api_key: "sk-local-secret-should-not-echo",
+      api_key: configuredValue,
     });
     assert.equal(configured.ok, true);
     assert.equal(configured.config.provider, "openai");
@@ -570,7 +720,7 @@ test("dynamic decision model configuration via MCP supports port, custom protoco
     assert.equal(configured.config.model, "qwen3:8b");
     assert.match(configured.config.capabilities, /线上稳定性/);
     assert.equal(configured.config.api_key_configured, true);
-    assert.equal(JSON.stringify(configured).includes("sk-local-secret-should-not-echo"), false);
+    assert.equal(JSON.stringify(configured).includes(configuredValue), false);
 
     // 3. Switch to Anthropic protocol via model name inference + custom endpoint.
     const anthropicRes = await executeTool(client, "eisenhower_configure_ai_model", {
@@ -616,12 +766,12 @@ test("dynamic decision model configuration via MCP supports port, custom protoco
         provider: "anthropic",
         base_url: "http://127.0.0.1:9000",
         model: "claude-sonnet-5-5",
-        api_key: "sk-ant-test",
+        api_key: anthropicValue,
       });
       const r2 = await classifyWithDb(db, "季度架构演进规划", {
         fetchImpl: async (url, init) => {
           assert.equal(url, "http://127.0.0.1:9000/v1/messages");
-          assert.equal(init.headers["x-api-key"], "sk-ant-test");
+          assert.equal(init.headers["x-api-key"], anthropicValue);
           return {
             ok: true,
             status: 200,
@@ -671,6 +821,10 @@ test("re-binding and upgradeInstallation never overwrite existing MCP env keys o
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "eisenhower-preserve-keys-"));
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "eisenhower-preserve-work-"));
   const dbPath = path.join(workDir, "tasks.db");
+  const openaiValue = randomUUID();
+  const anthropicValue = randomUUID();
+  const bridgeValue = randomUUID();
+  const savedValue = randomUUID();
 
   try {
     // 1. Pre-populate ~/.claude.json with custom API keys, tokens, custom fields, and prior EISENHOWER_APP_BIN.
@@ -684,9 +838,9 @@ test("re-binding and upgradeInstallation never overwrite existing MCP env keys o
             args: ["/old/mcp-server.mjs"],
             timeout: 60000,
             env: {
-              OPENAI_API_KEY: "sk-user-openai-key",
-              ANTHROPIC_API_KEY: "sk-user-anthropic-key",
-              EISENHOWER_AGENT_TOKEN: "tok-keep-123",
+              OPENAI_API_KEY: openaiValue,
+              ANTHROPIC_API_KEY: anthropicValue,
+              EISENHOWER_AGENT_TOKEN: bridgeValue,
               EISENHOWER_APP_BIN: "/custom/bin/eisenhower-matrix",
             },
           },
@@ -699,9 +853,9 @@ test("re-binding and upgradeInstallation never overwrite existing MCP env keys o
     bindAgentTargets("claude-code-mcp", { homeDir, platform: "linux" });
     let cfg = JSON.parse(fs.readFileSync(claudeJson, "utf8"));
     assert.equal(cfg.mcpServers["eisenhower-matrix"].timeout, 60000);
-    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.OPENAI_API_KEY, "sk-user-openai-key");
-    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.ANTHROPIC_API_KEY, "sk-user-anthropic-key");
-    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_AGENT_TOKEN, "tok-keep-123");
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.OPENAI_API_KEY, openaiValue);
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.ANTHROPIC_API_KEY, anthropicValue);
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_AGENT_TOKEN, bridgeValue);
     assert.equal(
       cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_APP_BIN,
       "/custom/bin/eisenhower-matrix",
@@ -719,7 +873,7 @@ test("re-binding and upgradeInstallation never overwrite existing MCP env keys o
     });
     assert.equal(upgradeSkipApp.bindings.status, "synced");
     cfg = JSON.parse(fs.readFileSync(claudeJson, "utf8"));
-    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.OPENAI_API_KEY, "sk-user-openai-key");
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.OPENAI_API_KEY, openaiValue);
     assert.equal(
       cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_APP_BIN,
       "/custom/bin/eisenhower-matrix",
@@ -766,9 +920,9 @@ test("re-binding and upgradeInstallation never overwrite existing MCP env keys o
     });
     assert.equal(upgradeWithApp.app.status, "installed");
     cfg = JSON.parse(fs.readFileSync(claudeJson, "utf8"));
-    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.OPENAI_API_KEY, "sk-user-openai-key");
-    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.ANTHROPIC_API_KEY, "sk-user-anthropic-key");
-    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_AGENT_TOKEN, "tok-keep-123");
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.OPENAI_API_KEY, openaiValue);
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.ANTHROPIC_API_KEY, anthropicValue);
+    assert.equal(cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_AGENT_TOKEN, bridgeValue);
     assert.equal(
       cfg.mcpServers["eisenhower-matrix"].env.EISENHOWER_APP_BIN,
       upgradeWithApp.installed_bin,
@@ -781,14 +935,14 @@ test("re-binding and upgradeInstallation never overwrite existing MCP env keys o
         provider: "openai",
         port: 11434,
         model: "qwen3:8b",
-        api_key: "sk-db-saved-key",
+        api_key: savedValue,
       });
       applyAiConfigPatch(db, {
         model: "qwen3:14b",
         api_key: "",
       });
       const row = db.conn.prepare("SELECT value FROM settings WHERE key = ?").get("openai_api_key");
-      assert.equal(row?.value, "sk-db-saved-key");
+      assert.equal(row?.value, savedValue);
       assert.equal(readAiConfig(db).openai_key_configured, true);
     } finally {
       db.close();
@@ -909,6 +1063,11 @@ test("Agent task queries default to pending tasks and only return completed task
 test("resolveApiKey cascades SQLite -> env -> OS keyring and surfaces clear guidance when keyring is unreadable", async () => {
   const { dir, dbPath } = tempDbPath();
   const db = new AgentTaskDb(dbPath);
+  const keyringValue = randomUUID();
+  const envValue = randomUUID();
+  const databaseValue = randomUUID();
+  const headerValue = randomUUID();
+  const fallbackValue = randomUUID();
   try {
     // 1. OS keyring fallback when desktop migrated key (<slot>_set = 1, plaintext cleared).
     db.conn.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('anthropic_api_key_set', '1')").run();
@@ -917,25 +1076,25 @@ test("resolveApiKey cascades SQLite -> env -> OS keyring and surfaces clear guid
       keyringLookup: (service, account) => {
         assert.equal(service, "com.eisenhower.app");
         assert.equal(account, "anthropic_api_key");
-        return "sk-ant-from-keyring";
+        return keyringValue;
       },
     });
-    assert.equal(fromKeyring, "sk-ant-from-keyring");
+    assert.equal(fromKeyring, keyringValue);
 
     // 2. Environment variable takes precedence over keyring.
     const fromEnv = resolveApiKey(db, "anthropic", {
-      env: { ANTHROPIC_API_KEY: "sk-ant-from-env" },
-      keyringLookup: () => "sk-ant-from-keyring",
+      env: { ANTHROPIC_API_KEY: envValue },
+      keyringLookup: () => keyringValue,
     });
-    assert.equal(fromEnv, "sk-ant-from-env");
+    assert.equal(fromEnv, envValue);
 
     // 3. SQLite plaintext takes highest precedence.
-    db.conn.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('anthropic_api_key', 'sk-ant-from-db')").run();
+    db.setSettingsBatch([["anthropic_api_key", databaseValue]]);
     const fromDb = resolveApiKey(db, "anthropic", {
-      env: { ANTHROPIC_API_KEY: "sk-ant-from-env" },
-      keyringLookup: () => "sk-ant-from-keyring",
+      env: { ANTHROPIC_API_KEY: envValue },
+      keyringLookup: () => keyringValue,
     });
-    assert.equal(fromDb, "sk-ant-from-db");
+    assert.equal(fromDb, databaseValue);
 
     // 4. classifyWithDb uses keyring key when SQLite plaintext is absent.
     db.conn.prepare("DELETE FROM settings WHERE key = 'anthropic_api_key'").run();
@@ -946,7 +1105,7 @@ test("resolveApiKey cascades SQLite -> env -> OS keyring and surfaces clear guid
     let sentHeaderKey = "";
     const okRes = await classifyWithDb(db, "紧急安全修复", {
       env: {},
-      keyringLookup: () => "sk-ant-keyring-secret",
+      keyringLookup: () => headerValue,
       fetchImpl: async (_url, init) => {
         sentHeaderKey = init.headers["x-api-key"];
         return {
@@ -958,7 +1117,7 @@ test("resolveApiKey cascades SQLite -> env -> OS keyring and surfaces clear guid
         };
       },
     });
-    assert.equal(sentHeaderKey, "sk-ant-keyring-secret");
+    assert.equal(sentHeaderKey, headerValue);
     assert.equal(okRes.quadrant, 1);
 
     // 5. Clear Chinese guidance when keyring cannot be read in standalone mode.
@@ -973,11 +1132,11 @@ test("resolveApiKey cascades SQLite -> env -> OS keyring and surfaces clear guid
 
     // 6. JevAI env fallback supports JEVAI_API_KEY and EISENHOWER_API_KEY.
     assert.equal(
-      resolveApiKey(db, "jevai", { env: { EISENHOWER_API_KEY: "jev-fallback" }, keyringLookup: () => null }),
-      "jev-fallback",
+      resolveApiKey(db, "jevai", { env: { EISENHOWER_API_KEY: fallbackValue }, keyringLookup: () => null }),
+      fallbackValue,
     );
     assert.equal(
-      readAiConfig(db, { env: { OPENAI_API_KEY: "sk-env-openai" } }).openai_key_configured,
+      readAiConfig(db, { env: { OPENAI_API_KEY: randomUUID() } }).openai_key_configured,
       true,
     );
   } finally {
@@ -1054,6 +1213,25 @@ test("MCP initialize reports dynamic version matching package.json", async () =>
     await client.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("bundled MCP and update checks use the desktop version without a source checkout", async (t) => {
+  const { dir } = tempDbPath();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const installed = path.join(dir, "agent");
+  fs.mkdirSync(installed);
+  for (const file of fs.readdirSync(__dirname)) {
+    if ((file.endsWith(".mjs") && !file.endsWith(".test.mjs")) || file === "task-edges.sql") {
+      fs.copyFileSync(path.join(__dirname, file), path.join(installed, file));
+    }
+  }
+  const version = getCurrentVersion();
+  fs.writeFileSync(path.join(installed, ".bundle-version"), `${version}-agent-3\n`);
+  const updater = await import(pathToFileURL(path.join(installed, "updater.mjs")));
+  const mcp = await import(pathToFileURL(path.join(installed, "mcp-server.mjs")));
+  const init = await mcp.handleRpcMessage(null, { jsonrpc: "2.0", id: 1, method: "initialize" });
+  assert.equal(updater.getCurrentVersion(), version);
+  assert.equal(init.result.serverInfo.version, version);
 });
 
 test("downloadPlatformPackage verifies SHA256SUMS.txt, rejects tampering, and scripts/release.mjs syncs 4 version files", async () => {
@@ -1900,7 +2078,7 @@ test("EisenhowerBridgeClient skips redundant /v1/health probes and auto-reconnec
       if (u.pathname === "/v1/health") {
         healthHits++;
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, mode: "remote", label }));
+        res.end(JSON.stringify({ ok: true, mode: "remote", label, task_planning: label === "second" }));
         return;
       }
       dataHits++;
@@ -1935,7 +2113,7 @@ test("EisenhowerBridgeClient skips redundant /v1/health probes and auto-reconnec
 
   try {
     process.env.EISENHOWER_BRIDGE_URL = url1;
-    process.env.EISENHOWER_AGENT_TOKEN = "test-token";
+    process.env.EISENHOWER_AGENT_TOKEN = randomUUID();
 
     // First call probes /v1/health once; subsequent calls reuse cached endpoint without extra health probes.
     const r1 = await client.call("/v1/stats");
@@ -1944,6 +2122,16 @@ test("EisenhowerBridgeClient skips redundant /v1/health probes and auto-reconnec
     assert.equal(r1.server, "first");
     assert.equal(r2.server, "first");
     assert.equal(r3.server, "first");
+    // An older app must never acknowledge writes without saving their links.
+    await assert.rejects(executeTool(client, "eisenhower_create_tasks", {
+      tasks: [{ title: "验证", parent_id: 1 }],
+    }), /不支持任务关系/);
+    await assert.rejects(executeTool(client, "eisenhower_update_task", {
+      id: 2, related_ids: [],
+    }), /不支持任务关系/);
+    await assert.rejects(executeTool(client, "eisenhower_list_tasks", { blocked: false }), /不支持任务关系/);
+    await assert.rejects(executeTool(client, "eisenhower_list_tasks", { compact: true }), /不支持精简分页/);
+    await assert.rejects(executeTool(client, "eisenhower_open_popup", { task_notes: { 1: "注意" } }), /不支持精简分页/);
     assert.equal(srv1.getHealthHits(), 1);
     assert.equal(srv1.getDataHits(), 3);
 
@@ -1956,6 +2144,9 @@ test("EisenhowerBridgeClient skips redundant /v1/health probes and auto-reconnec
     assert.equal(r4.server, "second");
     assert.equal(srv2.getHealthHits(), 1);
     assert.equal(srv2.getDataHits(), 1);
+    const planned = await executeTool(client, "eisenhower_list_tasks", { blocked: false });
+    assert.equal(planned.server, "second");
+    assert.equal(srv2.getDataHits(), 2);
   } finally {
     await client.close();
     await srv1.stop().catch(() => {});
@@ -1983,30 +2174,33 @@ test("resolveApiKey caches keyring lookups with TTL, honors clearKeyringCache/ap
 
     // 1. Explicitly injected options.keyringLookup skips cache by default and runs on every call.
     let injectedCalls = 0;
-    const injected = () => `sk-injected-${++injectedCalls}`;
-    assert.equal(resolveApiKey(db, "anthropic", { env: {}, keyringLookup: injected }), "sk-injected-1");
-    assert.equal(resolveApiKey(db, "anthropic", { env: {}, keyringLookup: injected }), "sk-injected-2");
+    const injectedValues = [randomUUID(), randomUUID()];
+    const injected = () => injectedValues[injectedCalls++];
+    assert.equal(resolveApiKey(db, "anthropic", { env: {}, keyringLookup: injected }), injectedValues[0]);
+    assert.equal(resolveApiKey(db, "anthropic", { env: {}, keyringLookup: injected }), injectedValues[1]);
     assert.equal(injectedCalls, 2);
 
     // 2. Cached lookup hits memory cache on repeated calls, and clearKeyringCache(slot) invalidates only that slot.
     let anthCalls = 0;
     let openaiCalls = 0;
-    const anthLoader = () => `sk-ant-cached-${++anthCalls}`;
-    const openaiLoader = () => `sk-oai-cached-${++openaiCalls}`;
+    const anthValues = [randomUUID(), randomUUID(), randomUUID()];
+    const anthLoader = () => anthValues[anthCalls++];
+    const openaiValue = randomUUID();
+    const openaiLoader = () => { openaiCalls++; return openaiValue; };
 
     assert.equal(
       resolveApiKey(db, "anthropic", { env: {}, keyringLookup: anthLoader, useKeyringCache: true }),
-      "sk-ant-cached-1",
+      anthValues[0],
     );
     assert.equal(
       resolveApiKey(db, "anthropic", { env: {}, keyringLookup: anthLoader, useKeyringCache: true }),
-      "sk-ant-cached-1",
+      anthValues[0],
     );
     assert.equal(anthCalls, 1);
 
     assert.equal(
       resolveApiKey(db, "openai", { env: {}, keyringLookup: openaiLoader, useKeyringCache: true }),
-      "sk-oai-cached-1",
+      openaiValue,
     );
     assert.equal(openaiCalls, 1);
 
@@ -2018,7 +2212,7 @@ test("resolveApiKey caches keyring lookups with TTL, honors clearKeyringCache/ap
         useKeyringCache: true,
         bypassKeyringCache: true,
       }),
-      "sk-ant-cached-2",
+      anthValues[1],
     );
     assert.equal(anthCalls, 2);
 
@@ -2026,12 +2220,12 @@ test("resolveApiKey caches keyring lookups with TTL, honors clearKeyringCache/ap
     clearKeyringCache("anthropic_api_key");
     assert.equal(
       resolveApiKey(db, "anthropic", { env: {}, keyringLookup: anthLoader, useKeyringCache: true }),
-      "sk-ant-cached-3",
+      anthValues[2],
     );
     assert.equal(anthCalls, 3);
     assert.equal(
       resolveApiKey(db, "openai", { env: {}, keyringLookup: openaiLoader, useKeyringCache: true }),
-      "sk-oai-cached-1",
+      openaiValue,
     );
     assert.equal(openaiCalls, 1);
 
@@ -2084,7 +2278,7 @@ test("StandaloneAgentServer caches static files with stat revalidation and uses 
   fs.writeFileSync(indexHtml, "<!doctype html><html><body>v1</body></html>", "utf8");
   fs.writeFileSync(assetJs, "console.log('v1');", "utf8");
 
-  const server = new StandaloneAgentServer({ dbPath, port: 0, token: "static-test-token", distDir });
+  const server = new StandaloneAgentServer({ dbPath, port: 0, distDir });
   const { url, token } = await server.start();
 
   try {
@@ -2148,7 +2342,7 @@ test("StandaloneAgentServer caches static files with stat revalidation and uses 
 
 test("Daily Triage endpoint (/v1/triage) and CLI triage / --recurrence flags work end-to-end", async () => {
   const { dir, dbPath } = tempDbPath();
-  const server = new StandaloneAgentServer({ dbPath, port: 0, token: "triage-tok" });
+  const server = new StandaloneAgentServer({ dbPath, port: 0 });
   const { url, token } = await server.start();
   try {
     const now = Date.now();
@@ -2183,5 +2377,276 @@ test("Daily Triage endpoint (/v1/triage) and CLI triage / --recurrence flags wor
   } finally {
     await server.stop();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const linkedFixture = JSON.parse(fs.readFileSync(new URL("./fixtures/linked-tasks.json", import.meta.url), "utf8"));
+const taskIds = (items) => items.map((t) => t.id);
+
+test("MCP reads direct links across pages without inventing scores, deadlines or recommendations", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  const tool = (name, args = {}) => executeTool(client, "eisenhower_" + name, args);
+  try {
+    const { created } = await tool("create_tasks", { tasks: linkedFixture.tasks });
+    assert.deepEqual(created[0].plan, linkedFixture.first_plan);
+    assert.deepEqual(created[1].plan.dependent_ids, [3]);
+    assert.deepEqual(created[2].plan.depends_on_ids, [2]);
+    assert.equal(created[1].priority, 12);
+    assert.equal(created[1].due_at, null);
+    assert.ok(!("effective_priority" in created[1].plan));
+    assert.deepEqual(taskIds((await tool("list_tasks")).tasks), linkedFixture.priority_order);
+    assert.deepEqual(taskIds((await tool("list_tasks", { blocked: false })).tasks), linkedFixture.ready);
+    assert.deepEqual(taskIds((await tool("list_tasks", { blocked: true, parent_id: 1, limit: 1 })).tasks), [4]);
+    const first = await tool("list_tasks", { compact: true, blocked: false, limit: 1 });
+    assert.equal(first.next_offset, 1);
+    assert.deepEqual(taskIds(first.tasks), [5]);
+    const second = await tool("list_tasks", { compact: true, blocked: false, limit: 1, offset: first.next_offset });
+    assert.equal(second.next_offset, null);
+    assert.deepEqual(second.tasks[0], {
+      id: 2, title: "构建", quadrant: 4, priority: 12, due_at: null,
+      done: false, tags: ["流水线"], plan: created[1].plan,
+    });
+    assert.deepEqual((await tool("list_tasks", { ids: [2, 2, 404] })).tasks, [created[1]]);
+    await assert.rejects(tool("list_tasks", { sort: "execution" }), /Agent/);
+    assert.ok(!("next_actions" in await tool("get_context", { max_per_quadrant: 1 })));
+    const triage = await tool("get_triage");
+    assert.ok(!("next_actions" in triage));
+    assert.deepEqual(taskIds(triage.q1_focus), [1, 4]);
+    assert.deepEqual(taskIds(triage.overdue), [1]);
+    assert.deepEqual(taskIds((await tool("get_digest")).focus_top), [1, 4]);
+    await tool("update_task", { id: 1, priority: 97, due_at: 2000 });
+    const build = (await tool("list_tasks", { quadrant: 4 })).tasks[0];
+    assert.equal(build.priority, 12);
+    assert.equal(build.due_at, null);
+    await tool("update_task", { id: 2, done: true });
+    assert.deepEqual(taskIds((await tool("list_tasks", { blocked: false })).tasks), [5, 3]);
+    await tool("batch_mutate", { ops: [{ action: "complete", id: 3 }, { action: "complete", id: 4 }] });
+    assert.deepEqual(taskIds((await tool("list_tasks", { blocked: false })).tasks), [1, 5]);
+    await tool("update_task", { id: 3, done: false });
+    assert.deepEqual((await client.call("/v1/tasks/1")).task.plan.blocked_by_ids, [3]);
+    assert.deepEqual((await tool("list_tasks", { done: true, blocked: false })).tasks, []);
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("links are durable, symmetric, removable and atomic even for mixed graph cycles", () => {
+  const { dir, dbPath } = tempDbPath();
+  let db = new AgentTaskDb(dbPath);
+  try {
+    db.createTasksBatch(linkedFixture.tasks);
+    db.close();
+    db = new AgentTaskDb(dbPath);
+    assert.deepEqual(db.getTask(1).plan, linkedFixture.first_plan);
+    for (const patch of [
+      { parent_id: 1 }, { depends_on_ids: [1] }, { related_ids: [1] },
+      { parent_id: 4 }, { related_ids: [12345] }, { depends_on_ids: null },
+      { parent_id: "@missing" }, { depends_on_ids: ["2"] },
+    ]) {
+      assert.throws(() => db.patchTask(1, { ...patch, done: true, title: "应回滚" }));
+    }
+    assert.equal(db.getTask(1).title, "版本交付");
+    assert.equal(db.getTask(1).done, false);
+    assert.throws(() => db.executeBatchOps([
+      { action: "create", title: "回滚", ref: "temp" },
+      { action: "update", id: 5, parent_id: "@temp" },
+      { action: "update", id: 2, depends_on_ids: [1], quadrant: 2 },
+    ]), /循环/);
+    assert.equal(db.getTasks().length, 5);
+    assert.equal(db.getTaskEvents(2).length, 0);
+    assert.throws(() => db.createTasksBatch([{ title: "A", ref: "x" }, { title: "B", ref: "x" }]));
+    assert.throws(() => db.createTask({ title: "无效", ref: "x", parent_id: "@x" }));
+    assert.throws(() => db.createTask({ title: "无效", parent_id: 404 }));
+    assert.equal(db.getTasks().length, 5);
+    db.patchTask(1, { related_ids: [] });
+    assert.equal(db.getTask(5).plan, null);
+    db.patchTask(1, { related_ids: [5, 5] });
+    assert.deepEqual(db.getTask(5).plan.related_ids, [1]);
+    db.deleteTask(3);
+    assert.deepEqual(db.getTask(4).plan.blocked_by_ids, []);
+    assert.deepEqual(db.filterTasks({ deleted_only: true, blocked: false }), []);
+    assert.deepEqual(taskIds(db.filterTasks({ ids: [3,4], include_deleted: true, blocked: false })), [4]);
+    assert.throws(() => db.executeBatchOps([{ action: "restore", id: 3, related_ids: [4] }]));
+    assert.throws(() => db.executeBatchOps([{ action: "delete", id: 4, parent_id: null }]));
+    assert.throws(() => db.executeBatchOps([{ action: "update", id: 4, ref: "invalid" }]));
+    assert.deepEqual(db.getTask(1).plan.child_ids, [4]);
+    assert.throws(() => db.patchTask(4, { depends_on_ids: [3] }), /删除/);
+    assert.throws(() => db.patchTask(2, { depends_on_ids: [1] }), /循环/);
+    db.restoreTasks([3]);
+    assert.deepEqual(db.getTask(1).plan, linkedFixture.first_plan);
+    db.patchTask(3, { parent_id: null, depends_on_ids: [] });
+    assert.deepEqual(db.getTask(1).plan.child_ids, [4]);
+    assert.equal(db.getTask(2).plan, null);
+    assert.deepEqual(db.getTask(3).plan.dependent_ids, [4]);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("review keeps sparse updates, resolves selected refs, rolls back orphaned proposals and advertises MCP schemas", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  try {
+    const rpc = (method) => handleRpcMessage(client, { jsonrpc: "2.0", id: 1, method });
+    const tools = (await rpc("tools/list")).result.tools;
+    for (const name of ["create_tasks", "batch_mutate", "update_task", "propose_changes"]) {
+      const tool = tools.find((t) => t.name === "eisenhower_" + name);
+      const input = tool.inputSchema.properties;
+      const props = (input.tasks || input.ops || input.proposals)?.items.properties ?? input;
+      assert.ok(props.priority && props.depends_on_ids && props.parent_id && props.related_ids);
+      assert.match(tool.description, /先查/);
+    }
+    assert.match((await rpc("initialize")).result.instructions, /优先/);
+    const { task } = await client.call("/v1/tasks", { method: "POST", body: {
+      title: "上线", description: "保留", quadrant: 1, priority: 92.5, due_at: 1000, recurrence: "weekly",
+    } });
+    await executeTool(client, "eisenhower_propose_changes", {
+      no_browser: true, wait: false, proposals: [
+        { action: "create", ref: "report", title: "交付报告", priority: 80 },
+        { action: "create", ref: "qa", title: "验收", parent_id: "@report" },
+        { action: "update", task_id: task.id, depends_on_ids: ["@qa"] },
+      ],
+    });
+    const { proposals } = await client.call("/v1/popup/state");
+    const simulate = (accepted_proposals) => client.call("/v1/popup/preview", {
+      method: "POST", body: { accepted_proposals },
+    });
+    const projection = await simulate(proposals);
+    assert.equal(projection.affected_count, 3);
+    assert.ok(!("next_actions" in projection));
+    assert.equal(projection.changes[2].title, "验收");
+    assert.equal(projection.changes[2].after.state, "ready");
+    assert.equal(projection.changes[0].after.state, "blocked");
+    await assert.rejects(simulate(proposals.slice(1)), /@ref/);
+    assert.deepEqual((await client.call("/v1/popup/state")).proposals, proposals);
+    assert.deepEqual((await client.call("/v1/tasks")).tasks, [task]);
+    const submit = (accepted_proposals) => client.call("/v1/popup/submit", {
+      method: "POST", body: { action: "submitted", accepted_proposals },
+    });
+    const orphan = await submit(proposals.slice(1));
+    assert.equal(orphan.errors.length, 1);
+    assert.deepEqual(orphan.applied_tasks, []);
+    assert.equal((await client.call("/v1/tasks")).count, 1);
+    const reviewed = await submit(proposals);
+    assert.deepEqual(reviewed.errors, []);
+    assert.deepEqual((await client.call("/v1/popup/state")).proposals, []);
+    const [report, qa, launch] = reviewed.applied_tasks;
+    assert.deepEqual(report.plan.child_ids, [qa.id]);
+    assert.equal(qa.plan.parent_id, report.id);
+    assert.deepEqual(launch.plan.blocked_by_ids, [qa.id]);
+    for (const field of ["title", "description", "quadrant", "priority", "due_at", "recurrence"]) {
+      assert.equal(launch[field], task[field]);
+    }
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preview uses real validation and rolls back links, edits, history, new tasks and recurring instances", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  try {
+    await executeTool(client, "eisenhower_create_tasks", { tasks: linkedFixture.tasks });
+    const before = await client.call("/v1/tasks");
+    const ops = [
+      { action: "update", id: 1, priority: 99, due_at: 2000, quadrant: 2 },
+      { action: "complete", id: 2, recurrence: "daily" },
+      { action: "create", ref: "audit", title: "复核" },
+      { action: "update", id: 4, depends_on_ids: [3, "@audit"] },
+    ];
+    const preview = await executeTool(client, "eisenhower_preview_changes", { ops });
+    assert.equal(preview.preview, true);
+    assert.equal(preview.provisional_ids.length, 2);
+    const qa = preview.changes.find((t) => t.id === 3);
+    assert.equal(qa.before.state, "blocked");
+    assert.equal(qa.after.state, "ready");
+    assert.equal(qa.after.priority, 45);
+    assert.equal((await client.call("/v1/tasks/1/events")).count, 0);
+    await assert.rejects(executeTool(client, "eisenhower_preview_changes", {
+      ops: [{ action: "update", id: 2, depends_on_ids: [1] }],
+    }), /循环.*#1 → #3 → #2 → #1/);
+    await assert.rejects(executeTool(client, "eisenhower_preview_changes", {
+      ops: [{ action: "create", ref: "check", title: "复核", parent_id: 2, depends_on_ids: [2] }],
+    }), /循环.*#2 → @check → #2/);
+    assert.deepEqual(await client.call("/v1/tasks"), before);
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI preview, add, update and list support links and explicit clearing", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const { execFileSync } = await import("node:child_process");
+  const run = (...args) => JSON.parse(execFileSync(process.execPath, [
+    path.join(__dirname, "cli.mjs"), ...args, "--db", dbPath,
+  ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+  try {
+    const parent = run("add", "验收", "--priority", "95").task;
+    const first = run("add", "准备", "--parent", String(parent.id), "--priority", "20").task;
+    const next = run("add", "演示", "--parent", String(parent.id), "--depends-on", String(first.id),
+      "--related", String(parent.id)).task;
+    assert.deepEqual(next.plan.blocked_by_ids, [first.id]);
+    const page = run("list", "--compact", "--parent", String(parent.id), "--limit", "1");
+    assert.deepEqual(taskIds(page.tasks), [next.id]);
+    assert.equal(page.next_offset, 1);
+    assert.deepEqual(taskIds(run("list", "--compact", "--parent", String(parent.id), "--offset", "1").tasks), [first.id]);
+    const shown = run("popup", "--no-browser", "--mode", "focus", "--task-ids", first.id + "," + next.id,
+      "--task-notes", JSON.stringify({ [first.id]: "先确认验收范围" }));
+    assert.ok(!("popup_url" in shown) && !("token" in shown));
+    assert.deepEqual(shown.payload.task_ids, [first.id, next.id]);
+    assert.equal(shown.payload.task_notes[first.id], "先确认验收范围");
+    const preview = run("preview", "--ops", JSON.stringify([{ action: "complete", id: first.id }]));
+    assert.equal(preview.changes.find(t => t.id === next.id).after.state, "ready");
+    assert.deepEqual(taskIds(run("list", "--blocked", "false").tasks), [first.id]);
+    const cleared = run("update", String(next.id), "--parent", "none", "--depends-on", "none", "--related", "none");
+    assert.equal(cleared.task.plan, null);
+    assert.throws(() => run("update", String(next.id), "--parent", "zero"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sibling order depends only on their own priorities", () => {
+  const db = new AgentTaskDb(":memory:");
+  try {
+    db.createTasksBatch([
+      { title: "项目", ref: "p", priority: 98, due_at: 1000 },
+      { title: "稍后", parent_id: "@p", priority: 40 },
+      { title: "优先", parent_id: "@p", priority: 50 },
+    ]);
+    assert.deepEqual(taskIds(db.filterTasks({ parent_id: 1 })), [3, 2]);
+    db.patchTask(2, { priority: 60 });
+    assert.deepEqual(taskIds(db.filterTasks({ parent_id: 1 })), [2, 3]);
+  } finally {
+    db.close();
+  }
+});
+
+test("long chains remain local on read and simulations never advance write cursors", () => {
+  const db = new AgentTaskDb(":memory:");
+  try {
+    const length = 1200;
+    const tasks = Array.from({ length }, (_, i) => ({
+      ref: "t" + i, title: "步骤" + i, priority: 10,
+      depends_on_ids: i ? ["@t" + (i - 1)] : [],
+    }));
+    db.createTasksBatch(tasks);
+    const stamp = db.lastStamp;
+    const changes = db.executeBatchOps([{ action: "update", id: length, priority: 98, due_at: 10 }], true);
+    assert.equal(changes.affected_count, 1);
+    assert.equal(changes.changes.length, 1);
+    assert.equal(changes.changes[0].id, length);
+    assert.deepEqual(changes.changes[0].after.plan.blocked_by_ids, [length - 1]);
+    assert.throws(() => db.executeBatchOps([{ action: "update", id: 1, depends_on_ids: [length] }], true), /循环/);
+    assert.equal(db.lastStamp, stamp);
+    assert.equal(db.getTask(1).priority, 10);
+    assert.equal(db.getTask(1).due_at, null);
+  } finally {
+    db.close();
   }
 });

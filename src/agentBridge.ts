@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { compareTasks } from "./ordering";
 import {
   DEFAULT_PRIORITY,
   QUADRANT_META,
+  quadrantFromScores,
   UNSCORED,
   type AgentPopupPayload,
   type AgentPopupSubmission,
@@ -23,7 +25,7 @@ export interface PopupFilterOptions {
 
 export interface AgentPopupTransport {
   readonly isTauri: boolean;
-  getTasks(): Promise<Task[]>;
+  getTasks(ids?: number[]): Promise<Task[]>;
   getPopupState(): Promise<AgentPopupPayload>;
   createQuickTask(title: string, quadrant: Quadrant, description?: string, dueAt?: number | null): Promise<Task>;
   toggleTaskDone(id: number): Promise<void>;
@@ -55,21 +57,42 @@ const VALID_ACTIONS = new Set<AgentProposalAction>(["create", "update", "complet
 export function normalizeProposal(raw: Partial<AgentProposal>, index: number): AgentProposal {
   const action: AgentProposalAction =
     raw.action && VALID_ACTIONS.has(raw.action) ? raw.action : "create";
-  const quadrant = clampQuadrant(raw.quadrant, 2);
+  const imp = raw.importance_score;
+  const urg = raw.urgency_score;
+  const scored = imp != null && urg != null;
+  const quadrant = clampQuadrant(raw.quadrant, scored ? quadrantFromScores(imp, urg) : 2);
+  const priority = scored ? 15 * Math.min(4, Math.max(0, imp)) + 10 * Math.min(4, Math.max(0, urg)) : DEFAULT_PRIORITY[quadrant];
   return {
     id: raw.id?.trim() || `p-${index + 1}`,
     action,
     task_id: raw.task_id ?? null,
     title: raw.title ?? "",
-    description: raw.description ?? "",
-    quadrant,
-    priority: raw.priority ?? DEFAULT_PRIORITY[quadrant],
+    description: raw.description ?? (action === "create" ? "" : null),
+    quadrant: action === "create" || raw.quadrant != null ? quadrant : null,
+    priority: raw.priority ?? (action === "create" ? priority : null),
+    ref: raw.ref,
+    parent_id: raw.parent_id,
+    depends_on_ids: raw.depends_on_ids,
+    related_ids: raw.related_ids,
     importance_score: raw.importance_score ?? null,
     urgency_score: raw.urgency_score ?? null,
-    due_at: raw.due_at ?? null,
+    due_at: raw.due_at,
+    recurrence: raw.recurrence,
     done: raw.done ?? null,
     reason: raw.reason ?? "",
   };
+}
+
+/** Deselecting a new task must not leave an accepted proposal pointing to it. */
+export function missingProposalRef(accepted: AgentProposal[]): string | null {
+  const created = new Set<string>();
+  for (const p of accepted) {
+    for (const target of [p.parent_id, ...(p.depends_on_ids ?? []), ...(p.related_ids ?? [])]) {
+      if (typeof target === "string" && !created.has(target)) return target;
+    }
+    if (p.action === "create" && p.ref) created.add(`@${p.ref}`);
+  }
+  return null;
 }
 
 export function normalizePopupPayload(raw?: Partial<AgentPopupPayload> | null): AgentPopupPayload {
@@ -81,13 +104,27 @@ export function normalizePopupPayload(raw?: Partial<AgentPopupPayload> | null): 
     title: raw?.title?.trim() || (mode === "review" ? "确认 Agent 提议" : "四象限 · Agent 迷你窗"),
     message: raw?.message ?? "",
     quadrant: raw?.quadrant ? clampQuadrant(raw.quadrant) : null,
-    task_ids: Array.isArray(raw?.task_ids) ? raw.task_ids.filter((id) => typeof id === "number") : [],
+    task_ids: Array.isArray(raw?.task_ids) ? [...new Set(raw.task_ids.filter((id) => Number.isSafeInteger(id) && id > 0))] : [],
+    task_notes: raw?.task_notes ?? {},
     include_done: Boolean(raw?.include_done),
     proposals,
     always_on_top: raw?.always_on_top ?? true,
     waiting: Boolean(raw?.waiting),
     created_at: raw?.created_at ?? 0,
   };
+}
+
+/** Focus is a shortlist. Pick puts the Agent's preselection before the remaining board. */
+export function orderPopupTasks(tasks: Task[], { mode, task_ids }: AgentPopupPayload): Task[] {
+  if (!task_ids.length || (mode !== "focus" && mode !== "pick")) return [...tasks].sort(compareTasks);
+  const remaining = new Map(tasks.map((task) => [task.id, task]));
+  const ordered: Task[] = [];
+  for (const id of task_ids) {
+    const task = remaining.get(id);
+    if (task) ordered.push(task);
+    remaining.delete(id);
+  }
+  return mode === "pick" ? ordered.concat([...remaining.values()].sort(compareTasks)) : ordered;
 }
 
 export function filterPopupTasks(tasks: Task[], options: PopupFilterOptions): Task[] {
@@ -124,9 +161,16 @@ export function formatTasksForAgent(tasks: Task[], note = ""): string {
       const meta = QUADRANT_META[task.quadrant];
       const state = task.done ? "x" : " ";
       const due = task.due_at ? ` · 截止 ${new Date(task.due_at).toLocaleString("zh-CN")}` : "";
+      const plan = task.plan;
+      const relations = plan ? [
+        plan.parent_id && `父任务 #${plan.parent_id}`,
+        ...([["子任务", plan.child_ids], ["前置", plan.depends_on_ids], ["后续", plan.dependent_ids],
+          ["关联", plan.related_ids], ["等待", plan.blocked_by_ids]] as const)
+          .filter(([, ids]) => ids.length).map(([label, ids]) => `${label} #${ids.join("、#")}`),
+      ].filter(Boolean).join(" · ") : "";
       const desc = task.description.trim() ? ` — ${task.description.trim()}` : "";
       lines.push(
-        `- [${state}] #${task.id} [Q${task.quadrant} ${meta.name}] ${task.title}（优先级 ${Math.round(task.priority)}${due}）${desc}`,
+        `- [${state}] #${task.id} [Q${task.quadrant} ${meta.name}] ${task.title}（优先级 ${Math.round(task.priority)}${due}）${relations}${desc}`,
       );
     }
   }
@@ -152,6 +196,11 @@ export function buildMcpConfigSnippet(serverPath = "agent/mcp-server.mjs"): stri
 export function createHttpTransport(baseUrl: string, token: string): AgentPopupTransport {
   const cleanBase = baseUrl.replace(/\/+$/, "");
 
+  // Seed the poller from the actual initial read. A second Agent request
+  // can replace the session before the first scheduled refresh.
+  const sessionKey = (state: AgentPopupPayload) => `${state.session_id}:${state.created_at}:${state.waiting}`;
+  let lastSessionKey = "";
+
   async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -171,13 +220,15 @@ export function createHttpTransport(baseUrl: string, token: string): AgentPopupT
 
   return {
     isTauri: false,
-    async getTasks() {
-      const res = await request<{ tasks: Task[] }>("/v1/tasks?include_done=true");
+    async getTasks(ids) {
+      const filter = ids?.length ? "&ids=" + ids.join(",") : "";
+      const res = await request<{ tasks: Task[] }>("/v1/tasks?include_done=true" + filter);
       return res.tasks ?? [];
     },
     async getPopupState() {
-      const raw = await request<Partial<AgentPopupPayload>>("/v1/popup/state");
-      return normalizePopupPayload(raw);
+      const state = normalizePopupPayload(await request<Partial<AgentPopupPayload>>("/v1/popup/state"));
+      lastSessionKey = sessionKey(state);
+      return state;
     },
     async createQuickTask(title, quadrant, description = "", dueAt = null) {
       const res = await request<{ task: Task }>("/v1/tasks", {
@@ -227,7 +278,6 @@ export function createHttpTransport(baseUrl: string, token: string): AgentPopupT
     subscribe({ onTasksChanged, onPayload }) {
       let stopped = false;
       let timer = 0;
-      let lastSessionKey = "";
       const schedule = (delay = 2500) => {
         if (stopped) return;
         window.clearTimeout(timer);
@@ -243,13 +293,11 @@ export function createHttpTransport(baseUrl: string, token: string): AgentPopupT
           const state = await request<Partial<AgentPopupPayload>>("/v1/popup/state");
           if (stopped) return;
           const normalized = normalizePopupPayload(state);
-          const key = `${normalized.session_id}:${normalized.created_at}:${normalized.waiting}`;
-          if (lastSessionKey && key !== lastSessionKey) {
+          const key = sessionKey(normalized);
+          if (key === lastSessionKey) onTasksChanged();
+          else {
             lastSessionKey = key;
             onPayload(normalized);
-          } else {
-            lastSessionKey = key;
-            onTasksChanged();
           }
         } catch {
           /* bridge restarting */
@@ -277,8 +325,8 @@ export function createHttpTransport(baseUrl: string, token: string): AgentPopupT
 export function createTauriTransport(): AgentPopupTransport {
   return {
     isTauri: true,
-    async getTasks() {
-      return await invoke<Task[]>("get_tasks");
+    async getTasks(ids) {
+      return await invoke<Task[]>("get_tasks", { ids });
     },
     async getPopupState() {
       const raw = await invoke<Partial<AgentPopupPayload>>("get_agent_popup_state");
@@ -309,6 +357,7 @@ export function createTauriTransport(): AgentPopupTransport {
           quadrant,
           priority: task.priority,
           due_at: task.due_at,
+          recurrence: task.recurrence,
         },
       });
     },

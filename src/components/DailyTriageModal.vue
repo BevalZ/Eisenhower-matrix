@@ -180,6 +180,7 @@ async function openAgentTriage() {
             <li v-for="{ task, target } in triage.escalations" :key="task.id" class="row">
               <div class="row-info">
                 <span class="row-title">{{ task.title }}</span>
+                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.join('、#') }}</span>
                 <span class="row-meta">
                   Q{{ task.quadrant }} → Q{{ target }}
                   <span v-if="task.due_at" class="meta-due">· ⏰ {{ dueLabel(task.due_at, now) }}</span>
@@ -206,6 +207,7 @@ async function openAgentTriage() {
             <li v-for="task in triage.overdue" :key="task.id" class="row">
               <div class="row-info">
                 <span class="row-title">{{ task.title }}</span>
+                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.join('、#') }}</span>
                 <span class="row-meta">Q{{ task.quadrant }} · {{ QUADRANT_META[task.quadrant].name }}</span>
               </div>
               <div class="row-actions">
@@ -232,6 +234,7 @@ async function openAgentTriage() {
             <li v-for="task in triage.dueToday" :key="task.id" class="row">
               <div class="row-info">
                 <span class="row-title">{{ task.title }}</span>
+                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.join('、#') }}</span>
                 <span class="row-meta">
                   Q{{ task.quadrant }}
                   <span v-if="task.due_at">· ⏰ {{ dueLabel(task.due_at, now) }}</span>
@@ -258,6 +261,7 @@ async function openAgentTriage() {
             <li v-for="task in triage.q1Focus" :key="task.id" class="row">
               <div class="row-info">
                 <span class="row-title">{{ task.title }}</span>
+                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.join('、#') }}</span>
                 <span class="row-meta">优先级 {{ Math.round(task.priority) }}</span>
               </div>
               <div class="row-actions">

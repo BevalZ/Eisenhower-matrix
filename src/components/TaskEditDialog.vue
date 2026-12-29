@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import TaskLinksEditor from "./TaskLinksEditor.vue";
+import type { TaskLinks } from "../types";
 import { onMounted, reactive, ref } from "vue";
 import { QUADRANT_META, type Quadrant, type Task } from "../types";
 import { fromLocalInput, toLocalInput } from "../dueInput";
@@ -14,11 +16,12 @@ const emit = defineEmits<{ close: [] }>();
 const { updateTask } = useTaskMutations();
 
 const recInit = parseRecurrenceState(props.task.recurrence);
+const links = ref<TaskLinks>({});
 const form = reactive({
   title: props.task.title,
   description: props.task.description,
   quadrant: props.task.quadrant as Quadrant,
-  priority: Math.round(props.task.priority * 10) / 10,
+  priority: props.task.priority,
   due: toLocalInput(props.task.due_at),
   recPreset: recInit.preset,
   recDays: recInit.customDays,
@@ -47,6 +50,7 @@ async function save() {
   error.value = "";
   try {
     await updateTask({
+      ...links.value,
       id: props.task.id,
       title,
       description: form.description.trim(),
@@ -99,7 +103,7 @@ async function save() {
       </fieldset>
       <label class="field">
         <span>优先级（0-100，决定象限内的顺序）</span>
-        <input v-model.number="form.priority" type="number" min="0" max="100" step="1" />
+        <input v-model.number="form.priority" type="number" min="0" max="100" step="any" />
       </label>
       <label class="field">
         <span>截止时间（可选，临近时会提醒并建议移到紧急象限）</span>
@@ -128,6 +132,7 @@ async function save() {
           <span v-if="form.recPreset === 'custom'" class="unit">天</span>
         </div>
       </label>
+      <TaskLinksEditor v-model="links" :task="task" />
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <div class="actions">
         <button type="button" class="btn btn-ghost" @click="emit('close')">取消</button>
@@ -149,7 +154,7 @@ async function save() {
   z-index: 100;
 }
 .dialog {
-  width: 460px;
+  width: min(460px, 94vw);
   max-height: 86vh;
   overflow-y: auto;
   background: var(--surface);

@@ -9,11 +9,62 @@ const SERVER_INFO = {
   version: getCurrentVersion(),
 };
 
+const AGENT_GUIDANCE =
+  "调研先查 eisenhower_list_tasks(compact=true)，按 next_offset 翻页，再用 ids 查详情、关系和必要的历史。由 Agent 核实依据、判断优先级和先后。只展示用 eisenhower_open_popup，按 task_ids 排列并用 task_notes 写明理由。需修改时先查重，按授权提案或提交，只传变动字段。";
+
+const taskId = { type: "integer", minimum: 1 };
+const batchRef = { type: "string", pattern: "^@[A-Za-z0-9_-]{1,64}$" };
+function linkSchema(batch) {
+  const ref = batch ? { anyOf: [taskId, batchRef] } : taskId;
+  return {
+    ...(batch ? {
+      ref: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$", description: "仅 create 使用的批内唯一名字，如 build。后面的关系字段可引用 @build，无需猜测新 ID。" },
+    } : {}),
+    parent_id: { anyOf: [ref, { type: "null" }], description: "直接父任务 ID，子任务先于父任务收尾。null 解除层级。" },
+    depends_on_ids: { type: "array", items: ref, description: "必须先完成的前置任务 ID。整组替换，[] 清空。未完成的前置项会阻塞当前任务。" },
+    related_ids: { type: "array", items: ref, description: "仅上下文相关的双向关联 ID，不阻塞。整组替换，[] 清空。" },
+  };
+}
+
+const batchInput = {
+  type: "object",
+  required: ["ops"],
+  properties: {
+    ops: {
+      type: "array",
+      minItems: 1,
+      maxItems: 100,
+      items: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: {
+            type: "string",
+            enum: ["create", "update", "move", "complete", "delete", "restore"],
+          },
+          id: { type: "integer", description: "update/move/complete/delete/restore 时的目标任务 ID" },
+          title: { type: "string" },
+          description: { type: "string" },
+          quadrant: { type: "integer", enum: [1, 2, 3, 4] },
+          ...linkSchema(true),
+          priority: { type: "number", minimum: 0, maximum: 100, description: "基础优先级，越高越先做。更新时省略保留原分数。" },
+          importance_score: { type: "number" },
+          urgency_score: { type: "number" },
+          due_at: { type: ["integer", "null"] },
+          recurrence: { type: ["string", "null"] },
+          done: { type: "boolean" },
+          tags: { type: "array", items: { type: "string" } },
+        },
+      },
+    },
+  },
+};
+
 const TOOLS = [
   {
     name: "eisenhower_get_context",
     description:
-      "获取四象限任务管理器的实时结构化上下文：包括统计摘要、已逾期任务、四个象限的待办任务列表以及用户最近在小窗口发给 Agent 的消息/事件。默认仅返回未完成任务（include_done=false），回答用户任务询问时不要输出已完成项目，除非用户明确提及或暗示（hint）需要查看已完成任务。",
+      "四象限概览，含统计、逾期、近期小窗消息及每象限前几项。默认只读未完成项。需要查全时用 eisenhower_list_tasks 分页。",
     inputSchema: {
       type: "object",
       properties: {
@@ -30,7 +81,7 @@ const TOOLS = [
   },
   {
     name: "eisenhower_get_triage",
-    description: "获取「今日聚焦」摘要：已逾期、今日截止、建议升级象限（Q2→Q1 / Q4→Q3）与 Q1 Top 5 焦点任务。",
+    description: "获取「今日聚焦」摘要：已逾期、今日截止、建议升级象限（Q2→Q1 / Q4→Q3）、Q1 焦点。",
     inputSchema: {
       type: "object",
       properties: {},
@@ -39,7 +90,8 @@ const TOOLS = [
   {
     name: "eisenhower_list_tasks",
     description:
-      "按象限、完成状态、逾期/临期、截止时间区间、创建/完成时间区间、重复周期、回收站状态、关键词或任务 ID 筛选并排序任务列表。默认仅返回未完成项目（done=false）；除非用户明确提及或暗示（hint）需要查看已完成项目，否则不要传 include_done=true 或 done=true。",
+      "按关键词、标签、时间或关系检索。默认仅未完成。先用 compact=true 获取任务索引，再按 ids 读完整描述。plan 含父子、前后置、关联及直接等待的 ID，独立任务为 null。",
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -64,6 +116,10 @@ const TOOLS = [
         completed_before: { type: "integer", description: "完成时间上界（Unix 毫秒时间戳，含）" },
         deleted_only: { type: "boolean", description: "设为 true 仅查看软删除回收站中的任务" },
         include_deleted: { type: "boolean", description: "设为 true 同时包含已软删除的任务" },
+        compact: { type: "boolean", description: "精简分页。返回 id、title、quadrant、priority、done、due_at、tags、plan，省略描述。每页默认 30 条，最多 100。" },
+        offset: { type: "integer", minimum: 0, description: "仅 compact=true 可用。首屏省略，保持相同查询并填上次 next_offset，null 表示已读完。" },
+        parent_id: { ...taskId, description: "只查指定父任务的直接子任务" },
+        blocked: { type: "boolean", description: "true 查有未完成前置或子任务的待办，false 查没有这些等待项的待办" },
         sort: {
           type: "string",
           enum: ["priority", "due_asc", "created_desc", "created_asc", "completed_desc"],
@@ -72,7 +128,7 @@ const TOOLS = [
         q: { type: "string", description: "标题/描述关键词搜索" },
         tag: { type: "string", description: "按单个 #标签 过滤（如 支付 或 #支付，大小写不敏感）" },
         tags: { type: "array", items: { type: "string" }, description: "按多个 #标签 过滤（命中任一即返回）" },
-        ids: { type: "array", items: { type: "integer" }, description: "按任务 ID 过滤" },
+        ids: { type: "array", minItems: 1, items: taskId, description: "按任务 ID 过滤，省略 compact 获取完整描述" },
         limit: { type: "integer", description: "最多返回条数" },
       },
     },
@@ -80,7 +136,7 @@ const TOOLS = [
   {
     name: "eisenhower_create_tasks",
     description:
-      "向四象限直接创建一条或多条任务。可只提供 title 与 quadrant，或提供 importance_score(0-4) 与 urgency_score(0-4) 自动推导象限和优先级。",
+      "先查重，再按授权直接创建任务。可只提供 title 与 quadrant，或提供 importance_score(0-4) 与 urgency_score(0-4) 自动推导象限和优先级。",
     inputSchema: {
       type: "object",
       required: ["tasks"],
@@ -95,7 +151,8 @@ const TOOLS = [
               title: { type: "string", description: "任务标题" },
               description: { type: "string", description: "任务详细描述" },
               quadrant: { type: "integer", enum: [1, 2, 3, 4], description: "目标象限 1-4" },
-              priority: { type: "number", description: "象限内优先级 0-100" },
+              ...linkSchema(true),
+              priority: { type: "number", minimum: 0, maximum: 100, description: "基础优先级，越高越先做。更新时省略保留原分数。" },
               importance_score: { type: "number", description: "重要性评分 0-4（>=2.5 视为重要）" },
               urgency_score: { type: "number", description: "紧急性评分 0-4（>=2.5 视为紧急）" },
               due_at: { type: "integer", description: "截止时间（Unix 毫秒时间戳）" },
@@ -116,7 +173,7 @@ const TOOLS = [
   },
   {
     name: "eisenhower_update_task",
-    description: "局部更新指定任务（标题、描述、象限、优先级、截止时间、重复周期或完成状态）。",
+    description: "先查目标与现有关系，再局部更新指定任务（标题、描述、象限、优先级、截止时间、重复周期或完成状态）。",
     inputSchema: {
       type: "object",
       required: ["id"],
@@ -125,7 +182,8 @@ const TOOLS = [
         title: { type: "string" },
         description: { type: "string" },
         quadrant: { type: "integer", enum: [1, 2, 3, 4] },
-        priority: { type: "number" },
+        ...linkSchema(false),
+        priority: { type: "number", minimum: 0, maximum: 100, description: "基础优先级，越高越先做。更新时省略保留原分数。" },
         due_at: { type: ["integer", "null"], description: "截止时间 Unix ms，传 null 清除截止时间" },
         recurrence: {
           type: ["string", "null"],
@@ -237,39 +295,14 @@ const TOOLS = [
   {
     name: "eisenhower_batch_mutate",
     description:
-      "在单个原子事务中批量执行最多 100 条混合操作（create / update / move / complete / delete / restore）。任意一条校验失败则整批回滚，大幅减少多轮工具调用并保证一致性。",
-    inputSchema: {
-      type: "object",
-      required: ["ops"],
-      properties: {
-        ops: {
-          type: "array",
-          minItems: 1,
-          maxItems: 100,
-          items: {
-            type: "object",
-            required: ["action"],
-            properties: {
-              action: {
-                type: "string",
-                enum: ["create", "update", "move", "complete", "delete", "restore"],
-              },
-              id: { type: "integer", description: "update/move/complete/delete/restore 时的目标任务 ID" },
-              title: { type: "string" },
-              description: { type: "string" },
-              quadrant: { type: "integer", enum: [1, 2, 3, 4] },
-              priority: { type: "number" },
-              importance_score: { type: "number" },
-              urgency_score: { type: "number" },
-              due_at: { type: ["integer", "null"] },
-              recurrence: { type: ["string", "null"] },
-              done: { type: "boolean" },
-              tags: { type: "array", items: { type: "string" } },
-            },
-          },
-        },
-      },
-    },
+      "先查现有任务。获直接授权后，在单个事务中批量执行最多 100 条混合操作（create / update / move / complete / delete / restore）。任意一条校验失败则整批回滚，大幅减少多轮工具调用并保证一致性。",
+    inputSchema: batchInput,
+  },
+  {
+    name: "eisenhower_preview_changes",
+    description: "只读预演新增、更新或批量调整的影响。按实际写入规则检查循环，仅返回变更前后事实（最多 40 项）及影响总数。预演结束整批回滚。provisional_ids 仅用于理解结果，正式提交仍须用原 ref 和 @ref。",
+    inputSchema: batchInput,
+    annotations: { readOnlyHint: true },
   },
   {
     name: "eisenhower_get_learning_stats",
@@ -296,7 +329,7 @@ const TOOLS = [
   {
     name: "eisenhower_open_popup",
     description:
-      "直接弹出四象限「Agent 迷你交互小窗口」给用户操作！支持看板浏览(board)、焦点聚焦(focus)、勾选回传(pick)和提案审核(review)。当 wait=true 时会同步等待用户在小窗口中勾选任务或填写回复并把结构化数据直接返回给 Agent。",
+      "展示 Agent 的调研结论和逐条说明。focus 聚焦指定任务，pick 勾选回传，board 浏览看板。wait=true 等待用户反馈。修改建议用 eisenhower_propose_changes 审核。",
     inputSchema: {
       type: "object",
       properties: {
@@ -308,7 +341,8 @@ const TOOLS = [
         title: { type: "string", description: "小窗口标题" },
         message: { type: "string", description: "展示在小窗口顶部的 Agent 对话背景或提问说明" },
         quadrant: { type: "integer", enum: [1, 2, 3, 4], description: "默认筛选象限" },
-        task_ids: { type: "array", items: { type: "integer" }, description: "聚焦或预选的任务 ID 列表" },
+        task_ids: { type: "array", items: taskId, description: "focus 只展示这些任务，pick 将这些任务置顶并预选。两者按传入顺序展示，不改写看板。" },
+        task_notes: { type: "object", additionalProperties: { type: "string" }, description: '按任务 ID 提供本次调研结论、依据或待确认点，如 {"12":"等 #8 验收后再发布"}。仅在小窗展示，不写入任务。' },
         include_done: { type: "boolean", description: "是否展示已完成任务" },
         always_on_top: { type: "boolean", description: "窗口是否置顶（桌面端），默认 true" },
         width: { type: "number", description: "窗口宽度，默认 480" },
@@ -325,7 +359,7 @@ const TOOLS = [
   {
     name: "eisenhower_propose_changes",
     description:
-      "人机协同核心工具：将 Agent 根据对话整理出来的任务变更提案（新增/修改/移动/完成/删除）弹出到迷你小窗口，让用户勾选、微调象限与标题后一键落库，并把最终应用的任务与用户附言回传给 Agent。",
+      "先查重，将 Agent 整理的任务变更提案（新增/修改/移动/完成/删除）弹出到迷你小窗口，让用户勾选、微调象限与标题后一键落库，并把最终应用的任务与用户附言回传给 Agent。",
     inputSchema: {
       type: "object",
       required: ["proposals"],
@@ -345,14 +379,17 @@ const TOOLS = [
               title: { type: "string" },
               description: { type: "string" },
               quadrant: { type: "integer", enum: [1, 2, 3, 4] },
-              priority: { type: "number" },
-              due_at: { type: "integer" },
+              ...linkSchema(true),
+              priority: { type: "number", minimum: 0, maximum: 100, description: "基础优先级，越高越先做。更新时省略保留原分数。" },
+              importance_score: { type: "number", minimum: 0, maximum: 4, description: "新建任务时可与紧急性一起推导象限和优先级" },
+              urgency_score: { type: "number", minimum: 0, maximum: 4 },
+              due_at: { type: ["integer", "null"], description: "截止时间 Unix ms，更新时传 null 清除" },
               recurrence: {
                 type: ["string", "null"],
                 description: "重复周期：daily / weekly / monthly / every:N",
               },
               done: { type: "boolean" },
-              reason: { type: "string", description: "向用户展示的象限分类/修改理由" },
+              reason: { type: "string", description: "说明优先级、父子归属、先后关系及对其他任务的影响" },
             },
           },
         },
@@ -521,6 +558,11 @@ const RESOURCES = [
 
 const PROMPTS = [
   {
+    name: "research-tasks",
+    description: "按主题调研任务，核对依据和等待项，在小窗展示梳理结果。只读任务。",
+    arguments: [{ name: "topic", description: "项目名、标签或需要核实的问题", required: true }],
+  },
+  {
     name: "daily-triage",
     description: "读取当前四象限待办与逾期任务，给出今日优先级建议并弹出迷你交互窗让用户确认。",
     arguments: [],
@@ -593,6 +635,7 @@ export async function executeTool(client, name, args = {}) {
     }
     case "eisenhower_list_tasks": {
       const query = { ...args };
+      if (Array.isArray(query.ids) && !query.ids.length) throw new Error("ids 不能为空，请传入任务编号");
       const hasCompletedRange =
         query.completed_after !== undefined || query.completed_before !== undefined;
       const wantsDeleted = Boolean(query.deleted_only);
@@ -647,6 +690,9 @@ export async function executeTool(client, name, args = {}) {
     case "eisenhower_get_task_history": {
       const qs = buildQuery({ limit: args.limit });
       return await client.call(`/v1/tasks/${Number(args.id)}/events${qs}`);
+    }
+    case "eisenhower_preview_changes": {
+      return await client.call("/v1/tasks/preview", { method: "POST", body: { ops: args.ops } });
     }
     case "eisenhower_batch_mutate": {
       return await client.call("/v1/tasks/batch", {
@@ -751,6 +797,7 @@ export async function handleRpcMessage(client, msg) {
             prompts: {},
           },
           serverInfo: SERVER_INFO,
+          instructions: AGENT_GUIDANCE,
         });
       case "notifications/initialized":
       case "notifications/cancelled":
@@ -765,7 +812,7 @@ export async function handleRpcMessage(client, msg) {
         try {
           const data = await executeTool(client, toolName, toolArgs);
           return ok({
-            content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+            content: [{ type: "text", text: JSON.stringify(data, null, toolArgs.compact ? 0 : 2) }],
           });
         } catch (err) {
           return ok({
@@ -802,6 +849,17 @@ export async function handleRpcMessage(client, msg) {
         return ok({ prompts: PROMPTS });
       case "prompts/get": {
         const name = msg.params?.name;
+        if (name === "research-tasks") {
+          const topic = String(msg.params?.arguments?.topic ?? "").trim();
+          if (!topic) return fail(-32602, "请提供调研主题 topic");
+          return ok({
+            description: "按主题调研并展示任务",
+            messages: [{ role: "user", content: {
+              type: "text",
+              text: `请调研「${topic}」。用 eisenhower_list_tasks(compact=true) 按标签或关键词检索，沿 next_offset 翻页。用 ids 读取相关任务和 plan 中涉及的编号，必要时用 eisenhower_get_task_history 核对变动。请区分已知事实、判断和待确认点，标明依据与任务编号。用 eisenhower_open_popup(mode="focus") 展示结论，message 写摘要，task_ids 按你的建议排序，task_notes 写逐项理由。没有匹配项时直接说明查询范围。只调研和展示，不修改任务。`,
+            } }],
+          });
+        }
         if (name === "daily-triage") {
           return ok({
             description: "每日四象限任务梳理",
@@ -810,7 +868,7 @@ export async function handleRpcMessage(client, msg) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: "请先调用 eisenhower_get_triage 与 eisenhower_get_context 查看我当前的逾期项、今日截止项、建议升级象限与四象限未完成任务（不要输出已完成项目），帮我梳理今天最优先的 3 件事，然后调用 eisenhower_open_popup(mode='pick', wait=true) 弹出迷你小窗口让我勾选确认今日重点。",
+                  text: "请用 eisenhower_list_tasks(compact=true) 分页了解未完成任务，按 ids 核对相关任务和原始期限。结合我的目标、等待项和实际优先级，选出今日最多 3 项，用简短理由说明依据或不确定之处。调用 eisenhower_open_popup(mode='pick', task_ids=按建议顺序的编号, task_notes=逐项理由, wait=true) 让我确认。只回传选择，不改任务。",
                 },
               },
             ],
@@ -825,7 +883,7 @@ export async function handleRpcMessage(client, msg) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: `请把我们刚刚讨论的内容${topic}整理成具体的待办事项，按艾森豪威尔四象限（Q1 重要紧急 / Q2 重要不紧急 / Q3 紧急不重要 / Q4 不重要不紧急）给出建议与理由，然后调用 eisenhower_propose_changes 弹出审核小窗口让我微调并一键入库。`,
+                  text: `${AGENT_GUIDANCE}请把我们刚刚讨论的内容${topic}整理成具体的待办事项，按艾森豪威尔四象限（Q1 重要紧急 / Q2 重要不紧急 / Q3 紧急不重要 / Q4 不重要不紧急）写明具体优先级、父子与前置关系及理由，新任务之间用 ref 和 @ref 引用，然后调用 eisenhower_propose_changes 弹出审核小窗口让我微调并一键入库。`,
                 },
               },
             ],

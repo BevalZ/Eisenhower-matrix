@@ -1,0 +1,15 @@
+{
+  "tasks": [
+    { "ref": "launch", "title": "版本交付", "quadrant": 1, "priority": 98, "due_at": 1000 },
+    { "ref": "build", "title": "构建", "description": "核对 #流水线", "quadrant": 4, "priority": 12 },
+    { "ref": "qa", "title": "验证", "quadrant": 2, "priority": 45, "parent_id": "@launch", "depends_on_ids": ["@build", "@build"] },
+    { "title": "发布", "quadrant": 1, "priority": 90, "parent_id": "@launch", "depends_on_ids": ["@qa"] },
+    { "title": "发布说明", "quadrant": 2, "priority": 80, "related_ids": ["@launch"] }
+  ],
+  "first_plan": {
+    "parent_id": null, "depends_on_ids": [], "related_ids": [5], "child_ids": [3, 4],
+    "dependent_ids": [], "blocked_by_ids": [3, 4]
+  },
+  "priority_order": [1, 4, 5, 3, 2],
+  "ready": [5, 2]
+}

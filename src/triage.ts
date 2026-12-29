@@ -25,6 +25,18 @@ export function localDayKey(nowMs = Date.now()): string {
   return `${d.getFullYear()}-${m}-${day}`;
 }
 
+// Only five cards are displayed. Most candidates need one comparison with
+// the current cutoff, even when the input isn't in board order.
+function keepFive(list: Task[], task: Task, compare: (a: Task, b: Task) => number) {
+  if (list.length === 5) {
+    if (compare(task, list[4]) >= 0) return;
+    list.pop();
+  }
+  let i = list.length;
+  while (i > 0 && compare(task, list[i - 1]) < 0) i--;
+  list.splice(i, 0, task);
+}
+
 export function selectDailyTriage(tasks: Task[], nowMs = Date.now()): DailyTriageBucket {
   const dayEnd = endOfLocalDay(nowMs);
   const escalations: EscalationItem[] = [];
@@ -32,7 +44,6 @@ export function selectDailyTriage(tasks: Task[], nowMs = Date.now()): DailyTriag
   const dueToday: Task[] = [];
   const q1Pending: Task[] = [];
   const seenActionable = new Set<number>();
-
   for (const task of tasks) {
     if (task.done) continue;
     const target = urgentTarget(task, nowMs);
@@ -49,21 +60,18 @@ export function selectDailyTriage(tasks: Task[], nowMs = Date.now()): DailyTriag
         seenActionable.add(task.id);
       }
     }
-    if (task.quadrant === 1) {
-      q1Pending.push(task);
-    }
+    if (task.quadrant === 1) keepFive(q1Pending, task, compareTasks);
   }
 
   escalations.sort((a, b) => (a.task.due_at ?? Infinity) - (b.task.due_at ?? Infinity));
   overdue.sort((a, b) => (a.due_at ?? Infinity) - (b.due_at ?? Infinity));
   dueToday.sort((a, b) => (a.due_at ?? Infinity) - (b.due_at ?? Infinity));
-  q1Pending.sort(compareTasks);
 
   return {
     escalations,
     overdue,
     dueToday,
-    q1Focus: q1Pending.slice(0, 5),
+    q1Focus: q1Pending,
     totalActionable: seenActionable.size,
   };
 }
@@ -73,7 +81,7 @@ export function shouldPromptDailyTriage(
   enabled: boolean,
   nowMs = Date.now(),
   storage: Pick<Storage, "getItem"> | null = typeof localStorage !== "undefined" ? localStorage : null,
-): DailyTriageBucket | null {
+): Pick<DailyTriageBucket, "totalActionable"> | null {
   if (!enabled) return null;
   const today = localDayKey(nowMs);
   try {
@@ -81,9 +89,15 @@ export function shouldPromptDailyTriage(
   } catch {
     /* ignore storage failures */
   }
-  const bucket = selectDailyTriage(tasks, nowMs);
-  if (bucket.totalActionable === 0) return null;
-  return bucket;
+  // The startup toast only shows a count. Defer ranking and sorting until
+  // the user opens the dialog, and count overlapping categories only once.
+  const dayEnd = endOfLocalDay(nowMs);
+  const ids = new Set<number>();
+  for (const task of tasks) {
+    if (task.done || task.due_at == null) continue;
+    if (task.due_at <= dayEnd || urgentTarget(task, nowMs)) ids.add(task.id);
+  }
+  return ids.size ? { totalActionable: ids.size } : null;
 }
 
 export function markDailyTriagePrompted(

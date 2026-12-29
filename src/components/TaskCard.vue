@@ -27,6 +27,15 @@ const recText = computed(() => {
   const r = props.task.recurrence;
   return !r ? "" : REC_LABELS[r] ?? (r.startsWith("every:") ? `每${r.slice(6)}天` : "");
 });
+const relationLabel = computed(() => {
+  const plan = props.task.plan;
+  if (!plan) return "";
+  if (plan.blocked_by_ids.length) return `等待 ${plan.blocked_by_ids.length} 项`;
+  if (plan.parent_id) return `父任务 #${plan.parent_id}`;
+  if (plan.child_ids.length) return `${plan.child_ids.length} 个子任务`;
+  if (plan.dependent_ids.length) return `${plan.dependent_ids.length} 项后续`;
+  return "任务关联";
+});
 const dueTitle = computed(() =>
   props.task.due_at == null ? "" : dateTimeFmt.format(props.task.due_at),
 );
@@ -98,7 +107,8 @@ function onKeyDown(e: KeyboardEvent) {
         <span class="title">{{ task.title }}</span>
       </div>
       <p v-if="task.description" class="desc">{{ task.description }}</p>
-      <div v-if="due || recText" class="meta-row">
+      <div v-if="due || recText || relationLabel" class="meta-row">
+        <span v-if="relationLabel" class="rec">{{ relationLabel }}</span>
         <span v-if="due" class="due" :class="due.state">{{ due.label }}</span>
         <span v-if="recText" class="rec">↻ {{ recText }}</span>
       </div>
@@ -146,7 +156,9 @@ function onKeyDown(e: KeyboardEvent) {
         </button>
       </div>
       <p v-if="task.description" class="desc">{{ task.description }}</p>
-      <div v-if="due || recText" class="meta-row">
+      <div v-if="due || recText || relationLabel" class="meta-row">
+        <button v-if="relationLabel" class="link-status" :class="{ waiting: task.plan?.blocked_by_ids.length }"
+          title="查看或编辑任务关系" @click="emit('edit', task)">{{ relationLabel }}</button>
         <span v-if="due" class="due" :class="due.state" :title="dueTitle">{{ due.label }}</span>
         <span v-if="recText" class="rec" :title="`重复：${recText}`">↻ {{ recText }}</span>
         <button
@@ -260,6 +272,9 @@ function onKeyDown(e: KeyboardEvent) {
 }
 .meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 5px; margin-left: 26px; }
 .due { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.link-status { font-size: 11px; color: var(--primary); }
+.link-status.waiting { color: var(--warning); }
+.link-status:hover { text-decoration: underline; }
 .rec { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
 .due.soon { color: var(--warning); font-weight: 600; }
 .due.overdue { color: var(--danger); font-weight: 600; }
