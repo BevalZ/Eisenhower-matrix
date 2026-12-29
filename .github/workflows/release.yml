@@ -24,7 +24,21 @@ on:
 
 env:
   RELEASE_BODY: |
-    ## 本次更新（v3.11.0）
+    ## 本次更新（v3.12.0）
+
+    **任务工作区与历史复用**
+    - 任务详情支持进展、决策和复盘备注，并区分待处理、进行中、等待反馈、待验收、已完成和已取消六种状态。
+    - 新增任务组、组归档、组内进度和看板按组筛选。完成任务仍保留在历史中，回收站项目不会混入历史推荐。
+    - Agent 可以检索已完成案例，拆分当前目标或复用整组步骤。用户可以逐项调整标题、象限、截止时间和依赖，再通过预演确认创建。
+
+    **安全的 Agent 批量操作**
+    - MCP、CLI 和应用内 Agent 小窗支持任务组、备注与历史复用。
+    - 批量预演会展示影响范围、阻塞关系和缺失依赖。提交前检查任务、关系、组和可复用备注的版本变化，冲突时整批回滚。
+    - 支持幂等提交和重试，避免审核回复延迟导致重复创建。任务组、任务、来源和关系在同一事务内落库。
+
+    **同步与兼容**
+    - 备注、任务组和来源信息纳入备份及同步 schema 4。旧任务的完成时间和描述保持不变。
+    - 新增工作区界面按需加载，保留原有四象限排序、截止提醒、周期任务和 Agent 分页调研能力。
 
     **任务关系与等待状态**
 
@@ -41,7 +55,7 @@ env:
 
     **升级提示**
 
-    建议同步更新各设备上的应用和外部 Agent，再使用任务关系。关系通过稳定任务标识跨设备保存。详见[任务关系与执行顺序](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.11.0/docs/agent-integration.md#任务关系与执行顺序)。
+    建议同步更新各设备上的应用和外部 Agent，再使用任务工作区。关系、组和备注通过稳定任务标识跨设备保存。详见[任务工作区与历史复用](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.12.0/docs/task-workspace.md)。
 
     ## 安装
 
@@ -52,7 +66,7 @@ env:
     | Linux x64 | `.AppImage` 或 `.deb` |
     | 完整性校验 | `SHA256SUMS.txt` |
 
-    已从源码安装的用户可在项目目录运行 `node agent/cli.mjs upgrade`。首次通过 Agent 安装请参考[安装指南](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.11.0/AGENT_INSTALL.md)。
+    已从源码安装的用户可在项目目录运行 `node agent/cli.mjs upgrade`。首次通过 Agent 安装请参考[安装指南](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.12.0/AGENT_INSTALL.md)。
 
 jobs:
   plan:

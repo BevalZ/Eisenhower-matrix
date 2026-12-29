@@ -11,14 +11,13 @@
 
 ## 0. 当前状态
 
-**2026-12-29 已正式发布 [v3.11.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.11.0)**。远程附注标签指向 `main` 上的 [`5263872`](https://github.com/BevalZ/Eisenhower-matrix/commit/5263872988ae206e0d2b163735dd6c85b855ba75)，发布后已确认 GitHub 将其标为 Latest。桌面端发布完成，无需重推标签。当前工作区另有一轮任务工作区改动，待本轮提交并由 GitHub Actions 远程编译验证，尚未发布新版本。
+**当前正在发布 [v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)**。本次版本包含任务工作区、历史拆分与复用、备注、六态、任务组和受保护批量审核。发布标签推送后，桌面包由 GitHub Actions 远程构建，完成后补记运行编号和资产校验结果。
 
 | 核对项 | 结果 |
 |---|---|
 | [CI 52465718016](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52465718016) | 前端 108 项、Agent 34 项、凭据扫描器 9 项测试通过。Rust 78 项通过，1 项手动性能基准按设计跳过。类型检查、生产构建、首屏预算和 `cargo check` 均通过。 |
 | [Release 52469921469](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52469921469) | 07:06:37–07:25:44 UTC，耗时 19 分 7 秒。Windows x64 安装版和便携版、macOS arm64 和 x64 两个 DMG、Linux amd64 的 AppImage 和 deb 均已上传。 |
-| [SHA256SUMS.txt](https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.11.0/SHA256SUMS.txt) | 已逐个下载 6 个安装包，本地 SHA-256、清单和 GitHub 资产摘要三方一致。两个 DMG 的应用版本和架构也已核对。 |
-| 验证范围 | 本轮未在各平台安装运行，未触发单独的 Android 工作流，发布页共 6 个桌面包和 1 份校验清单。 |
+| 发布状态 | 标签和远程构建尚未完成，待本轮推送后核对 6 个桌面包和 `SHA256SUMS.txt`。 |
 
 **任务工作区远程验证已通过** · 已加入备注、六态、任务组、归档、历史拆分与复用、批量预演、冲突检查和幂等重试。[GitHub CI 52542030123](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52542030123) 的前端和 Rust job 均成功，Rust 远程 `cargo check` 与 `cargo test` 已通过。不要在本地运行 `cargo check`、`cargo test` 或生产构建。
 

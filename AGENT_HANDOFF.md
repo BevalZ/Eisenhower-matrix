@@ -1,6 +1,6 @@
 # Eisenhower Matrix · Agent 开发交接
 
-**基线为 [v3.11.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.11.0)（`5263872`，2026-12-29）**。桌面 4 个构建任务通过，6 个安装包均已下载并核对 SHA-256。Android 独立手动构建，本轮未运行。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
+**基线为 v3.12.0 发布候选**。本轮包含任务工作区和历史复用。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
 
 ## 0. 接手先做什么
 
