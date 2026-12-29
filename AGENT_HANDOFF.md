@@ -1,6 +1,6 @@
 # Eisenhower Matrix · Agent 开发交接
 
-**基线为 v3.12.0 发布候选**。本轮包含任务工作区和历史复用。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
+**开发基线为[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)**（`0e637cd`）。本轮包含任务工作区和历史复用。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
 
 ## 0. 接手先做什么
 
@@ -16,7 +16,7 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 
 ## 下一步开发建议
 
-**工作区已实现并通过 GitHub Actions 验证，尚未发布。** 提交 `2b7664b` 的 [CI 52542030123](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52542030123) 已通过前端与 Rust job。先看 [任务组与历史复用](docs/task-workspace.md) 和 [接入示例](docs/agent-integration.md#任务组备注与历史复用)。[离线交互原型](docs/prototypes/task-workspace.html) 使用虚构数据。v3.11.0 的安装包不包含这次改动。本项目约定不在本地运行 Rust 或生产构建。
+**接下来重点验证真机交互和跨设备同步。** 先看 [任务组与历史复用](docs/task-workspace.md) 和 [接入示例](docs/agent-integration.md#任务组备注与历史复用)。[离线交互原型](docs/prototypes/task-workspace.html) 使用虚构数据。所有编译仅在 GitHub Actions 上运行。
 
 | 已完成 | 开发和验证入口 |
 |---|---|
@@ -33,9 +33,9 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 
 ### 本轮验证记录
 
-- `npm test` 通过 111 项，`npm run test:agent` 通过 44 项，凭据扫描及 9 项扫描器测试通过。
+- 发布提交 `0e637cd` 的 [CI 52548200547](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52548200547) 通过前端 111 项、Agent 44 项、凭据扫描器 9 项和 Rust 87 项测试。另有 1 项手动性能基准按设计跳过。
 - CLI `preview --db :memory:` 已确认新建任务和前置关系会返回 `affected_count=2`，第二项为 `blocked`。
-- 不要把本机的 Rust 或生产构建结果当作验收依据。提交 `2b7664b` 已由 GitHub Actions 的 `rust-check` 和 `frontend-check` 通过。
+- 类型检查、凭据扫描、生产构建、首屏预算及 `cargo check` 均已在 GitHub Actions 通过。
 
 ## 1. 架构与数据流
 
@@ -63,7 +63,7 @@ Agent → MCP / CLI → bridge-client.mjs
 | Tauri IPC | `src-tauri/src/lib.rs` 注册 `tauri::generate_handler!`，前端经 `useTasks.ts`、`useTaskMutations.ts` 或 `useSettingsActions.ts` 调用。 |
 | AI 与凭据 | `src-tauri/src/{openai,jevai,secrets,models}.rs`、`agent/ai.mjs`。检查多协议配置、密钥同步开关和脱敏。 |
 
-## 3. v3.11.0 已有能力
+## 3. v3.12.0 已有能力
 
 - **日常看板** · 原地录入、自然语言速记、标签、过滤、批量操作、已完成抽屉、每日聚焦、悬浮球、截止提醒与 AI 分类纠偏。超过 200 行时按象限开启虚拟列表。
 - **数据** · 支持 `daily`、`weekly`、`monthly` 和 `every:N`（1–365 天），周期任务用确定性 UID 防止重复衍生。软删除可恢复，提供本地快照、WebDAV 和桌面对等增量同步。`clear_done` 会软删除完成项，工作区已将日常入口改为归档。
@@ -73,7 +73,7 @@ Agent → MCP / CLI → bridge-client.mjs
 
 ## 4. 兼容性与工程约束
 
-1. 新增非首屏功能优先懒加载。以 [v3.11.0 CI](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52465718016) 为基线，主窗 JS/CSS 为 132,279 / 16,548 B，悬浮球为 105,820 / 7,981 B。预算见 [check-bundle.mjs](scripts/check-bundle.mjs)。
+1. 新增非首屏功能优先懒加载。以 [v3.12.0 CI](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52548200547) 为基线，主窗 JS/CSS 为 135,361 / 18,305 B，悬浮球为 105,895 / 7,981 B。预算见 [check-bundle.mjs](scripts/check-bundle.mjs)。
 2. 两端对齐字段、默认值、错误与事务语义。任务默认查未完成。任务关系对外用本地 ID，存储和同步用稳定 UID。迁移要可重复，旧客户端省略新字段时保留现有数据。
 3. 普通弹窗结果不含连接凭据。`serve` 的启动输出和发现文件含凭据，勿提交或转发。`sync_ai_key` 默认开启时当前 AI 密钥可随同步写入 WebDAV 明文文件。
 4. 两份 Skill 路径为 `agent/skill/SKILL.md` 和 `.claude/skills/eisenhower-matrix/SKILL.md`，保持内容一致。新增提示词需更新 `agent/agent.test.mjs` 中 `prompts.length` 的断言。
@@ -81,7 +81,7 @@ Agent → MCP / CLI → bridge-client.mjs
 
 ## 5. 验证和发布
 
-[HANDOFF.md](HANDOFF.md) 第 6 节列出本地回归命令。针对 Agent 改动先跑 `npm run test:agent`，再按改动覆盖 Rust、前端、首屏预算与凭据扫描。`v3.11.0` 当次 CI 通过 108 项前端、34 项 Agent、9 项扫描器和 78 项 Rust 测试，另有 1 项手动性能基准跳过。
+[HANDOFF.md](HANDOFF.md) 第 6 节列出本地检查和远程验证范围。针对 Agent 改动可先跑 `npm run test:agent`，再核对相同提交的 GitHub Actions 结果。
 
 发布新版本时，先用 `npm run release -- X.Y.Z --dry-run` 核对，再去掉 `--dry-run` 更新四个版本文件。脚本不更新 `package-lock.json`，需另核对锁文件根包版本和 `.github/workflows/release.yml` 中的 `RELEASE_BODY`。提交时仅暂存本次变更。
 

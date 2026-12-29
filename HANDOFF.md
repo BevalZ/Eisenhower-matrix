@@ -11,15 +11,15 @@
 
 ## 0. 当前状态
 
-**当前正在发布 [v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)**。本次版本包含任务工作区、历史拆分与复用、备注、六态、任务组和受保护批量审核。发布标签推送后，桌面包由 GitHub Actions 远程构建，完成后补记运行编号和资产校验结果。
+**[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0) 已正式发布**。远端附注标签指向 `0e637cd`。本次新增任务备注、六种执行状态、任务组、归档和历史拆分与复用。Agent 批量审核支持预演、冲突检查和幂等重试。
 
 | 核对项 | 结果 |
 |---|---|
-| [CI 52465718016](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52465718016) | 前端 108 项、Agent 34 项、凭据扫描器 9 项测试通过。Rust 78 项通过，1 项手动性能基准按设计跳过。类型检查、生产构建、首屏预算和 `cargo check` 均通过。 |
-| [Release 52469921469](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52469921469) | 07:06:37–07:25:44 UTC，耗时 19 分 7 秒。Windows x64 安装版和便携版、macOS arm64 和 x64 两个 DMG、Linux amd64 的 AppImage 和 deb 均已上传。 |
-| 发布状态 | 标签和远程构建尚未完成，待本轮推送后核对 6 个桌面包和 `SHA256SUMS.txt`。 |
+| [CI 52548200547](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52548200547) | 前端 111 项、Agent 44 项、凭据扫描器 9 项、Rust 87 项测试通过。1 项手动性能基准按设计跳过。凭据扫描、类型检查、生产构建、首屏预算和 `cargo check` 均通过。 |
+| [Release 52550325733](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52550325733) | 2026-12-29 15:16:28–15:34:07 UTC，耗时 17 分 39 秒。构建计划、4 个平台构建和校验任务全部成功。 |
+| [SHA256SUMS.txt](https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.12.0/SHA256SUMS.txt) | 已下载 Windows x64 安装版和便携版、macOS arm64 和 x64 的 DMG、Linux amd64 的 AppImage 和 deb。6 个包的 SHA-256 均与清单一致，全部 7 个文件的长度和摘要均与 GitHub 记录一致。 |
 
-**任务工作区远程验证已通过** · 已加入备注、六态、任务组、归档、历史拆分与复用、批量预演、冲突检查和幂等重试。[GitHub CI 52542030123](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52542030123) 的前端和 Rust job 均成功，Rust 远程 `cargo check` 与 `cargo test` 已通过。不要在本地运行 `cargo check`、`cargo test` 或生产构建。
+**所有编译仅在 GitHub Actions 上运行。** 本次只发布桌面端。安装包已静态核对，真机交互和双设备同步仍待验证。
 
 **接手入口** · 先读 [Agent 开发手册与下一步建议](AGENT_HANDOFF.md)，查接口示例看 [Agent 接入指南](docs/agent-integration.md)，查测量方法看 [性能报告](docs/performance.md)。[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 保留 v3.10.0 历史快照，接口和构建流程以当前代码为准。
 
@@ -74,14 +74,14 @@
 **先区分 CI、标签和发布资产。** 推送 `main` 跑 CI，本地标签还需要单独推送才能触发 Release。以下命令可只读复核本次发布。换版本时先查该标签对应的运行编号，手动补跑还要核对所用的 `tag` 输入。
 
 ```bash
-git rev-parse 'v3.11.0^{commit}'
-git ls-remote origin 'refs/tags/v3.11.0*'
-gh run list --workflow release.yml --branch v3.11.0
-gh run view 52469921469 --json status,conclusion,headSha,jobs
-gh release view v3.11.0 --json tagName,isDraft,isPrerelease,assets,url
+git rev-parse 'v3.12.0^{commit}'
+git ls-remote origin 'refs/tags/v3.12.0*'
+gh run list --workflow release.yml --branch v3.12.0
+gh run view 52550325733 --json status,conclusion,headSha,jobs
+gh release view v3.12.0 --json tagName,isDraft,isPrerelease,assets,url
 ```
 
-**发布页会提前可见。** 本轮 Linux 先上传，Apple Silicon 等待运行器约 10 分钟后才开跑。`checksums` 在部分构建失败时也可能成功，且缺少可下载资产时可能直接跳过上传。交接前逐项确认 4 个构建任务、6 个桌面包和校验清单。需要单独补跑时见 [Agent 开发手册](AGENT_HANDOFF.md)。
+**发布页会提前可见。** 本轮 15:23:34 UTC 发布页已开放，当时 Intel Mac 包和清单还未上传。`checksums` 在部分构建失败时也可能成功，且缺少可下载资产时可能直接跳过上传。交接前逐项确认 4 个构建任务、6 个桌面包和校验清单。需要单独补跑时见 [Agent 开发手册](AGENT_HANDOFF.md)。
 
 没有 `gh` CLI，就用这个（只用标准库 + git 已保存凭据 + 代理）：
 
@@ -152,23 +152,21 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 - **任务关系**。API 使用本地数字 ID，`tasks.links` 和同步协议 v3 使用稳定 UID。旧协议更新普通字段时保留关系。关系或被引用任务变化可触发全量刷新，详见 [性能报告](docs/performance.md)。
 - **预演和审核**。`preview` 回滚且最多返回 40 条 `changes`，影响总数读 `affected_count`。正式提交复用 `ref` 和 `@ref`，不要复用临时 ID。带关系的审核整批提交，普通审核可能逐项成功或失败，检查 `result.errors` 和 `result.applied_tasks`。
 - **连接信息**。普通弹窗结果已移除带令牌的链接。`serve` 的启动输出及 `agent-bridge.json` 含连接凭据，勿粘贴至交接文档或共享日志。
-- 新增平台相关代码请用 `#[cfg(target_os = "android")]` 之类的 cfg 分支，并确认桌面路径仍然编译（本地只能验证桌面）。
+- **更新选包**。[桌面端](src-tauri/src/updater.rs) 和 [Agent 更新器](agent/updater.mjs) 按架构匹配 DMG，找不到对应架构时会回退到其他 DMG。复核发布时需检查选中的文件名和架构。严格校验模式下，缺少清单时 Agent 不会保存安装包。
+- 新增平台相关代码请用 `#[cfg(target_os = "android")]` 之类的 cfg 分支，在 GitHub Actions 分别验证对应平台。
 
 ---
 
 ## 6. 怎么验证
 
-从仓库根目录运行。首次检出或锁文件变化时先执行 `npm ci`。只改交接文档时优先核对链接、示例、凭据扫描和 `git diff --check`。改动应用时按相关路径运行以下检查。
+本地只做无需编译的检查。只改文档时核对链接、示例和凭据扫描，可从仓库根目录运行以下命令。
 
 ```bash
 npm run check:secrets
-npm run test:secrets
-npm test
-npm run test:agent
-npm run perf:bundle
-cargo check --locked --manifest-path src-tauri/Cargo.toml
-cargo test --locked --manifest-path src-tauri/Cargo.toml
+git diff --check
 ```
+
+涉及 Agent 时可另跑 `npm run test:agent`。**`npm run test:secrets` 仅在远程运行**，其中的 [WebView 用例](scripts/check-secrets.test.mjs) 会调用 Vite 构建临时页面。前端测试、类型检查、生产构建、首屏预算、`cargo check` 和 `cargo test` 也交给 [GitHub CI](.github/workflows/ci.yml)。用 `gh run list --workflow ci.yml --commit "$(git rev-parse HEAD)"` 查对应提交的运行记录。
 
 Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)。浏览器和 IPC 夹具见 [性能报告](docs/performance.md)。Android 需要另行手动触发工作流，桌面 CI 不覆盖 Android 构建或真机交互。
 
@@ -176,15 +174,12 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 
 ## 7. 待办与已知问题
 
-**下一轮优先处理备注、状态和任务组。** 用户希望 Agent 查阅以往完成的相似任务，拆解当前目标或选择性复用整组流程。见 [产品与接口设计](docs/task-workspace.md)、[离线交互原型](docs/prototypes/task-workspace.html) 与 [开发顺序和验收用例](AGENT_HANDOFF.md#下一步开发建议)。此轮只交付设计、演示和交接，尚未改变应用行为。
-
-1. **任务详情** · 保留描述，增加可追加、可编辑、带时间和来源的备注。区分待处理、进行中、等待反馈、待验收、已完成、已取消。依赖阻塞继续独立计算。
-2. **任务组与历史** · 组可以跨象限，保留父子和前置关系。当前 `clear_done` 会软删除完成项，需先区分“归档供复用”和“移入回收站”，再做历史推荐。
-3. **Agent 拆分和复用** · 从已完成任务中查证来源，生成可勾选、可改名的草案。检查遗漏依赖、重复与冲突，确认后一次写入。超时后按原 `session_id` 查结果，避免重复创建。
+**下一轮优先验证工作区的真机交互和多设备同步。** [工作区使用说明](docs/task-workspace.md) 和 [验收建议](AGENT_HANDOFF.md#下一步开发建议) 覆盖备注、执行状态、任务组及历史复用。
 
 | 领域 | 当前边界及后续验证 |
 |---|---|
-| 实机回归 | 桌面包需按目标平台安装验证。Android 目前仅构建 arm64，本轮未验证冷启动、触屏拖拽、横屏、移动网络下的 AI 和 WebDAV。 |
+| 实机回归 | 在目标平台安装桌面包，检查中文输入、跨页选取历史步骤、版本冲突后重新预演和多选移组。Android 本轮未构建，仍需检查冷启动、触屏拖拽、横屏、移动网络下的 AI 和 WebDAV。 |
+| 工作区同步 | 两台设备升级到 schema 4 后验证并发追加备注、归档组恢复及 WebDAV 合并。另查旧客户端显示差异。 |
 | 隐私与备份 | `sync_ai_key` 默认开启时，AI 密钥可随同步写入 WebDAV 明文文件。可在设置里关闭发送。Android 凭据仍存应用私有数据库，后续评估系统密钥库。正式签名备份应单独保管，历史说明见第 6 轮。 |
 | 同步与历史 | 桌面对等同步已有按设备水位增量和全量回退，`sync_all_peers` 仍串行。全量传输要关注 16 MiB 限制与已完成墓碑增长。WebDAV 整库恢复可能重排本地 ID，恢复后重新查询再操作。 |
 | 启动失败 | 桌面启动在创建 WebView 前预注册 `AppState`，首次打开数据库失败会在 `setup` 重试。两次均失败时仍需设计可恢复的错误提示，保留启动顺序以免重现窗口抢跑。 |
@@ -194,11 +189,11 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 
 ## 8. 变更日志（新的一轮追加在最上面）
 
-### 第 12 轮 · 2026-12-29 · v3.11.0 桌面发布与 Agent 交接
+### 第 14 轮 · 2026-12-29 · v3.12.0 桌面发布与校验
 
-- **基线** · 在 `v3.10.0`（`2fff999`）和交接手册 `d84baaf` 之后，[`5263872`](https://github.com/BevalZ/Eisenhower-matrix/compare/v3.10.0...v3.11.0) 加入父子、前置和双向关联，支持等待筛选、批内引用、预演与审核，Agent 可精简分页调研并在小窗按任务给出理由。另优化看板、悬浮球和增量读取，增加凭据扫描与同步范围说明。
-- **发布与验证** · `main` CI 通过后推送已有的 `v3.11.0` 附注标签。4 个平台构建和校验任务全部成功。6 个桌面包均已下载并校验，运行记录与校验清单见第 0 节。
-- **交接** · 更新本文件与 [AGENT_HANDOFF.md](AGENT_HANDOFF.md)，记录当前接口、运行时边界和后续验收场景。未执行 Android 发布或各平台安装测试。后续优先验证审核超时后能否取回实际提交结果。
+- **版本** · [`0e637cd`](https://github.com/BevalZ/Eisenhower-matrix/commit/0e637cd4c34e12ceaeefd2561089ee3f8cab76e6) 更新版本号、锁文件及发布说明。远端标签、CI 和 Release 均指向该提交，运行记录见第 0 节。
+- **交付** · 已下载并校验 6 个桌面包，检查包内主程序架构。用实际 GitHub 发布数据和下载文件回放 [Agent 更新器](agent/updater.mjs)，验证从 3.11.0 发现更新、同版本不提醒、6 种选包及严格 SHA-256 校验。
+- **范围** · 未运行安装程序，未发布 Android 包。真机交互和双设备回归见第 7 节。核对文档时误跑扫描器测试，Vite 在本机临时目录构建了测试页，测试结束已清理。应用构建产物未变，后续按第 6 节区分扫描和测试。
 
 ### 第 13 轮 · 2026-12-29 · 任务工作区实现（GitHub Actions 已通过）
 
@@ -206,7 +201,13 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 - **Agent 与审核** · MCP、CLI、独立 Bridge 与 Rust Bridge 对齐任务组、备注、历史拆分/复用、真实预演、版本前置条件和持久幂等回执。创建组、任务、关系及来源在一个事务内提交，冲突会整批回滚。
 - **前端** · 增加任务详情备注时间线、六态选择、任务组面板、历史复用对话框、依赖处理和预演摘要。任务组筛选会传递给看板及新增任务入口，非首屏组件按需加载。
 - **验证** · `npm test` 111 项、`npm run test:agent` 44 项、凭据检查 9 项及 CLI 预演冒烟通过，`git diff --check` 通过。[GitHub CI 52542030123](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52542030123) 的类型检查、前端构建、包体积门禁、Rust `cargo check` 和 Rust 测试均通过。Node 20 弃用提示来自 GitHub Actions 的 `checkout@v4` 与 `setup-node@v4`，不影响结论。
-- **遗留** · 未做桌面/Android 真机交互和双设备 schema 4 同步回归。当前版本号仍为 3.11.0，工作区功能尚未制作新发布标签。
+- **遗留** · 未做桌面/Android 真机交互和双设备 schema 4 同步回归。实现提交为 `2b7664b`，交接提交为 `af79b42`，后续发布见第 14 轮。
+
+### 第 12 轮 · 2026-12-29 · v3.11.0 桌面发布与 Agent 交接
+
+- **基线** · 在 `v3.10.0`（`2fff999`）和交接手册 `d84baaf` 之后，[`5263872`](https://github.com/BevalZ/Eisenhower-matrix/compare/v3.10.0...v3.11.0) 加入父子、前置和双向关联，支持等待筛选、批内引用、预演与审核，Agent 可精简分页调研并在小窗按任务给出理由。另优化看板、悬浮球和增量读取，增加凭据扫描与同步范围说明。
+- **发布与验证** · `main` CI 通过后推送已有的 `v3.11.0` 附注标签。4 个平台构建和校验任务全部成功。6 个桌面包均已下载并校验，见 [CI 52465718016](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52465718016)、[Release 52469921469](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52469921469) 和 [v3.11.0 校验清单](https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.11.0/SHA256SUMS.txt)。
+- **交接** · 更新本文件与 [AGENT_HANDOFF.md](AGENT_HANDOFF.md)，记录当前接口、运行时边界和后续验收场景。未执行 Android 发布或各平台安装测试。后续优先验证审核超时后能否取回实际提交结果。
 
 ### 第 11 轮 · 2026-12-21 · Agent 友好改造（迷你交互小窗 + 本地 Bridge + MCP Server + CLI）
 
