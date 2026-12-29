@@ -2,6 +2,8 @@
 
 **开发基线为[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)**（`0e637cd`）。本轮包含任务工作区和历史复用。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
 
+发布后的源码新增[层级编号](docs/agent-integration.md#层级编号)。界面和 Agent 展示字符串 `display_id`，查询 `14.10` 时保留末尾的零。批量操作与小窗选择继续传本地整数 `id`。旧版 Bridge 缺少 `display_id` 时回退到 `id`。
+
 ## 0. 接手先做什么
 
 1. 运行 `git status -sb`、`git log -1 --oneline --decorate`，确认当前分支、工作区改动和版本。`main` 可能已领先发布标签。
@@ -28,11 +30,12 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 ### 下一轮建议
 
 1. 在真实桌面与 Android 窗口检查长标题、中文输入法、软键盘和触屏拖动。重点检查历史步骤跨页选择、冲突后的重查，以及多选移组。
-2. 用两台升级到 schema 4 的设备验证并发备注、归档组恢复及 WebDAV 合并，检查较旧设备的显示差异。单机已有备份、模拟同步和双库合并用例。
+2. 用两台支持层级编号的设备验证并发备注、归档组恢复及 WebDAV 合并。同一父任务下离线新增两个同号子项，检查双方合并后本机旧号不变，冲突项续号。换设备后按 UID 核实同一任务，再查本机编号。
 3. 评估是否需要可恢复的任务变更游标，覆盖删除、关系端点、整库恢复和分页期间排序变化。小窗事件不能代表完整任务变动。
 
 ### 本轮验证记录
 
+- 编号提交 `2d090d0` 的 [CI 52560195231](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52560195231) 发现恢复时序号互换。修复提交 `cb142af` 已通过本地 Agent 46 项和内存 SQLite 模拟，Rust 测试待 GitHub CI 运行。详见 [HANDOFF.md](HANDOFF.md) 第 15 轮。
 - 发布提交 `0e637cd` 的 [CI 52548200547](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52548200547) 通过前端 111 项、Agent 44 项、凭据扫描器 9 项和 Rust 87 项测试。另有 1 项手动性能基准按设计跳过。
 - CLI `preview --db :memory:` 已确认新建任务和前置关系会返回 `affected_count=2`，第二项为 `blocked`。
 - 类型检查、凭据扫描、生产构建、首屏预算及 `cargo check` 均已在 GitHub Actions 通过。
