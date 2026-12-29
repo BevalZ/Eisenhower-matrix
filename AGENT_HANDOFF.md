@@ -16,7 +16,7 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 
 ## 下一步开发建议
 
-**工作区已实现，尚未发布。** 当前改动待提交并由 GitHub Actions 远程编译验证。先看 [任务组与历史复用](docs/task-workspace.md) 和 [接入示例](docs/agent-integration.md#任务组备注与历史复用)。[离线交互原型](docs/prototypes/task-workspace.html) 使用虚构数据。v3.11.0 的安装包不包含这次改动。本项目约定不在本地运行 Rust 或生产构建。
+**工作区已实现并通过 GitHub Actions 验证，尚未发布。** 提交 `2b7664b` 的 [CI 52542030123](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52542030123) 已通过前端与 Rust job。先看 [任务组与历史复用](docs/task-workspace.md) 和 [接入示例](docs/agent-integration.md#任务组备注与历史复用)。[离线交互原型](docs/prototypes/task-workspace.html) 使用虚构数据。v3.11.0 的安装包不包含这次改动。本项目约定不在本地运行 Rust 或生产构建。
 
 | 已完成 | 开发和验证入口 |
 |---|---|
@@ -35,7 +35,7 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 
 - `npm test` 通过 111 项，`npm run test:agent` 通过 44 项，凭据扫描及 9 项扫描器测试通过。
 - CLI `preview --db :memory:` 已确认新建任务和前置关系会返回 `affected_count=2`，第二项为 `blocked`。
-- 不要把本机的 Rust 或生产构建结果当作验收依据，提交后查看 GitHub Actions 的 `rust-check` 和 `frontend-check`。
+- 不要把本机的 Rust 或生产构建结果当作验收依据。提交 `2b7664b` 已由 GitHub Actions 的 `rust-check` 和 `frontend-check` 通过。
 
 ## 1. 架构与数据流
 

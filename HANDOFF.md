@@ -20,7 +20,7 @@
 | [SHA256SUMS.txt](https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.11.0/SHA256SUMS.txt) | 已逐个下载 6 个安装包，本地 SHA-256、清单和 GitHub 资产摘要三方一致。两个 DMG 的应用版本和架构也已核对。 |
 | 验证范围 | 本轮未在各平台安装运行，未触发单独的 Android 工作流，发布页共 6 个桌面包和 1 份校验清单。 |
 
-**任务工作区待远程验证** · 已加入备注、六态、任务组、归档、历史拆分与复用、批量预演、冲突检查和幂等重试。Node/Vitest 本地测试已通过，Rust 编译与测试按约定只交给 GitHub Actions。不要在本地运行 `cargo check`、`cargo test` 或生产构建。
+**任务工作区远程验证已通过** · 已加入备注、六态、任务组、归档、历史拆分与复用、批量预演、冲突检查和幂等重试。[GitHub CI 52542030123](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52542030123) 的前端和 Rust job 均成功，Rust 远程 `cargo check` 与 `cargo test` 已通过。不要在本地运行 `cargo check`、`cargo test` 或生产构建。
 
 **接手入口** · 先读 [Agent 开发手册与下一步建议](AGENT_HANDOFF.md)，查接口示例看 [Agent 接入指南](docs/agent-integration.md)，查测量方法看 [性能报告](docs/performance.md)。[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 保留 v3.10.0 历史快照，接口和构建流程以当前代码为准。
 
@@ -201,13 +201,13 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 - **发布与验证** · `main` CI 通过后推送已有的 `v3.11.0` 附注标签。4 个平台构建和校验任务全部成功。6 个桌面包均已下载并校验，运行记录与校验清单见第 0 节。
 - **交接** · 更新本文件与 [AGENT_HANDOFF.md](AGENT_HANDOFF.md)，记录当前接口、运行时边界和后续验收场景。未执行 Android 发布或各平台安装测试。后续优先验证审核超时后能否取回实际提交结果。
 
-### 第 13 轮 · 2026-12-29 · 任务工作区实现（待 GitHub Actions 验证）
+### 第 13 轮 · 2026-12-29 · 任务工作区实现（GitHub Actions 已通过）
 
 - **工作区数据** · 新增任务状态、任务组、归档时间、来源任务、可复用备注和同步/备份 schema 4。旧 `done` 数据迁移为 `done` 状态，备注和组按 UID 独立合并。
 - **Agent 与审核** · MCP、CLI、独立 Bridge 与 Rust Bridge 对齐任务组、备注、历史拆分/复用、真实预演、版本前置条件和持久幂等回执。创建组、任务、关系及来源在一个事务内提交，冲突会整批回滚。
 - **前端** · 增加任务详情备注时间线、六态选择、任务组面板、历史复用对话框、依赖处理和预演摘要。任务组筛选会传递给看板及新增任务入口，非首屏组件按需加载。
-- **验证** · `npm test` 111 项、`npm run test:agent` 44 项、凭据检查 9 项及 CLI 预演冒烟通过，`git diff --check` 通过。按用户要求不以本地编译结果作为依据，Rust 与生产构建待 GitHub Actions 验证。
-- **遗留** · 未做桌面/Android 真机交互和双设备 schema 4 同步回归。当前版本号仍为 3.11.0，工作区功能不应在 CI 通过前打标签发布。
+- **验证** · `npm test` 111 项、`npm run test:agent` 44 项、凭据检查 9 项及 CLI 预演冒烟通过，`git diff --check` 通过。[GitHub CI 52542030123](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52542030123) 的类型检查、前端构建、包体积门禁、Rust `cargo check` 和 Rust 测试均通过。Node 20 弃用提示来自 GitHub Actions 的 `checkout@v4` 与 `setup-node@v4`，不影响结论。
+- **遗留** · 未做桌面/Android 真机交互和双设备 schema 4 同步回归。当前版本号仍为 3.11.0，工作区功能尚未制作新发布标签。
 
 ### 第 11 轮 · 2026-12-21 · Agent 友好改造（迷你交互小窗 + 本地 Bridge + MCP Server + CLI）
 
