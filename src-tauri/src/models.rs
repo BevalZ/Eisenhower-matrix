@@ -49,6 +49,9 @@ pub struct TaskPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: i64,
+    /// Dotted local number for humans. Writes still use the integer row ID.
+    #[serde(default)]
+    pub display_id: String,
     pub title: String,
     pub description: String,
     pub quadrant: i64,
@@ -290,6 +293,7 @@ pub struct AgentLearningSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct DigestTaskBrief {
     pub id: i64,
+    pub display_id: String,
     pub title: String,
     pub quadrant: i64,
     pub due_at: Option<i64>,

@@ -26,9 +26,16 @@ export function similarCompleted(tasks, groups, query, target, notes = []) {
   const results = [];
   for (const t of tasks) {
     if (!completed.has(t.id) || excluded.has(t.id)) continue;
+    const number = t.display_id || String(t.id);
+    const byNumber = number === term.replace(/^#/, "");
+    if (!byNumber && /^#\d+(?:\.\d+)*$/.test(term)) continue;
     const reasons = [];
     const title = t.title.toLowerCase();
     let score = 0;
+    if (byNumber) {
+      score += 200;
+      reasons.push("编号命中");
+    }
     if (title.includes(term)) {
       score += title === term ? 100 : 70;
       reasons.push("标题命中");
@@ -58,7 +65,7 @@ export function similarCompleted(tasks, groups, query, target, notes = []) {
       reasons.push("同一任务组");
       score += 4;
     }
-    results.push({ id: t.id, title: t.title, group_id: t.group_id ?? null, group_name: name,
+    results.push({ id: t.id, display_id: number, title: t.title, group_id: t.group_id ?? null, group_name: name,
       completed_at: t.completed_at, reasons, steps, score });
   }
   results.sort((a, b) => b.score - a.score || b.completed_at - a.completed_at || a.id - b.id);
@@ -118,6 +125,7 @@ export function draftHistory(tasks, options) {
   if (release_missing != null && typeof release_missing !== "boolean") throw new Error("release_missing 必须为布尔值");
   if (source_ids !== undefined && !Array.isArray(source_ids)) throw new Error("source_ids 需要一组来源编号");
   const index = new Map(tasks.map(t => [t.id,t]));
+  const number = id => index.get(id)?.display_id || id;
   const target = mode === "split" ? index.get(target_task_id) : undefined;
   const candidates = collectSources(tasks, options);
   const sourceIds = new Set(candidates.map(t => t.id));
@@ -129,9 +137,9 @@ export function draftHistory(tasks, options) {
   const titles = idMap(options.title_overrides, "title_overrides");
   const replacements = idMap(options.dependency_map, "dependency_map");
   for (const [id, title] of titles) {
-    if (!wanted.has(id)) throw new Error("改名的步骤 #" + id + " 未选中");
-    if (typeof title !== "string" || !title.trim()) throw new Error("步骤 #" + id + " 的标题不能为空");
-    if ([...title.trim()].length > 2000) throw new Error("步骤 #" + id + " 的标题最多 2000 字");
+    if (!wanted.has(id)) throw new Error("改名的步骤 #" + number(id) + " 未选中");
+    if (typeof title !== "string" || !title.trim()) throw new Error("步骤 #" + number(id) + " 的标题不能为空");
+    if ([...title.trim()].length > 2000) throw new Error("步骤 #" + number(id) + " 的标题最多 2000 字");
   }
   const makeGroup = !target && !target_group_id;
   const group = target ? target.group_id ?? null : target_group_id ?? "@new";
@@ -151,7 +159,7 @@ export function draftHistory(tasks, options) {
       continue;
     }
     if (usedTitles.has(key)) {
-      throw new Error("步骤 #" + usedTitles.get(key) + " 和 #" + t.id + " 同名，请改名或只选一项");
+      throw new Error("步骤 #" + number(usedTitles.get(key)) + " 和 #" + number(t.id) + " 同名，请改名或只选一项");
     }
     usedTitles.set(key, t.id);
     kept.set(t.id, t);
@@ -170,11 +178,11 @@ export function draftHistory(tasks, options) {
     }
   }
   for (const [dep, id] of replacements) {
-    if (!missingIds.has(dep)) throw new Error("前置 #" + dep + " 不需要替换，请重新核对选择");
+    if (!missingIds.has(dep)) throw new Error("前置 #" + number(dep) + " 不需要替换，请重新核对选择");
     const current = index.get(id);
     if (!current || current.deleted_at || current.status === "canceled" || current.archived_at != null ||
         current.group_archived_at != null || id === target?.id || missingIds.has(id) || sourceIds.has(id)) {
-      throw new Error("前置 #" + dep + " 需要指定本轮可用的任务编号");
+      throw new Error("前置 #" + number(dep) + " 需要指定本轮可用的任务编号");
     }
   }
   const ops = [];
@@ -209,7 +217,7 @@ export function draftHistory(tasks, options) {
           .filter(dep => dep != null))],
       };
       ops.push(op);
-      proposals.push({ ...op, reason: "历史步骤 #" + id + " · " + t.title });
+      proposals.push({ ...op, reason: "历史步骤 #" + number(id) + " · " + t.title });
       pending.delete(id);
     }
     if (count === pending.size) {

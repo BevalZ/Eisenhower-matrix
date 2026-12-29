@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { matchesTaskTerm, numberOf, taskNumber } from "../taskNumber";
 import { computed, ref } from "vue";
 import { useTasks } from "../composables/useTasks";
 import type { Task, TaskLinks } from "../types";
@@ -38,7 +39,7 @@ const results = computed(() => {
   const matches: Task[] = [];
   for (const task of tasks.value) {
     if (task.id === props.task?.id || exclude.has(task.id) || (task.done && !term)) continue;
-    if (term && !task.title.toLowerCase().includes(term) && !String(task.id).startsWith(term.replace(/^#/, ""))) continue;
+    if (term && !matchesTaskTerm(task, term, task.title.toLowerCase())) continue;
     matches.push(task);
     if (matches.length === 12) break;
   }
@@ -55,7 +56,7 @@ function change(key: keyof TaskLinks, id: number, remove = false) {
 
 <template>
   <details class="links" :open="!!plan">
-    <summary>任务关系 <span v-if="task">#{{ task.id }}</span>
+    <summary>任务关系 <span v-if="task">#{{ taskNumber(task) }}</span>
       <span v-if="plan?.blocked_by_ids.length"> · 等待 {{ plan.blocked_by_ids.length }} 项</span>
     </summary>
     <div v-for="row in relations" :key="row.label" class="group">
@@ -63,9 +64,9 @@ function change(key: keyof TaskLinks, id: number, remove = false) {
       <div class="linked">
         <div v-for="id in row.ids" :key="id" class="item">
           <span class="name" :title="taskIndex.get(id)?.title">
-            {{ taskIndex.get(id)?.done ? '✓ ' : '' }}#{{ id }} {{ taskIndex.get(id)?.title ?? "任务已移除" }}
+            {{ taskIndex.get(id)?.done ? '✓ ' : '' }}#{{ numberOf(taskIndex, id) }} {{ taskIndex.get(id)?.title ?? "任务已移除" }}
           </span>
-          <button v-if="row.key" type="button" :aria-label="`解除${row.label} #${id}`"
+          <button v-if="row.key" type="button" :aria-label="`解除${row.label} #${numberOf(taskIndex, id)}`"
             @click="change(row.key, id, true)">×</button>
         </div>
       </div>
@@ -80,7 +81,7 @@ function change(key: keyof TaskLinks, id: number, remove = false) {
     <p class="hint">{{ hints[kind] }}</p>
     <div class="matches">
       <button v-for="other in results" :key="other.id" type="button" @click="change(kind, other.id)">
-        <span class="name">#{{ other.id }} {{ other.title }}</span>
+        <span class="name">#{{ taskNumber(other) }} {{ other.title }}</span>
         <span>{{ other.done ? "已完成" : "Q" + other.quadrant }} ＋</span>
       </button>
       <p v-if="!results.length" class="hint">暂无匹配任务</p>

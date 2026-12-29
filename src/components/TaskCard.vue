@@ -5,6 +5,7 @@ import { QUADRANT_META } from "../types";
 import { dueLabel, dueState, urgentTarget } from "../due";
 
 import { statusNames, stage } from "../taskWorkspace";
+import { parentNumber, taskNumber } from "../taskNumber";
 
 const dateTimeFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
 
@@ -34,7 +35,7 @@ const relationLabel = computed(() => {
   if (!plan) return "";
   if (plan.canceled_dependency_ids?.length) return "前置已取消，需处理";
   if (plan.blocked_by_ids.length) return `等待 ${plan.blocked_by_ids.length} 项`;
-  if (plan.parent_id) return `父任务 #${plan.parent_id}`;
+  if (plan.parent_id) return `父任务 #${parentNumber(props.task)}`;
   if (plan.child_ids.length) return `${plan.child_ids.length} 个子任务`;
   if (plan.dependent_ids.length) return `${plan.dependent_ids.length} 项后续`;
   return "任务关联";
@@ -61,7 +62,7 @@ function onAnimationEnd(e: AnimationEvent) {
 }
 const label = computed(
   () =>
-    `${props.task.title}，${meta.value.name}，优先级 ${Math.round(props.task.priority)}${props.task.done ? "，已完成" : ""}`,
+    `#${taskNumber(props.task)} ${props.task.title}，${meta.value.name}，优先级 ${Math.round(props.task.priority)}${props.task.done ? "，已完成" : ""}`,
 );
 
 function onPointerDown(e: PointerEvent) {
@@ -107,6 +108,7 @@ function onKeyDown(e: KeyboardEvent) {
     <div class="card-body">
       <div class="card-top">
         <span class="check" :class="{ checked: task.done }"></span>
+        <span class="task-number">#{{ taskNumber(task) }}</span>
         <span class="title">{{ task.title }}</span>
       </div>
       <p v-if="task.description" class="desc">{{ task.description }}</p>
@@ -148,6 +150,7 @@ function onKeyDown(e: KeyboardEvent) {
             <path d="M1.5 5.5L4 8L8.5 2.5" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
+        <span class="task-number" :title="'#' + taskNumber(task)">#{{ taskNumber(task) }}</span>
         <span class="title" :title="task.title">{{ task.title }}</span>
         <button class="del edit" aria-label="编辑任务" title="编辑（Enter / 双击）" @click="emit('edit', task)">
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round">
@@ -236,6 +239,15 @@ function onKeyDown(e: KeyboardEvent) {
 .card-body { padding: 9px 11px 9px 13px; }
 /* min-height keeps the ghost (no delete button) exactly as tall as the card */
 .card-top { display: flex; align-items: center; gap: 8px; min-height: 22px; }
+.task-number {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  max-width: 32%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .title {
   flex: 1;
   font-weight: 500;

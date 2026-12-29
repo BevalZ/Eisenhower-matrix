@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import TaskNotes from "./TaskNotes.vue";
+import { numberOf, taskNumber } from "../taskNumber";
 import { useWorkspace, type Workspace } from "../composables/useWorkspace";
 import { useTasks } from "../composables/useTasks";
 import { confirmCompletion, stage, statusEnglish, statusNames } from "../taskWorkspace";
@@ -112,7 +113,7 @@ async function save() {
   <div class="overlay" @keydown.stop @click.self="close" @keydown.esc.stop="close">
     <form class="dialog anim-popIn" role="dialog" aria-modal="true" aria-labelledby="edit-title" @submit.prevent="save">
       <div class="head">
-        <h3 id="edit-title">任务详情 <small>#{{ task.id }}</small></h3>
+        <h3 id="edit-title">任务详情 <small>#{{ taskNumber(task) }}</small></h3>
         <button type="button" class="jump" @click="notes?.focus()">写备注</button>
         <button type="button" class="close-btn" aria-label="关闭" @click="close">
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>
@@ -146,10 +147,10 @@ async function save() {
       </div>
       <p v-if="task.plan?.blocked_by_ids.length" class="blocked">
         {{ task.plan.canceled_dependency_ids?.length ? "前置已取消，需处理" : "受阻" }} ·
-        {{ task.plan.blocked_by_ids.map(id => taskIndex.get(id)?.title ?? '#' + id).join('、') }}
+        {{ task.plan.blocked_by_ids.map(id => '#' + numberOf(taskIndex, id) + ' ' + (taskIndex.get(id)?.title ?? '')).join('、') }}
       </p>
       <details v-if="origin" class="source origin">
-        <summary>查看原任务 · #{{ origin.id }} {{ origin.title }}</summary>
+        <summary>查看原任务 · #{{ taskNumber(origin) }} {{ origin.title }}</summary>
         <p>{{ statusNames[stage(origin)] }} · Q{{ origin.quadrant }}
           <template v-if="origin.completed_at"> · {{ new Date(origin.completed_at).toLocaleDateString() }} 完成</template>
           <template v-if="origin.group_id"> · {{ data.groups.find(g => g.uid === origin?.group_id)?.name ?? "原组不可用" }}</template>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { numberOf, parentNumber, taskNumber } from "../taskNumber";
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import BatchPreview from "./BatchPreview.vue";
 import {
@@ -107,7 +108,11 @@ const counts = computed(() => {
 
 const acceptedProposals = computed(() => proposals.value.filter((p) => p.accepted));
 const missingRef = computed(() => missingProposalRef(acceptedProposals.value));
-const taskIndex = computed(() => new Map(tasks.value.map((t) => [t.id, t])));
+// A focused list can reference children that are outside the popup. Resolve
+// their numbers without adding these rows to the user's selection or export.
+const references = ref<Task[]>([]);
+const taskIndex = computed(() => new Map([...tasks.value, ...references.value].map((t) => [t.id, t])));
+const number = (id: number) => numberOf(taskIndex.value, id);
 const selectedChanges = computed(() => acceptedProposals.value.map(({ accepted: _keep, ...rest }) => rest));
 const preview = ref<PreviewResult>();
 const truncated = computed(() => !!preview.value && preview.value.affected_count > preview.value.changes.length);
@@ -120,7 +125,7 @@ function proposedTarget(id: number | string) {
   if (id === "@new" && proposals.value.some(p=>p.action==="create_group")) return "本次新建的任务组";
   const title = typeof id === "number" ? taskIndex.value.get(id)?.title
     : proposals.value.find((p) => p.ref && "@" + p.ref === id)?.title;
-  const label = typeof id === "number" ? "#" + id : id;
+  const label = typeof id === "number" ? "#" + number(id) : id;
   return title ? `${label} ${title}` : label;
 }
 function describeLinks(p: AgentProposal) {
@@ -165,8 +170,23 @@ function applyPayload(next: AgentPopupPayload) {
 }
 
 const taskRefresh = createRefreshQueue(
-  () => transport.getTasks(focus.value && payload.value.task_ids.length ? payload.value.task_ids : undefined),
-  (incoming) => {
+  async () => {
+    const ids = focus.value && payload.value.task_ids.length ? payload.value.task_ids : undefined;
+    const incoming = await transport.getTasks(ids);
+    const missing = new Set<number>();
+    if (ids) {
+      for (const { plan } of incoming) {
+        if (!plan) continue;
+        for (const id of [...plan.child_ids, ...plan.depends_on_ids, ...plan.dependent_ids, ...plan.related_ids]) {
+          missing.add(id);
+        }
+      }
+      for (const t of incoming) missing.delete(t.id);
+    }
+    return { incoming, linked: missing.size ? await transport.getTasks([...missing]) : [] };
+  },
+  ({ incoming, linked }) => {
+    references.value = linked;
     tasks.value = reconcileTasks(tasks.value, incoming);
     const valid = new Set(incoming.filter((t) => !t.done || showDone.value).map((t) => t.id));
     for (const id of selectedIds.value) if (!valid.has(id)) selectedIds.value.delete(id);
@@ -314,7 +334,7 @@ async function sendToAgent(action: "submitted" | "cancelled" | "message") {
 
 async function copyContextForAgent() {
   const source = selectedTasks.value.length > 0 ? selectedTasks.value : filteredTasks.value;
-  const markdown = formatTasksForAgent(source, agentNote.value);
+  const markdown = formatTasksForAgent(source, agentNote.value, taskIndex.value);
   try {
     await navigator.clipboard.writeText(markdown);
     flashStatus(`已复制 ${source.length} 条任务上下文，可直接粘贴给 Agent`);
@@ -575,7 +595,7 @@ onUnmounted(() => {
             <label class="check-wrap">
               <input v-model="item.accepted" type="checkbox" />
               <span class="action-tag" :class="`act-${item.action}`">{{ ACTION_LABELS[item.action] }}</span>
-              <span v-if="item.task_id">#{{ item.task_id }}</span>
+              <span v-if="item.task_id">#{{ number(item.task_id) }}</span>
               <span v-if="item.ref" class="ref-label">@{{ item.ref }}</span>
             </label>
             <div v-if="['create','update','move'].includes(item.action)" class="q-picker">
@@ -602,7 +622,7 @@ onUnmounted(() => {
           <p v-if="item.task_id && !item.title" class="proposal-links">{{ taskIndex.get(item.task_id)?.title }}</p>
           <p v-if="item.note" class="proposal-desc">{{ item.note.body }}{{ item.note.reusable ? ' · 供复用参考' : '' }}</p>
           <p v-if="item.status" class="proposal-links">状态 · {{ statusNames[item.status] }}</p>
-          <p v-if="item.origin_id" class="proposal-links">历史来源 #{{ item.origin_id }}</p>
+          <p v-if="item.origin_id" class="proposal-links">历史来源 #{{ number(item.origin_id) }}</p>
           <p v-if="item.group_id !== undefined" class="proposal-links">
             任务组 · {{ item.group_id === '@new' ? '本次新建' : item.group_id ?? '移出' }}
           </p>
@@ -621,7 +641,7 @@ onUnmounted(() => {
           <p v-if="item.description" class="proposal-desc">{{ item.description }}</p>
           <p v-if="item.reason" class="task-note"><strong>Agent</strong> {{ item.reason }}</p>
         </article>
-        <BatchPreview v-if="preview" :preview="preview" />
+        <BatchPreview v-if="preview" :preview="preview" :tasks="taskIndex" />
       </fieldset>
 
       <!-- Board & Pick modes -->
@@ -662,7 +682,7 @@ onUnmounted(() => {
               v-model="searchQuery"
               type="search"
               class="search-input"
-              placeholder="搜索任务..."
+              placeholder="搜索任务或 #编号…"
             />
             <label class="done-toggle">
               <input v-model="showDone" type="checkbox" />
@@ -700,7 +720,7 @@ onUnmounted(() => {
                   :checked="task.done"
                   @change="toggleDone(task)"
                 />
-                <span class="mini-grid-title" :title="task.description || task.title">{{ task.title }}</span>
+                <span class="mini-grid-title" :title="task.description || task.title">#{{ taskNumber(task) }} {{ task.title }}</span>
               </div>
             </div>
           </section>
@@ -749,10 +769,10 @@ onUnmounted(() => {
               </details>
               <p v-else-if="task.description" class="card-desc">{{ task.description }}</p>
               <div class="card-meta">
-                <span>#{{ task.id }}</span>
+                <span>#{{ taskNumber(task) }}</span>
                 <span>优先级 {{ Math.round(task.priority) }}</span>
-                <span v-if="task.plan?.parent_id">父任务 #{{ task.plan.parent_id }}</span>
-                <span v-if="task.plan?.blocked_by_ids.length" class="waiting">等待 #{{ task.plan.blocked_by_ids.join('、#') }}</span>
+                <span v-if="task.plan?.parent_id">父任务 #{{ parentNumber(task) }}</span>
+                <span v-if="task.plan?.blocked_by_ids.length" class="waiting">等待 #{{ task.plan.blocked_by_ids.map(number).join('、#') }}</span>
                 <span
                   v-if="task.due_at !== null"
                   class="due-tag"

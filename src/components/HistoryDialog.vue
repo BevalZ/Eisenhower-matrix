@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { matchesTaskTerm, numberOf, taskNumber } from "../taskNumber";
 import { computed, onMounted, ref, watch } from "vue";
 import { collectSources, draftHistory, similarCompleted, suggestedSteps } from "../../agent/history.mjs";
 import { useWorkspace } from "../composables/useWorkspace";
@@ -37,6 +38,7 @@ let commitKey = "";
 // The writer checks the versions again at preview and at commit.
 const snapshot = tasks.value.map(t => ({ ...t, plan: t.plan ? { ...t.plan } : null }));
 const byId = new Map(snapshot.map(t => [t.id, t]));
+const number = (id: number) => numberOf(byId, id);
 const target = props.target ? byId.get(props.target.id) : undefined;
 const excluded = new Set(target?.plan?.child_ids ?? []);
 const history = snapshot.filter(t => t.done && !excluded.has(t.id))
@@ -52,7 +54,10 @@ const filtered = computed(() => {
   const term = stepQuery.value.trim().toLowerCase();
   if (!term) return rows.value;
   // Keep the edited row on screen when its title is changed.
-  return rows.value.filter(r => ("#" + r.id + " " + byId.get(r.id)?.title).toLowerCase().includes(term));
+  return rows.value.filter(r => {
+    const source = byId.get(r.id);
+    return source && matchesTaskTerm(source, term, source.title.toLowerCase());
+  });
 });
 const pageCount = computed(() => Math.ceil(filtered.value.length / pageSize));
 const pageRows = computed(() => filtered.value.slice(stepPage.value * pageSize, (stepPage.value + 1) * pageSize));
@@ -196,14 +201,14 @@ async function submit() {
           <p v-if="!query.trim()">最近完成 · 含归档</p>
           <template v-if="query.trim()">
             <button class="case" v-for="m in matches" :key="m.id" @click="selectSource(byId.get(m.id))">
-              <strong>{{ m.title }} · #{{ m.id }}</strong>
+              <strong>{{ m.title }} · #{{ number(m.id) }}</strong>
               <small>{{ m.group_name }} · {{ m.reasons.join('、') }} · {{ m.steps }} 个已完成子任务</small>
             </button>
             <p v-if="!matches.length">未找到历史依据，请换一个关键词。</p>
           </template>
           <template v-else>
             <button v-for="t in history.slice(0,12)" :key="t.id" class="case" @click="selectSource(t)">
-              <strong>{{ t.title }} · #{{ t.id }}</strong>
+              <strong>{{ t.title }} · #{{ taskNumber(t) }}</strong>
               <small v-if="t.completed_at">{{ new Date(t.completed_at).toLocaleDateString() }}</small>
             </button>
             <p v-if="!history.length">完成任务后，可以在这里复用历史步骤。</p>
@@ -217,7 +222,7 @@ async function submit() {
         <fieldset v-else :disabled="busy">
           <div class="source">
             <div v-if="blank">空白草案 · 不引用历史记录</div>
-            <div v-else>来源 · {{ selected?.title ?? sourceGroup?.name }} {{ selected ? '#' + selected.id : '' }}</div>
+            <div v-else>来源 · {{ selected?.title ?? sourceGroup?.name }} {{ selected ? '#' + taskNumber(selected) : '' }}</div>
             <button class="link" @click="back">重选</button>
           </div>
           <p v-if="selected?.description">{{ selected.description }}</p>
@@ -243,13 +248,13 @@ async function submit() {
             <p v-if="!pageRows.length">没有匹配的步骤。</p>
           </template>
           <div class="step" v-for="row in pageRows" :key="row.id">
-            <label><input type="checkbox" v-model="row.checked" /> #{{ row.id }}</label>
-            <input type="text" maxlength="2000" v-model="row.title" :aria-label="'步骤标题 ' + row.id" :disabled="!row.checked" />
-            <select v-model="row.quadrant" :aria-label="'象限 ' + row.id" :disabled="!row.checked">
+            <label><input type="checkbox" v-model="row.checked" /> #{{ number(row.id) }}</label>
+            <input type="text" maxlength="2000" v-model="row.title" :aria-label="'步骤标题 ' + number(row.id)" :disabled="!row.checked" />
+            <select v-model="row.quadrant" :aria-label="'象限 ' + number(row.id)" :disabled="!row.checked">
               <option v-for="q in [1,2,3,4]" :key="q" :value="q">Q{{ q }}</option>
             </select>
-            <input type="datetime-local" v-model="row.due" :aria-label="'截止日期 ' + row.id" :disabled="!row.checked" />
-            <small v-if="byId.get(row.id)?.plan?.depends_on_ids.length">原前置 · #{{ byId.get(row.id)?.plan?.depends_on_ids.join('、#') }}</small>
+            <input type="datetime-local" v-model="row.due" :aria-label="'截止日期 ' + number(row.id)" :disabled="!row.checked" />
+            <small v-if="byId.get(row.id)?.plan?.depends_on_ids.length">原前置 · #{{ byId.get(row.id)?.plan?.depends_on_ids.map(number).join('、#') }}</small>
           </div>
           <template v-if="suggestions.length">
             <p>从描述和已标记备注提取的建议，点击加入本次草案。上次未记录独立子任务。</p>
@@ -258,11 +263,11 @@ async function submit() {
           <label v-if="target" class="extra">本次新增建议 · 每行一项
             <textarea v-model="extra" :placeholder="blank ? '输入要完成的步骤' : '根据原描述或复盘补充步骤'" />
           </label>
-          <p v-for="s in draft.skipped" :key="s.id">跳过同名步骤「{{ s.title }}」 · 已有 #{{ s.existing_id }}</p>
+          <p v-for="s in draft.skipped" :key="s.id">跳过同名步骤「{{ s.title }}」 · 已有 #{{ number(s.existing_id) }}</p>
           <HistoryDependencies v-if="selection.missing.length" :missing="selection.missing" :tasks="byId"
             :target-id="target?.id" :source-ids="sourceIds" v-model="replacements" v-model:release="releaseMissing" />
           <p v-if="!draft.ops.length">{{ draft.message }}</p>
-          <BatchPreview v-if="preview" :preview="preview" />
+          <BatchPreview v-if="preview" :preview="preview" :tasks="byId" />
         </fieldset>
         <p v-if="error" role="alert">{{ error }}</p>
       </div>

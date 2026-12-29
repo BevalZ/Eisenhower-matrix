@@ -32,8 +32,10 @@ const DELTA_REMOVED: &str = "SELECT id FROM tasks INDEXED BY idx_tasks_updated_a
                             WHERE updated_at > ?1 AND deleted_at IS NOT NULL ORDER BY id";
 
 pub fn read_task(row: &Row<'_>) -> rusqlite::Result<Task> {
+    let id = row.get::<_, i64>(0)?;
     Ok(Task {
-        id: row.get(0)?,
+        id,
+        display_id: id.to_string(),
         title: row.get(1)?,
         description: row.get(2)?,
         quadrant: row.get(3)?,
@@ -596,6 +598,7 @@ impl Db {
                 origin_id: input.workspace.origin_id, has_origin: input.workspace.origin_id.is_some(),
                 plan: None,
                 id,
+                display_id: id.to_string(),
                 title: title.to_string(),
                 description: input.description.clone(),
                 quadrant: input.quadrant,
@@ -1597,6 +1600,7 @@ impl Db {
 
         let to_brief = |t: &Task| DigestTaskBrief {
             id: t.id,
+            display_id: t.display_id.clone(),
             title: t.title.clone(),
             quadrant: t.quadrant,
             due_at: t.due_at,
@@ -2021,6 +2025,7 @@ impl Db {
                                                 group_archived_at:None, updated_at:next_stamp,origin_id:None, has_origin:false,
                                                 plan: None,
                                                 id: next_id,
+                                                display_id: next_id.to_string(),
                                                 title: new_title,
                                                 description: new_desc.to_string(),
                                                 quadrant: new_q,
@@ -3393,6 +3398,46 @@ mod tests {
 
     fn find(db: &Db, id: i64) -> Task {
         db.get_tasks().unwrap().into_iter().find(|t| t.id == id).unwrap()
+    }
+
+    #[test]
+    fn hierarchical_numbers_are_stable_across_previews_reparenting_and_restore() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        let child = |parent| {
+            let mut t = input("步骤", 2, 50.0);
+            t.links.parent_id = Some(Some(TaskRef::Id(parent)));
+            t
+        };
+        db.create_tasks_batch(&(1..=14).map(|_| input("根任务", 1, 90.0)).collect::<Vec<_>>()).unwrap();
+        let children = db.create_tasks_batch(&(1..=10).map(|_| child(14)).collect::<Vec<_>>()).unwrap();
+        assert_eq!(children[0].display_id, "14.1");
+        assert_eq!(children[9].display_id, "14.10");
+        let nested = db.create_task(&child(15)).unwrap();
+        assert_eq!(nested.display_id, "14.1.1");
+        let cursor = db.get_tasks_delta(None, None).unwrap();
+        let move_child = json!([{"action":"update","id":15,"parent_id":13}]);
+        let ops: Vec<AgentBatchOp> = serde_json::from_value(move_child.clone()).unwrap();
+        let preview = serde_json::to_value(db.preview_batch_ops(&ops).unwrap()).unwrap();
+        let change = preview["changes"].as_array().unwrap().iter().find(|c| c["id"] == nested.id).unwrap();
+        assert_eq!(change["before"]["display_id"], "14.1.1");
+        assert_eq!(change["after"]["display_id"], "13.1.1");
+        assert_eq!(db.get_task(nested.id).unwrap().unwrap().display_id, "14.1.1");
+        execute_workspace(&db, move_child).unwrap();
+        let delta = db.get_tasks_delta(Some(cursor.generation), Some(cursor.watermark)).unwrap();
+        assert!(delta.full);
+        assert_eq!(delta.tasks.iter().find(|t| t.id == nested.id).unwrap().display_id, "13.1.1");
+        db.delete_task(16).unwrap();
+        assert_eq!(db.get_deleted_tasks().unwrap()[0].display_id, "14.2");
+        assert_eq!(find(&db, 17).display_id, "14.3");
+        assert_eq!(db.create_task(&child(14)).unwrap().display_id, "14.11");
+        db.restore_tasks(&[16]).unwrap();
+        execute_workspace(&db, json!([{"action":"update","id":15,"parent_id":null}])).unwrap();
+        assert_eq!(find(&db, nested.id).display_id, "15.1");
+        execute_workspace(&db, json!([{"action":"update","id":15,"parent_id":14}])).unwrap();
+        db.migrate().unwrap();
+        assert_eq!(find(&db, nested.id).display_id, "14.1.1");
+        assert_eq!(find(&db, 16).display_id, "14.2");
     }
 
     #[test]

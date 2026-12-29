@@ -2405,7 +2405,7 @@ test("MCP reads direct links across pages without inventing scores, deadlines or
     const second = await tool("list_tasks", { compact: true, blocked: false, limit: 1, offset: first.next_offset });
     assert.equal(second.next_offset, null);
     assert.deepEqual(second.tasks[0], {
-      id: 2, title: "构建", quadrant: 4, priority: 12, due_at: null,
+      id: 2, display_id: "2", title: "构建", quadrant: 4, priority: 12, due_at: null,
       status: "pending", archived: false, group_id: null, note_count: 0,
       done: false, tags: ["流水线"], plan: created[1].plan,
     });
@@ -2626,6 +2626,100 @@ test("sibling order depends only on their own priorities", () => {
     assert.deepEqual(taskIds(db.filterTasks({ parent_id: 1 })), [2, 3]);
   } finally {
     db.close();
+  }
+});
+
+test("child numbers survive legacy migration, sorting, trash, reparenting and transaction rollback", () => {
+  const { dir, dbPath } = tempDbPath();
+  let db = new AgentTaskDb(dbPath);
+  try {
+    db.createTasksBatch(Array.from({ length: 14 }, (_, i) => ({ title: "任务 " + (i + 1) })));
+    const children = db.createTasksBatch(Array.from({ length: 10 }, (_, i) =>
+      ({ title: "子任务", parent_id: 14, priority: i + 1 })));
+    assert.deepEqual(children.map(t => t.display_id), children.map((_, i) => "14." + (i + 1)));
+    const [nested] = db.createTasksBatch([{ title: "下级", parent_id: 15 }]);
+    assert.equal(nested.display_id, "14.1.1");
+    assert.equal(db.getTask(14).display_id, "14");
+    const before = db.getTasks();
+    // Simulate the schema immediately before numbers were introduced.
+    db.conn.exec("DROP TRIGGER task_slot_insert; DROP TRIGGER task_slot_update; DROP TABLE task_child_slots;");
+    db.close();
+    db = new AgentTaskDb(dbPath);
+    assert.deepEqual(db.getTasks(), before);
+    assert.equal(db.filterTasks({ parent_id: 14, limit: 1 })[0].display_id, "14.10");
+    db.patchTask(15, { priority: 100 });
+    assert.equal(db.filterTasks({ parent_id: 14, limit: 1 })[0].display_id, "14.1");
+    db.executeBatchOps([{ action: "delete", id: 16 }]);
+    assert.equal(db.filterTasks({ deleted_only: true })[0].display_id, "14.2");
+    assert.equal(db.getTask(17).display_id, "14.3");
+    const preview = db.executeBatchOps([{ action: "create", title: "候选", parent_id: 14 }], true);
+    assert.equal(preview.changes[0].after.display_id, "14.11");
+    assert.throws(() => db.executeBatchOps([
+      { action: "create", title: "撤销", parent_id: 14 },
+      { action: "update", id: 14, parent_id: nested.id },
+    ]), /循环/);
+    // An older task attached later gets a new slot, never a lower sibling's slot.
+    db.patchTask(1, { parent_id: 14 });
+    assert.equal(db.getTask(1).display_id, "14.11");
+    db.executeBatchOps([{ action: "restore", id: 16 }]);
+    assert.equal(db.getTask(16).display_id, "14.2");
+    const move = [{ action: "update", id: 15, parent_id: 13 }];
+    const change = db.executeBatchOps(move, true).changes.find(c => c.id === nested.id);
+    assert.deepEqual([change.before.display_id, change.after.display_id], ["14.1.1", "13.1.1"]);
+    assert.equal(db.getTask(nested.id).display_id, "14.1.1");
+    db.executeBatchOps(move);
+    assert.equal(db.getTask(nested.id).display_id, "13.1.1");
+    assert.equal(db.getTask(16).display_id, "14.2");
+    assert.deepEqual(db.filterTasks({ ids: "14.1" }), []);
+    db.patchTask(15, { parent_id: null });
+    assert.equal(db.getTask(nested.id).display_id, "15.1");
+    db.patchTask(15, { parent_id: 14 });
+    db.close();
+    db = new AgentTaskDb(dbPath);
+    assert.equal(db.getTask(nested.id).display_id, "14.1.1");
+    assert.equal(db.getTask(1).display_id, "14.11");
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP and CLI resolve exact dotted numbers, including 14.10 and hidden ancestors", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const { execFileSync } = await import("node:child_process");
+  const run = (...args) => JSON.parse(execFileSync(process.execPath, [
+    path.join(__dirname, "cli.mjs"), ...args, "--db", dbPath,
+  ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+  try {
+    await tool("create_tasks", { tasks: [
+      ...Array.from({ length: 14 }, (_, i) => ({ title: "任务 " + (i + 1) })),
+      ...Array.from({ length: 10 }, (_, i) => ({ title: "子任务", parent_id: 14, priority: i + 1 })),
+    ] });
+    const list = async args => (await tool("list_tasks", { compact: true, ...args })).tasks;
+    assert.deepEqual(taskIds(await list({ ids: ["14.10", 15] })), [24, 15]);
+    assert.deepEqual(taskIds(await list({ q: "#14.1" })), [15]);
+    assert.deepEqual(taskIds(await list({ q: "14.10" })), [24]);
+    assert.equal((await list({ parent_id: 14, offset: 9, limit: 1 }))[0].display_id, "14.1");
+    assert.equal(run("add", "更深", "--parent", "14.10").task.display_id, "14.10.1");
+    assert.equal(run("update", "14.10", "--title", "新版").task.id, 24);
+    assert.equal((await list({ ids: ["14.1"] }))[0].title, "子任务");
+    assert.deepEqual(taskIds(await list({ parent_id: "14.10" })), [25]);
+    assert.deepEqual(await list({ parent_id: "14.1" }), []);
+    assert.throws(() => run("delete", "14.0"));
+    assert.throws(() => run("delete", "14.100"));
+    run("delete", "14.1");
+    assert.deepEqual(taskIds(await list({ ids: ["14.10"] })), [24]);
+    run("restore", "14.1");
+    run("toggle", "14.10");
+    const m = await tool("find_similar_completed", { q: "#14.10" });
+    assert.equal(m.matches[0].display_id, "14.10");
+    assert.equal((await list({ ids: ["14.10.1"] }))[0].display_id, "14.10.1");
+    assert.equal(run("list", "--ids", "14.1").tasks[0].id, 15);
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

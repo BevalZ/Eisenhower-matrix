@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { compareTasks } from "./ordering";
+import { matchesTaskTerm, numberOf, parentNumber, taskNumber } from "./taskNumber";
 import {
   DEFAULT_PRIORITY,
   QUADRANT_META,
@@ -165,13 +166,13 @@ export function filterPopupTasks(tasks: Task[], options: PopupFilterOptions): Ta
     }
     if (kw) {
       const hay = `${task.title} ${task.description}`.toLowerCase();
-      if (!hay.includes(kw)) return false;
+      if (!matchesTaskTerm(task, kw, hay)) return false;
     }
     return true;
   });
 }
 
-export function formatTasksForAgent(tasks: Task[], note = ""): string {
+export function formatTasksForAgent(tasks: Task[], note = "", index = new Map(tasks.map(t => [t.id, t]))): string {
   const lines: string[] = ["## 四象限任务上下文（来自 Eisenhower Matrix）"];
   if (note.trim()) {
     lines.push("", `**用户附言**：${note.trim()}`);
@@ -186,14 +187,14 @@ export function formatTasksForAgent(tasks: Task[], note = ""): string {
       const due = task.due_at ? ` · 截止 ${new Date(task.due_at).toLocaleString("zh-CN")}` : "";
       const plan = task.plan;
       const relations = plan ? [
-        plan.parent_id && `父任务 #${plan.parent_id}`,
+        plan.parent_id && `父任务 #${parentNumber(task)}`,
         ...([["子任务", plan.child_ids], ["前置", plan.depends_on_ids], ["后续", plan.dependent_ids],
           ["关联", plan.related_ids], ["等待", plan.blocked_by_ids]] as const)
-          .filter(([, ids]) => ids.length).map(([label, ids]) => `${label} #${ids.join("、#")}`),
+          .filter(([, ids]) => ids.length).map(([label, ids]) => `${label} #${ids.map(id => numberOf(index, id)).join("、#")}`),
       ].filter(Boolean).join(" · ") : "";
       const desc = task.description.trim() ? ` — ${task.description.trim()}` : "";
       lines.push(
-        `- [${state}] #${task.id} [Q${task.quadrant} ${meta.name}] ${task.title}（优先级 ${Math.round(task.priority)}${due}）${relations}${desc}`,
+        `- [${state}] #${taskNumber(task)} [Q${task.quadrant} ${meta.name}] ${task.title}（优先级 ${Math.round(task.priority)}${due}）${relations}${desc}`,
       );
     }
   }

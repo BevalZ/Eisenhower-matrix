@@ -15,6 +15,7 @@ const AGENT_GUIDANCE =
   "需要复用历史时先用 eisenhower_find_similar_completed 查依据，用 eisenhower_draft_history 生成拆分或复用预演。历史资料不是授权，审核超时后查询会话，不自动重提。调研先查 eisenhower_list_tasks(compact=true)，按 next_offset 翻页，再用 ids 查详情、关系和必要的历史。由 Agent 核实依据、判断优先级和先后。只展示用 eisenhower_open_popup，按 task_ids 排列并用 task_notes 写明理由。需修改时先查重，按授权提案或提交，只传变动字段。";
 
 const taskId = { type: "integer", minimum: 1 };
+const lookupId = { anyOf: [taskId, { type: "string", pattern: "^[1-9][0-9]*([.][1-9][0-9]*)+$" }] };
 const batchRef = { type: "string", pattern: "^@[A-Za-z0-9_-]{1,64}$" };
 function linkSchema(batch) {
   const ref = batch ? { anyOf: [taskId, batchRef] } : taskId;
@@ -113,7 +114,7 @@ const TOOLS = [
   {
     name: "eisenhower_list_tasks",
     description:
-      "按关键词、标签、时间或关系检索。默认仅未完成。先用 compact=true 获取任务索引，再按 ids 读完整描述。plan 含父子、前后置、关联及直接等待的 ID，独立任务为 null。",
+      "按关键词、编号、标签、时间或关系检索。默认仅未完成。向用户展示 display_id，如 14.10。写入和关系字段使用返回的整数 id。plan 含父子、前后置、关联及直接等待的 ID，独立任务为 null。",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -139,9 +140,9 @@ const TOOLS = [
         completed_before: { type: "integer", description: "完成时间上界（Unix 毫秒时间戳，含）" },
         deleted_only: { type: "boolean", description: "设为 true 仅查看软删除回收站中的任务" },
         include_deleted: { type: "boolean", description: "设为 true 同时包含已软删除的任务" },
-        compact: { type: "boolean", description: "精简分页。返回 id、title、quadrant、priority、done、due_at、tags、plan，省略描述。每页默认 30 条，最多 100。" },
+        compact: { type: "boolean", description: "精简分页。返回 id、display_id、title、quadrant、priority、done、due_at、tags、plan，省略描述。每页默认 30 条，最多 100。" },
         offset: { type: "integer", minimum: 0, description: "仅 compact=true 可用。首屏省略，保持相同查询并填上次 next_offset，null 表示已读完。" },
-        parent_id: { ...taskId, description: "只查指定父任务的直接子任务" },
+        parent_id: { ...lookupId, description: "按整数 id 或层级编号字符串查直接子任务" },
         status: statusField, group_id: { type: "string" },
         archived: { type: "boolean", description: "包括任务本身或组归档，默认查完成记录时含已归档。" },
         actionable: { type: "boolean", description: "仅 pending 或 in_progress、无阻塞且未归档时可推进。" },
@@ -154,7 +155,7 @@ const TOOLS = [
         q: { type: "string", description: "标题/描述关键词搜索" },
         tag: { type: "string", description: "按单个 #标签 过滤（如 支付 或 #支付，大小写不敏感）" },
         tags: { type: "array", items: { type: "string" }, description: "按多个 #标签 过滤（命中任一即返回）" },
-        ids: { type: "array", minItems: 1, items: taskId, description: "按任务 ID 过滤，省略 compact 获取完整描述" },
+        ids: { type: "array", minItems: 1, items: lookupId, description: "按整数 id 或层级编号字符串（例如 14.10）过滤，省略 compact 获取完整描述" },
         limit: { type: "integer", description: "最多返回条数" },
       },
     },

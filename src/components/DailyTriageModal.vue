@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { numberOf } from "../taskNumber";
 import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { useTasks } from "../composables/useTasks";
@@ -13,7 +14,8 @@ import { QUADRANT_META, type Quadrant, type Task } from "../types";
 
 const emit = defineEmits<{ close: [] }>();
 
-const { tasks, tasksByQuadrant, reorderTasks, toggleTaskDone } = useTasks();
+const { tasks, taskIndex, tasksByQuadrant, reorderTasks, toggleTaskDone } = useTasks();
+const number = (id: number) => numberOf(taskIndex.value, id);
 const { updateTask } = useTaskMutations();
 const { show, showError } = useToast();
 const { isMobile } = usePlatform();
@@ -180,7 +182,7 @@ async function openAgentTriage() {
             <li v-for="{ task, target } in triage.escalations" :key="task.id" class="row">
               <div class="row-info">
                 <span class="row-title">{{ task.title }}</span>
-                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.join('、#') }}</span>
+                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.map(number).join('、#') }}</span>
                 <span class="row-meta">
                   Q{{ task.quadrant }} → Q{{ target }}
                   <span v-if="task.due_at" class="meta-due">· ⏰ {{ dueLabel(task.due_at, now) }}</span>
@@ -207,7 +209,7 @@ async function openAgentTriage() {
             <li v-for="task in triage.overdue" :key="task.id" class="row">
               <div class="row-info">
                 <span class="row-title">{{ task.title }}</span>
-                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.join('、#') }}</span>
+                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.map(number).join('、#') }}</span>
                 <span class="row-meta">Q{{ task.quadrant }} · {{ QUADRANT_META[task.quadrant].name }}</span>
               </div>
               <div class="row-actions">
@@ -234,7 +236,7 @@ async function openAgentTriage() {
             <li v-for="task in triage.dueToday" :key="task.id" class="row">
               <div class="row-info">
                 <span class="row-title">{{ task.title }}</span>
-                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.join('、#') }}</span>
+                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.map(number).join('、#') }}</span>
                 <span class="row-meta">
                   Q{{ task.quadrant }}
                   <span v-if="task.due_at">· ⏰ {{ dueLabel(task.due_at, now) }}</span>
@@ -261,7 +263,7 @@ async function openAgentTriage() {
             <li v-for="task in triage.q1Focus" :key="task.id" class="row">
               <div class="row-info">
                 <span class="row-title">{{ task.title }}</span>
-                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.join('、#') }}</span>
+                <span v-if="task.plan?.blocked_by_ids.length" class="row-meta">等待 #{{ task.plan.blocked_by_ids.map(number).join('、#') }}</span>
                 <span class="row-meta">优先级 {{ Math.round(task.priority) }}</span>
               </div>
               <div class="row-actions">

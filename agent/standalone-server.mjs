@@ -192,6 +192,8 @@ const token = params.get("token") || "";
 const headers = { "Content-Type": "application/json", Authorization: "Bearer " + token };
 let state = { session_id: "", proposals: [], mode: "board" };
 let tasks = [];
+const numbers = new Map();
+const label = id => typeof id === "number" ? "#" + (numbers.get(id) || id) : id;
 const selected = new Set();
 const confirmButton = document.getElementById("submit");
 const summary = document.getElementById("preview");
@@ -226,19 +228,19 @@ function render() {
       const div = document.createElement("div");
       div.className = "card";
       div.innerHTML = '<input type="checkbox" checked data-p="' + i + '"><span></span>';
-      const parts = [p.action, p.task_id && "#" + p.task_id, p.title, p.ref && "@" + p.ref,
+      const parts = [p.action, p.task_id && label(p.task_id), p.title, p.ref && "@" + p.ref,
         p.description, p.quadrant && "Q" + p.quadrant, p.priority != null && "优先级 " + p.priority,
         p.due_at !== undefined && (p.due_at == null ? "清除截止时间" : "截止 " + new Date(p.due_at).toLocaleString()),
         p.recurrence !== undefined && (p.recurrence || "清除周期"),
         p.done != null && (p.done ? "完成" : "重开"),
         p.status && "状态 " + p.status,
         p.group_id !== undefined && "任务组 " + (p.group_id ?? "移出"),
-        p.origin_id && "历史来源 #" + p.origin_id,
+        p.origin_id && "历史来源 " + label(p.origin_id),
         p.note && "备注 " + p.note.body + (p.note.reusable ? "（供复用参考）" : ""),
         p.archived != null && (p.archived ? "归档" : "取消归档"),
-        p.parent_id !== undefined && "父任务 " + (p.parent_id ?? "清除"),
-        p.depends_on_ids && "前置 " + (p.depends_on_ids.join(", ") || "清除"),
-        p.related_ids && "关联 " + (p.related_ids.join(", ") || "清除"), p.reason];
+        p.parent_id !== undefined && "父任务 " + (label(p.parent_id) ?? "清除"),
+        p.depends_on_ids && "前置 " + (p.depends_on_ids.map(label).join(", ") || "清除"),
+        p.related_ids && "关联 " + (p.related_ids.map(label).join(", ") || "清除"), p.reason];
       div.querySelector("span").textContent = parts.filter(Boolean).join(" · ");
       div.querySelector("input").addEventListener("change", resetPreview);
       list.appendChild(div);
@@ -250,7 +252,8 @@ function render() {
       div.className = "card";
       const checked = selected.has(t.id) ? "checked" : "";
       div.innerHTML = '<input type="checkbox" ' + checked + ' data-t="' + t.id + '"><span class="q">Q' + t.quadrant + '</span><span></span>';
-      div.lastElementChild.textContent = t.title + (t.plan?.blocked_by_ids.length ? " · 等待 #" + t.plan.blocked_by_ids.join(", #") : "");
+      div.lastElementChild.textContent = label(t.id) + " " + t.title +
+        (t.plan?.blocked_by_ids.length ? " · 等待 " + t.plan.blocked_by_ids.map(label).join(", ") : "");
       if (state.task_notes?.[t.id]) {
         const note = document.createElement("small");
         note.textContent = "Agent · " + state.task_notes[t.id];
@@ -281,6 +284,15 @@ async function init() {
     }
     tasks.push(...rows.values());
   }
+  for (const t of tasks) numbers.set(t.id, t.display_id);
+  const references = (state.proposals || []).flatMap(p =>
+    [p.task_id, p.parent_id, p.origin_id, ...(p.depends_on_ids || []), ...(p.related_ids || [])]);
+  const missing = [...new Set(references.concat(tasks.flatMap(t => t.plan?.blocked_by_ids ?? [])))]
+    .filter(id => Number.isSafeInteger(id) && !numbers.has(id));
+  for (let i = 0; i < missing.length; i += 100) {
+    const page = await api("/v1/tasks?include_done=true&compact=true&limit=100&ids=" + missing.slice(i, i+100).join(","));
+    for (const t of page.tasks) numbers.set(t.id, t.display_id);
+  }
   render();
 }
 async function send(action) {
@@ -300,7 +312,8 @@ async function send(action) {
       preview = result;
       summary.hidden = false;
       summary.textContent = "影响 " + result.affected_count + " 个任务" + result.changes.map(c =>
-        "\\n" + c.title + " · " + (!c.after ? "移入回收站" : c.after.state === "blocked" ? "有阻塞" : c.after.actionable ? "可推进" : c.after.status)
+        "\\n#" + (c.after?.display_id || c.before?.display_id || c.id) + " " + c.title + " · " +
+        (!c.after ? "移入回收站" : c.after.state === "blocked" ? "有阻塞" : c.after.actionable ? "可推进" : c.after.status)
       ).join("");
       confirmButton.disabled = result.affected_count > result.changes.length;
       confirmButton.textContent = confirmButton.disabled ? "请缩小范围后再预演" : "确认应用并回复";
@@ -717,9 +730,9 @@ export class StandaloneAgentServer {
           throw new Error("精简查询需要非负整数 offset 和 1–100 的 limit");
         }
         const rows = this.db.filterTasks({ ...query, limit: limit + 1 }, offset);
-        const tasks = rows.slice(0, limit).map(({ id, title, description, quadrant, priority, done, due_at, plan, status, group_id, note_count, archived_at, group_archived_at }) => ({
+        const tasks = rows.slice(0, limit).map(({ id, display_id, title, description, quadrant, priority, done, due_at, plan, status, group_id, note_count, archived_at, group_archived_at }) => ({
           status, group_id, note_count, archived: archived_at != null || group_archived_at != null,
-          id, title, quadrant, priority, done, due_at, tags: extractTags(title, description), plan,
+          id, display_id, title, quadrant, priority, done, due_at, tags: extractTags(title, description), plan,
         }));
         return { count: tasks.length, tasks, next_offset: rows.length > limit ? offset + limit : null };
       }

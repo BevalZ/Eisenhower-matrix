@@ -1096,9 +1096,9 @@ async fn dispatch_bridge(
                 db.get_deleted_tasks().map_err(err_500)?
             } else if include_deleted && !readiness {
                 db.get_tasks_including_deleted().map_err(err_500)?
-            } else if let Some(raw) = req.query.get("ids") {
+            } else if let Some(raw) = req.query.get("ids").filter(|ids| !ids.contains('.')) {
                 // Detail reads and focused windows need only the requested rows.
-                let mut ids: Vec<i64> = raw.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                let mut ids: Vec<i64> = raw.split(',').filter_map(|s| s.trim().trim_start_matches('#').parse().ok()).collect();
                 ids.sort_unstable();
                 ids.dedup();
                 let mut found = db.get_tasks_by_ids(&ids).map_err(err_500)?;
@@ -1123,7 +1123,7 @@ async fn dispatch_bridge(
                 let rows = filter_tasks(raw_tasks, &query);
                 let next = (rows.len() > offset + limit).then_some(offset + limit);
                 let tasks: Vec<_> = rows.iter().skip(offset).take(limit).map(|t| json!({
-                    "id": t.id, "title": t.title, "quadrant": t.quadrant, "priority": t.priority,
+                    "id": t.id, "display_id": t.display_id, "title": t.title, "quadrant": t.quadrant, "priority": t.priority,
                     "done": t.done, "due_at": t.due_at, "status":t.status, "group_id":t.group_id,
                     "note_count":t.note_count, "archived":t.archived_at.is_some() || t.group_archived_at.is_some(),
                     "tags": crate::db::extract_tags(&t.title, &t.description), "plan": t.plan,
@@ -1480,7 +1480,7 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
     let archived = parse_bool_query(query,"archived");
     let actionable = parse_bool_query(query,"actionable");
     let trash = parse_bool_query(query,"deleted_only")==Some(true);
-    let parent_id = query.get("parent_id").and_then(|v| v.parse::<i64>().ok());
+    let parent_id = query.get("parent_id").map(|v| v.trim().trim_start_matches('#'));
     let due_after = query.get("due_after").and_then(|v| v.parse::<i64>().ok());
     let due_before = query.get("due_before").and_then(|v| v.parse::<i64>().ok());
     let due_within_hours = query
@@ -1513,10 +1513,8 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
         }
         if list.is_empty() { None } else { Some(list) }
     };
-    let ids: Option<HashSet<i64>> = query.get("ids").map(|raw| {
-        raw.split(',')
-            .filter_map(|p| p.trim().parse::<i64>().ok())
-            .collect()
+    let ids: Option<HashSet<&str>> = query.get("ids").map(|raw| {
+        raw.split(',').map(|p| p.trim().trim_start_matches('#')).collect()
     });
     let limit = query
         .get("limit")
@@ -1540,8 +1538,11 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
             if blocked.is_some_and(|wanted| t.done || crate::planning::blocked(t) != wanted) {
                 return false;
             }
-            if parent_id.is_some() && t.plan.as_ref().and_then(|p| p.parent_id) != parent_id {
-                return false;
+            if let Some(parent) = parent_id {
+                let Some(id) = t.plan.as_ref().and_then(|p| p.parent_id) else { return false };
+                if parent != id.to_string() && !t.display_id.rsplit_once('.').is_some_and(|(p, _)| p == parent) {
+                    return false;
+                }
             }
             if let Some(d) = effective_done {
                 if t.done != d {
@@ -1598,7 +1599,7 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
                 }
             }
             if let Some(ref list) = ids {
-                if !list.contains(&t.id) {
+                if !list.contains(t.display_id.as_str()) && !list.contains(t.id.to_string().as_str()) {
                     return false;
                 }
             }
@@ -1609,6 +1610,14 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
                 }
             }
             if let Some(ref kw) = keyword {
+                if let Some(number) = kw.strip_prefix('#') {
+                    if number.split('.').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+                        return t.display_id == number;
+                    }
+                }
+                if &t.display_id == kw {
+                    return true;
+                }
                 let hay = format!("{} {}", t.title, t.description).to_lowercase();
                 if !hay.contains(kw) {
                     return false;
@@ -1862,6 +1871,13 @@ mod tests {
         let result = call("POST", "/v1/tasks", fixture.clone()).await.unwrap();
         let tasks = &result["created"];
         assert_eq!(tasks[0]["plan"], fixture["first_plan"]);
+        assert_eq!(tasks[2]["display_id"], "1.1");
+        assert_eq!(tasks[3]["display_id"], "1.2");
+        for query in ["ids=1.1", "q=%231.1", "compact=true&q=1.1"] {
+            let page = call("GET", &format!("/v1/tasks?{query}"), Value::Null).await.unwrap();
+            assert_eq!(ids(&page["tasks"]), json!([3]));
+            assert_eq!(page["tasks"][0]["display_id"], "1.1");
+        }
         assert_eq!(tasks[1]["plan"]["dependent_ids"], json!([3]));
         assert_eq!(tasks[1]["priority"], 12.0);
         assert_eq!(tasks[1]["due_at"], Value::Null);
@@ -1877,7 +1893,7 @@ mod tests {
         let second = call("GET", "/v1/tasks?compact=true&blocked=false&limit=1&offset=1", Value::Null).await.unwrap();
         assert_eq!(second["next_offset"], Value::Null);
         assert_eq!(second["tasks"][0], json!({
-            "id": 2, "title": "构建", "quadrant": 4, "priority": 12.0, "due_at": null,
+            "id": 2, "display_id": "2", "title": "构建", "quadrant": 4, "priority": 12.0, "due_at": null,
             "status":"pending","archived":false,"group_id":null,"note_count":0,
             "done": false, "tags": ["流水线"], "plan": tasks[1]["plan"]
         }));
@@ -2073,6 +2089,8 @@ mod tests {
         restored.import_all(&backup).unwrap();
         let expected = linked_fixture()["first_plan"].clone();
         assert_eq!(serde_json::to_value(restored.get_task(1).unwrap().unwrap().plan).unwrap(), expected);
+        assert_eq!(restored.get_task(3).unwrap().unwrap().display_id, "1.1");
+        assert_eq!(restored.get_task(4).unwrap().unwrap().display_id, "1.2");
 
         let peer = Db::open_in_memory().unwrap();
         let unrelated: AgentTaskCreate = serde_json::from_value(json!({"title":"原有任务"})).unwrap();
@@ -2082,7 +2100,9 @@ mod tests {
         let id = |title: &str| peer.get_tasks().unwrap().into_iter().find(|t| t.title == title).unwrap().id;
         let (launch, build, qa) = (id("版本交付"), id("构建"), id("验证"));
         assert_ne!(launch, 1);
-        let plan = peer.get_task(qa).unwrap().unwrap().plan.unwrap();
+        let peer_qa = peer.get_task(qa).unwrap().unwrap();
+        assert!(peer_qa.display_id.starts_with(&format!("{launch}.")));
+        let plan = peer_qa.plan.unwrap();
         assert_eq!(plan.parent_id, Some(launch));
         assert_eq!(plan.depends_on_ids, [build]);
         let mut legacy = snapshot.iter().find(|t| t.title == "验证").unwrap().clone();
@@ -2214,6 +2234,7 @@ mod tests {
                 updated_at: 1, origin_id: None, has_origin: false,
                 plan: None,
                 id: 1,
+                display_id: "1".into(),
                 title: "未完成项目".into(),
                 description: String::new(),
                 quadrant: 1,
@@ -2231,6 +2252,7 @@ mod tests {
                 updated_at: 1, origin_id: None, has_origin: false,
                 plan: None,
                 id: 2,
+                display_id: "2".into(),
                 title: "已完成项目".into(),
                 description: String::new(),
                 quadrant: 1,

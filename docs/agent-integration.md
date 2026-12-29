@@ -111,14 +111,14 @@ eisenhower_draft_history(mode="split", source_id=1, target_task_id=5)
 eisenhower_draft_history(mode="split", source_id=1, target_task_id=5, source_ids=[3])
 ```
 
-第一次查询返回推荐理由、完成时间、组和已完成的子步骤数。可改用 `q` 搜索，或按 `group_id`、`completed_after`、`completed_before` 限定来源。第二次调用把历史步骤 #2 与 #3 挂到当前目标 #5。第三次只选 #3，返回 `missing` 提示缺少前置 #2，此时 `ops` 和 `proposals` 为空。以上调用均不落库。
+第一次查询返回推荐理由、完成时间、组和已完成的子步骤数。可改用 `q` 搜索，或按 `group_id`、`completed_after`、`completed_before` 限定来源。第二次调用把历史步骤 #1.1 与 #1.2（整数 ID 为 2 和 3）挂到当前目标 #5。第三次只选 #1.2，返回 `missing` 提示缺少前置 #1.1，此时 `ops` 和 `proposals` 为空。以上调用均不落库。
 
 | 想做的事 | 对草案参数的调整 |
 |---|---|
 | 复用整组 | 用 `mode="reuse"` 和 `source_group_id`，指定 `target_group_id` 或用 `group_name` 新建组 |
 | 复用单项 | 用 `mode="reuse"` 和 `source_id`。默认包含已完成子树，只要单项时传 `source_ids=[来源编号]` |
 | 选步骤、改名 | `source_ids=[3]`、`title_overrides={"3":"核对本轮清单"}`。同名已有项列入 `skipped` |
-| 处理遗漏前置 | 补选 #2，或经确认用 `dependency_map={"2":6}` 指向本轮已有任务 #6。仅在用户明确同意时传 `release_missing=true` 解除本次其余缺失前置 |
+| 处理遗漏前置 | 补选 #1.1，或经确认用 `dependency_map={"2":6}` 指向本轮已有的整数 ID 6。仅在用户明确同意时传 `release_missing=true` 解除本次其余缺失前置 |
 | 找不到真实子步骤 | 单项拆分可能返回 `suggestions`，只含从描述及已标记备注提取的清单建议。用户选定后单独预演和审核 |
 
 生成的 `ops` 可用于预演，`proposals` 可交给 `eisenhower_propose_changes` 审核。不要同时走两个写入通道。保留来源、目标及其版本字段。新任务清空旧期限和周期，从待处理开始。关联到来源的本地编号为 `origin_id`。
@@ -145,6 +145,21 @@ eisenhower_draft_history(mode="split", source_id=1, target_task_id=5, source_ids
 - 审核超时后在同一服务调用 `eisenhower_get_popup_session(session_id="原会话编号")`，可加 `wait=true` 和 `timeout_ms`。按 `status` 和 `result` 中的 `applied_tasks`、`created_group_ids`、`rejected_count`、`errors`、`note` 报告实际结果。服务重启、未知会话或记录被淘汰也可能返回 `pending`，此时按任务和来源核实，避免自动重提。短命 CLI 自建的独立服务随进程退出。
 
 ## 任务关系与执行顺序
+
+### 层级编号
+
+当前源码在 v3.12.0 之后新增 `display_id`。向用户显示这个字符串，例如 `14.1`、`14.10`、`14.1.1`。查询可用 `eisenhower_list_tasks(ids=["14.10"])`，或用 `parent_id="14.1"` 查直接子任务。请保留引号，转换成小数会丢失末尾的零。旧版服务缺少 `display_id` 时使用 `id`。
+
+CLI 的单任务命令和关系选项可直接使用层级编号。以下是两条只读示例。
+
+```bash
+node agent/cli.mjs list --ids 14.1,14.10 --include-done
+node agent/cli.mjs list --parent 14.1 --compact
+```
+
+MCP 写入、HTTP 路径、JSON 操作、`plan` 和小窗选择继续使用查询得到的整数 `id`。新任务在预演中的编号是暂定值。批内关联仍用 `@ref`。换父任务、跨设备或恢复到新库后请重新查询，设备间按 UID 识别同一任务。
+
+### 设置关系
 
 可以对 Agent 说“把上线拆成验证和部署，验证通过才能部署。发布说明可并行。先预演，再让我确认”。Agent 应先查现有任务及其 `plan`，识别已有父任务和相邻工作，结合象限、分数、期限确定安排。只想先做其中一项时，可直接调整基础优先级。
 

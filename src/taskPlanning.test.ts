@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { ref } from "vue";
-import { formatTasksForAgent, missingProposalRef, normalizePopupPayload, normalizeProposal } from "./agentBridge";
+import { filterPopupTasks, formatTasksForAgent, missingProposalRef, normalizePopupPayload, normalizeProposal } from "./agentBridge";
+import { matchesTaskTerm, parentNumber, taskNumber } from "./taskNumber";
 import { emptyBoardFilter, matchesBoardFilter } from "./boardFilter";
 import { applyTaskDelta } from "./taskDelta";
 import { fieldsDiffer, reconcileTasks } from "./taskSnapshot";
@@ -21,6 +22,39 @@ function linked(id: number, plan: Partial<TaskPlan>): Task {
 }
 
 describe("task links", () => {
+  it("searches literal dotted numbers across the board and popup without conflating siblings", () => {
+    const first = { ...linked(15, { parent_id: 14 }), display_id: "14.1" };
+    const tenth = { ...linked(24, { parent_id: 14 }), display_id: "14.10" };
+    const nested = { ...linked(25, { parent_id: 24 }), display_id: "14.10.1" };
+    const tasks = [linked(14, {}), first, tenth, nested];
+    const board = (query: string) => tasks.filter(t => matchesBoardFilter(t, { ...emptyBoardFilter(), query }));
+    expect(board("#14.1")).toEqual([first]);
+    expect(board("14.10 任务")).toEqual([tenth]);
+    expect(board("14.")).toEqual([first, tenth, nested]);
+    expect(board("#14.10.")).toEqual([nested]);
+    expect(board("#14")).toEqual([tasks[0]]);
+    expect(matchesTaskTerm(tenth, "#14.1", "任务 #14.10")).toBe(false);
+    expect(filterPopupTasks(tasks, { quadrant: "all", includeDone: true, query: "#14.10" })).toEqual([tenth]);
+    expect(taskNumber(tasks[0])).toBe("14");
+    expect(parentNumber(nested)).toBe("14.10");
+  });
+
+  it("updates only the visible number when an ancestor moves and exports the same references", () => {
+    const first = { ...linked(15, { parent_id: 14 }), display_id: "14.1" };
+    const nested = { ...linked(16, { parent_id: 15, blocked_by_ids: [17] }), display_id: "14.1.1" };
+    const sibling = { ...linked(17, { parent_id: 15 }), display_id: "14.1.2" };
+    const text = formatTasksForAgent([first, nested, sibling]);
+    expect(text).toContain("#14.1.1 [Q1");
+    expect(text).toContain("父任务 #14.1");
+    expect(text).toContain("等待 #14.1.2");
+    const next = { ...nested, display_id: "12.1.1" };
+    expect(fieldsDiffer(nested, next)).toBe(true);
+    const [updated] = reconcileTasks([nested], [next]);
+    expect(updated).toBe(nested);
+    expect(updated.id).toBe(16);
+    expect(taskNumber(updated)).toBe("12.1.1");
+  });
+
   it("preserves omitted and cleared fields separately through repeated popup normalization", () => {
     const sparse = normalizeProposal({ action: "update", task_id: 1, depends_on_ids: [4, "@qa"] }, 0);
     const clear = normalizeProposal({ action: "update", task_id: 2, parent_id: null, related_ids: [], recurrence: null }, 1);

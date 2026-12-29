@@ -159,6 +159,29 @@ struct Node {
     remaining: usize,
 }
 
+#[derive(Default)]
+struct Graph {
+    nodes: HashMap<i64, Node>,
+    // Include hidden edges for numbering, but keep them out of visible plans.
+    parents: HashMap<i64, (i64, i64)>,
+}
+
+impl Graph {
+    fn display_id(&self, mut id: i64) -> Result<String, String> {
+        let mut slots = Vec::new();
+        while let Some(&(parent, slot)) = self.parents.get(&id) {
+            if slots.len() >= self.parents.len() {
+                return Err("父子层级不能形成循环".into());
+            }
+            slots.push(slot.to_string());
+            id = parent;
+        }
+        slots.push(id.to_string());
+        slots.reverse();
+        Ok(slots.join("."))
+    }
+}
+
 fn unique(ids: &mut Vec<i64>) {
     ids.sort_unstable();
     ids.dedup();
@@ -217,16 +240,22 @@ fn graph(
     conn: &Connection,
     validate: bool,
     refs: Option<&HashMap<String, i64>>,
-) -> Result<HashMap<i64, Node>, String> {
+) -> Result<Graph, String> {
     let mut nodes = HashMap::<i64, Node>::new();
+    let mut parents = HashMap::new();
     let mut stmt = conn.prepare_cached(EDGES).map_err(|e| e.to_string())?;
     let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        if !validate && row.get::<_, bool>(4).map_err(|e| e.to_string())? {
-            continue;
-        }
         let from = row.get::<_, i64>(0).map_err(|e| e.to_string())?;
         let to = row.get::<_, i64>(1).map_err(|e| e.to_string())?;
+        if !validate {
+            if let Some(slot) = row.get::<_, Option<i64>>(6).map_err(|e| e.to_string())? {
+                parents.insert(from, (to, slot));
+            }
+            if row.get::<_, bool>(4).map_err(|e| e.to_string())? {
+                continue;
+            }
+        }
         if from == to {
             return Err("任务不能关联自己".into());
         }
@@ -267,7 +296,7 @@ fn graph(
         unique(&mut plan.canceled_dependency_ids);
     }
     if !validate {
-        return Ok(nodes);
+        return Ok(Graph { nodes, parents });
     }
 
     let mut order = Vec::new();
@@ -298,7 +327,7 @@ fn graph(
     if order.len() != nodes.len() {
         return Err(cycle_message(&nodes, refs));
     }
-    Ok(nodes)
+    Ok(Graph { nodes, parents })
 }
 
 pub fn validate(conn: &Connection) -> Result<(), String> {
@@ -319,7 +348,10 @@ pub fn attach<'a>(
     }
     let plans = graph(conn, false, None)?;
     for task in tasks {
-        task.plan = plans.get(&task.id).map(|node| node.plan.clone());
+        task.plan = plans.nodes.get(&task.id).map(|node| node.plan.clone());
+        if plans.parents.contains_key(&task.id) {
+            task.display_id = plans.display_id(task.id)?;
+        }
     }
     Ok(())
 }
@@ -423,6 +455,7 @@ struct Change {
 
 #[derive(serde::Serialize)]
 struct PreviewState {
+    display_id: String,
     status: String,
     actionable: bool,
     note_count: i64,
@@ -439,6 +472,7 @@ struct PreviewState {
 impl From<&Task> for PreviewState {
     fn from(t: &Task) -> Self {
         Self {
+            display_id: t.display_id.clone(),
             status: t.status.clone(),
             actionable: t.actionable(),
             note_count: t.note_count,
@@ -485,7 +519,8 @@ pub fn preview_changes(
         .filter(|id| {
             touched.contains(id)
                 || match (previous.get(id), projected.get(id)) {
-                    (Some(a), Some(b)) => a.plan != b.plan || a.group_archived_at != b.group_archived_at,
+                    (Some(a), Some(b)) => a.display_id != b.display_id || a.plan != b.plan
+                        || a.group_archived_at != b.group_archived_at,
                     _ => true,
                 }
         })

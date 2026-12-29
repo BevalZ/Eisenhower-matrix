@@ -26,6 +26,8 @@ export interface Task {
   has_origin?: boolean;
   plan?: TaskPlan | null;
   id: number;
+  /** Local hierarchy for display and lookup. Never use it as a numeric key. */
+  display_id?: string;
   title: string;
   description: string;
   quadrant: Quadrant;
@@ -266,6 +268,7 @@ export interface BatchPreconditions {
 }
 
 export interface PreviewState {
+  display_id?: string;
   actionable: boolean;
   state: "ready" | "blocked" | "done" | "canceled";
   status: TaskStatus;

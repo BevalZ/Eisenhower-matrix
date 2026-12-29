@@ -53,7 +53,7 @@ mod desktop {
         let agent_dir = data_dir.join("agent");
         let marker_path = agent_dir.join(BUNDLE_MARKER);
         // The bundled protocol can change between builds of the same app version.
-        let version = concat!(env!("CARGO_PKG_VERSION"), "-agent-5");
+        let version = concat!(env!("CARGO_PKG_VERSION"), "-agent-6");
 
         let mcp_path = agent_dir.join("mcp-server.mjs");
         let skill_path = agent_dir.join("skill").join("SKILL.md");

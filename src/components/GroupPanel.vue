@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { matchesTaskTerm, taskNumber } from "../taskNumber";
 import { computed, defineAsyncComponent, onMounted, ref } from "vue";
 import { useTasks } from "../composables/useTasks";
 import { useWorkspace } from "../composables/useWorkspace";
@@ -47,7 +48,7 @@ const progress = computed(() => groupProgress(members.value));
 const visible = computed(() => {
   const term = query.value.trim().toLowerCase();
   return members.value.filter(t => {
-    if (term && ![t.title,t.description,"#" + t.id].some(v => v.toLowerCase().includes(term))) return false;
+    if (term && !matchesTaskTerm(t, term, (t.title + " " + t.description).toLowerCase())) return false;
     if (!filter.value) return true;
     if (filter.value === "actionable") return actionable(t);
     if (filter.value === "blocked") return t.plan?.blocked_by_ids.length;
@@ -158,7 +159,7 @@ async function created(group?: string) {
         <article v-for="t in visible.slice(0,limit)" :key="t.id" class="row task">
           <button class="title" @click="editing=t">
             <strong>{{ t.title }}</strong>
-            <small>#{{ t.id }} · Q{{ t.quadrant }}
+            <small>#{{ taskNumber(t) }} · Q{{ t.quadrant }}
               <template v-if="t.note_count"> · 备注 {{ t.note_count }}</template>
               <template v-if="archived(t)"> · 已归档</template>
               <template v-if="t.completed_at"> · {{ new Date(t.completed_at).toLocaleDateString() }}</template>

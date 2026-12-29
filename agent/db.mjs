@@ -285,6 +285,7 @@ export function appendTagsToTitle(title, description = "", tags = []) {
 function rowToTask(row) {
   return {
     id: Number(row.id),
+    display_id: String(row.id),
     status: row.status, updated_at: row.updated_at,
     note_count: row.note_count, group_id: row.group_id, archived_at: row.archived_at,
     group_archived_at: row.group_archived_at, origin_id: row.origin_id, has_origin: Boolean(row.has_origin),
@@ -607,17 +608,12 @@ export class AgentTaskDb {
       }
     }
     const tagFilter = wantedTags.length ? wantedTags : null;
-    const ids =
-      typeof query.ids === "string" && query.ids.trim()
-        ? new Set(
-            query.ids
-              .split(",")
-              .map((s) => Number(s.trim()))
-              .filter((n) => Number.isFinite(n)),
-          )
-        : Array.isArray(query.ids) && query.ids.length
-          ? new Set(query.ids.map(Number).filter((n) => Number.isFinite(n)))
-          : null;
+    const rawIds = Array.isArray(query.ids) ? query.ids : String(query.ids ?? "").split(",");
+    const keys = rawIds.map(s => String(s).trim().replace(/^#/, "")).filter(Boolean);
+    // Keep the indexed integer lookup for existing callers. A mixed selection
+    // needs the complete paths before applying a limit or pagination offset.
+    const displayIds = keys.some(s => s.includes(".")) ? new Set(keys) : null;
+    const ids = !displayIds && keys.length ? new Set(keys.filter(s => /^[0-9]+$/.test(s)).map(Number)) : null;
     if (ids && ids.size === 0) return [];
 
     const rawLimit = query.limit ? Number(query.limit) : null;
@@ -731,8 +727,9 @@ export class AgentTaskDb {
                WHERE ${conditions.join(" AND ")}
                ${orderClause}`;
 
-    const parentId = parseIntOpt(query.parent_id);
-    const usePlan = blocked !== null || parentId !== null || actionable !== null;
+    const parent = String(query.parent_id ?? "").trim().replace(/^#/, "");
+    const numberQuery = /^#?\d+(\.\d+)*$/.test(kw) ? kw.replace(/^#/, "") : "";
+    const usePlan = blocked !== null || !!parent || actionable !== null || !!displayIds || !!numberQuery;
     const pushLimitToSql = !usePlan && limitInt !== null && !kw && !jsIdFilter && !tagFilter;
     if (pushLimitToSql) {
       sql += " LIMIT ? OFFSET ?";
@@ -753,7 +750,7 @@ export class AgentTaskDb {
         const taskTags = extractTags(row.title, row.description ?? "");
         if (!tagFilter.some((w) => taskTags.includes(w))) continue;
       }
-      if (kw && !`${row.title} ${row.description ?? ""}`.toLowerCase().includes(kw)) continue;
+      if (kw && !numberQuery && !`${row.title} ${row.description ?? ""}`.toLowerCase().includes(kw)) continue;
       if (!usePlan && offset > 0) { offset--; continue; }
       out.push(rowToTask(row));
       if (!usePlan && limitInt !== null && out.length >= limitInt) break;
@@ -762,7 +759,11 @@ export class AgentTaskDb {
     if (!usePlan) return out;
     const matches = out.filter((task) =>
       (actionable === null || isActionable(task) === actionable) &&
-      (parentId === null || task.plan?.parent_id === parentId) &&
+      (!displayIds || displayIds.has(task.display_id) || displayIds.has(String(task.id))) &&
+      (!numberQuery || task.display_id === numberQuery ||
+        (!kw.startsWith("#") && `${task.title} ${task.description}`.includes(kw))) &&
+      (!parent || (task.plan?.parent_id != null && (String(task.plan.parent_id) === parent ||
+        task.display_id.slice(0, task.display_id.lastIndexOf(".")) === parent))) &&
       (blocked === null || (!task.done && Boolean(task.plan?.blocked_by_ids.length) === blocked)));
     return matches.slice(offset, limitInt === null ? undefined : offset + limitInt);
   }
@@ -853,7 +854,7 @@ export class AgentTaskDb {
         writeLinks(this, id, raw, refs, now, device);
         registerRef(refs, raw.ref, id);
         created.push({
-          id, plan: null,
+          id, display_id: String(id), plan: null,
           ...input,
           ...initFields(this, id, raw, now, device),
           done: false,
@@ -1487,6 +1488,7 @@ export class AgentTaskDb {
 
     const toBrief = (t) => ({
       id: t.id,
+      display_id: t.display_id,
       title: t.title,
       quadrant: t.quadrant,
       due_at: t.due_at,
@@ -1743,7 +1745,7 @@ export class AgentTaskDb {
                     newRec,
                   );
                   spawnedTasks.push({
-                    id: Number(info.lastInsertRowid), plan: null,
+                    id: Number(info.lastInsertRowid), display_id: String(info.lastInsertRowid), plan: null,
                     ...initFields(this, Number(info.lastInsertRowid), {}, nextNow, device),
                     title: newTitle,
                     description: newDesc,

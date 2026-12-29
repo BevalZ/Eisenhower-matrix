@@ -87,7 +87,7 @@ defineExpose({ focusInput });
         v-model="filter.query"
         type="text"
         class="search-input"
-        placeholder="搜索标题或描述（空格分隔多关键词）…"
+        placeholder="搜索标题、描述或 #编号（如 #14.1）…"
         aria-label="搜索任务关键词"
       />
       <button

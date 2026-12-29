@@ -1,4 +1,5 @@
 import { stage, actionable } from "./taskWorkspace";
+import { matchesTaskTerm } from "./taskNumber";
 import type { Quadrant, Task, TaskStatus } from "./types";
 
 export interface BoardFilter {
@@ -65,7 +66,7 @@ export function buildBoardFilterPredicate(
     if (terms.length > 0) {
       const hay = `${task.title} ${task.description}`.toLowerCase();
       for (const term of terms) {
-        if (!hay.includes(term)) return false;
+        if (!matchesTaskTerm(task, term, hay)) return false;
       }
     }
     return true;

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { taskNumber } from "../taskNumber";
 import { ref } from "vue";
 import type { Task } from "../types";
 import { useTasks } from "../composables/useTasks";
@@ -41,7 +42,7 @@ const expanded = ref(false);
     <div v-if="expanded || forceOpen" class="done-list">
       <div v-for="t in rows" :key="t.id" class="done-item">
         <button class="done-check" title="恢复为未完成" @click="toggleTaskDone(t.id)">✓</button>
-        <button class="done-title" :title="t.title" @click="emit('edit', t)">{{ t.title }}</button>
+        <button class="done-title" :title="t.title" @click="emit('edit', t)">#{{ taskNumber(t) }} {{ t.title }}</button>
         <span v-if="t.note_count">备注 {{ t.note_count }}</span>
         <button class="done-del" title="移入回收站" @click="deleteTask(t.id)">×</button>
       </div>

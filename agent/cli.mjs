@@ -71,24 +71,42 @@ function parseRecurrenceFlag(raw) {
   throw new Error(`无法解析重复周期: ${raw}（可选：daily, weekly, monthly, every:N, none）`);
 }
 
-function linkFlags(flags) {
+// Resolve a user's path to a stable integer before sending a write. An older
+// bridge may ignore this filter, so always verify the exact returned string.
+async function taskIds(client, keys, deleted = false) {
+  const numbers = keys.map(key => String(key).trim().replace(/^#/, ""));
+  if (numbers.some(s => !/^[1-9]\d*(?:\.\d+)*$/.test(s))) throw new Error("请提供有效的任务 ID");
+  const paths = [...new Set(numbers.filter(s => s.includes(".")))];
+  const resolved = new Map();
+  if (paths.length) {
+    for (const filter of deleted ? ["deleted_only=true"] : ["done=all", "done=all&status=canceled"]) {
+      const { tasks } = await client.call("/v1/tasks?ids=" + paths.join(",") + "&" + filter);
+      for (const t of tasks) if (t.display_id) resolved.set(t.display_id, t.id);
+      if (paths.every(key => resolved.has(key))) break;
+    }
+  }
+  return numbers.map(key => {
+    const id = key.includes(".") ? resolved.get(key) : Number(key);
+    if (!Number.isSafeInteger(id) || id <= 0) throw new Error("找不到任务 #" + key);
+    return id;
+  });
+}
+
+async function linkFlags(client, flags) {
   function ids(flag) {
     const raw = flags[flag];
     if (raw === "none") return [];
-    const values = typeof raw === "string" ? raw.split(",").map(Number) : [];
-    if (!values.length || values.some((v) => !Number.isSafeInteger(v) || v <= 0)) {
-      throw new Error(`--${flag} 需要正整数任务 ID，清空请用 none`);
-    }
-    return values;
+    if (typeof raw !== "string") throw new Error(`--${flag} 需要任务 ID，清空请用 none`);
+    return taskIds(client, raw.split(","));
   }
   const links = {};
   if (flags.parent !== undefined) {
-    const values = ids("parent");
+    const values = await ids("parent");
     if (values.length > 1) throw new Error("只能指定一个父任务");
     links.parent_id = values[0] ?? null;
   }
-  if (flags["depends-on"] !== undefined) links.depends_on_ids = ids("depends-on");
-  if (flags.related !== undefined) links.related_ids = ids("related");
+  if (flags["depends-on"] !== undefined) links.depends_on_ids = await ids("depends-on");
+  if (flags.related !== undefined) links.related_ids = await ids("related");
   return links;
 }
 
@@ -97,6 +115,7 @@ function printHelp() {
 
 用法:
   node agent/cli.mjs <command> [options]
+  单任务命令支持层级编号，如 update 14.10 --title "复核"。JSON 批量操作使用列表返回的整数 id。
 
 命令:
   context                     输出给 Agent 消费的结构化四象限上下文（JSON，含学习画像摘要）
@@ -275,6 +294,7 @@ async function main() {
     dbPath: customDb,
     preferStandalone: Boolean(customDb),
   });
+  const taskId = async key => (await taskIds(client, [key]))[0];
 
   try {
     let result;
@@ -306,22 +326,21 @@ async function main() {
         break;
       case "groups":
       case "notes":
-        if (cmd === "notes" && !Number.isSafeInteger(Number(positionals[1]))) throw new Error("请提供任务编号");
         result = await executeTool(client, cmd === "groups" ? "eisenhower_list_groups" : "eisenhower_list_task_notes", {
-          ...(cmd === "notes" ? { id: Number(positionals[1]) } : {}), limit: flags.limit, offset: flags.offset,
+          ...(cmd === "notes" ? { id: await taskId(positionals[1]) } : {}), limit: flags.limit, offset: flags.offset,
         });
         break;
       case "similar":
         result = await executeTool(client, "eisenhower_find_similar_completed", {
-          q: positionals.slice(1).join(" ") || flags.q, task_id: flags.task ? Number(flags.task) : undefined, group_id: flags.group,
+          q: positionals.slice(1).join(" ") || flags.q, task_id: flags.task ? await taskId(flags.task) : undefined, group_id: flags.group,
           completed_after: parseDue(flags["completed-after"]), completed_before: parseDue(flags["completed-before"]),
         });
         break;
       case "draft":
         result = await executeTool(client, "eisenhower_draft_history", {
-          mode: positionals[1], source_id: flags.source ? Number(flags.source) : undefined, source_group_id: flags["source-group"],
-          target_task_id: flags.target ? Number(flags.target) : undefined, target_group_id: flags.group,
-          group_name: flags.name, source_ids: flags.ids?.split(",").map(Number), release_missing: flags["release-missing"] === true,
+          mode: positionals[1], source_id: flags.source ? await taskId(flags.source) : undefined, source_group_id: flags["source-group"],
+          target_task_id: flags.target ? await taskId(flags.target) : undefined, target_group_id: flags.group,
+          group_name: flags.name, source_ids: flags.ids ? await taskIds(client, flags.ids.split(",")) : undefined, release_missing: flags["release-missing"] === true,
           title_overrides: flags.titles === undefined ? undefined : JSON.parse(flags.titles),
           dependency_map: flags["dependency-map"] === undefined ? undefined : JSON.parse(flags["dependency-map"]),
         });
@@ -373,7 +392,7 @@ async function main() {
         const title = positionals.slice(1).join(" ").trim() || String(flags.title || "").trim();
         if (!title) throw new Error("请提供任务标题，例如: add \"准备周会材料\" --quadrant 1");
         const body = {
-          ...linkFlags(flags),
+          ...await linkFlags(client, flags),
           ...(flags.status ? { status: flags.status } : {}),
           ...(flags.group ? { group_id: flags.group } : {}),
           title,
@@ -392,9 +411,8 @@ async function main() {
         break;
       }
       case "update": {
-        const id = Number(positionals[1]);
-        if (!Number.isInteger(id)) throw new Error("请提供有效的任务 ID");
-        const patch = linkFlags(flags);
+        const id = await taskId(positionals[1]);
+        const patch = await linkFlags(client, flags);
         if (flags.status) patch.status = flags.status;
         if (flags.group) patch.group_id = flags.group === "none" ? null : flags.group;
         if (flags.archived !== undefined) patch.archived = ["1","true"].includes(String(flags.archived));
@@ -412,23 +430,17 @@ async function main() {
         break;
       }
       case "toggle": {
-        const id = Number(positionals[1]);
-        if (!Number.isInteger(id)) throw new Error("请提供有效的任务 ID");
+        const id = await taskId(positionals[1]);
         result = await client.call(`/v1/tasks/${id}/toggle`, { method: "POST" });
         break;
       }
       case "delete": {
-        const id = Number(positionals[1]);
-        if (!Number.isInteger(id)) throw new Error("请提供有效的任务 ID");
+        const id = await taskId(positionals[1]);
         result = await client.call(`/v1/tasks/${id}`, { method: "DELETE" });
         break;
       }
       case "restore": {
-        const ids = positionals
-          .slice(1)
-          .flatMap((s) => String(s).split(","))
-          .map((s) => Number(s.trim()))
-          .filter((n) => Number.isInteger(n));
+        const ids = await taskIds(client, positionals.slice(1).flatMap(s => s.split(",")), true);
         if (!ids.length) throw new Error("请提供至少一个有效的任务 ID，例如: restore 12 15");
         result = await client.call("/v1/tasks/restore", { method: "POST", body: { ids } });
         break;
@@ -451,8 +463,7 @@ async function main() {
         break;
       }
       case "history": {
-        const id = Number(positionals[1]);
-        if (!Number.isInteger(id)) throw new Error("请提供有效的任务 ID");
+        const id = await taskId(positionals[1]);
         const qs = flags.limit !== undefined ? `?limit=${Number(flags.limit)}` : "";
         result = await client.call(`/v1/tasks/${id}/events${qs}`);
         break;
@@ -478,19 +489,14 @@ async function main() {
         const timeoutMs = flags.timeout ? Number(flags.timeout) : 180_000;
         const proposals =
           typeof flags.proposals === "string" ? JSON.parse(flags.proposals) : [];
-        const taskIds =
-          typeof flags["task-ids"] === "string"
-            ? flags["task-ids"]
-                .split(",")
-                .map((s) => Number(s.trim()))
-                .filter(Number.isFinite)
-            : [];
+        const selected = typeof flags["task-ids"] === "string"
+          ? await taskIds(client, flags["task-ids"].split(",")) : [];
         const body = {
           mode: typeof flags.mode === "string" ? flags.mode : proposals.length ? "review" : "board",
           title: typeof flags.title === "string" ? flags.title : "",
           message: typeof flags.message === "string" ? flags.message : "",
           quadrant: flags.quadrant !== undefined ? Number(flags.quadrant) : null,
-          task_ids: taskIds,
+          task_ids: selected,
           task_notes: flags["task-notes"] === undefined ? undefined : JSON.parse(flags["task-notes"]),
           include_done: Boolean(flags["include-done"]),
           proposals,

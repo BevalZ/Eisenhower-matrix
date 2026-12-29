@@ -90,7 +90,7 @@ function cycleMessage(nodes, refs) {
 
 // Read only direct relationships, including IDs outside the current result page.
 // A full cycle check is needed only when writing links, including hidden ones.
-export function buildPlans(db, validate = false, refs) {
+export function buildPlans(db, validate = false, refs, parents) {
   const nodes = new Map();
   function node(id) {
     if (!nodes.has(id)) {
@@ -104,6 +104,10 @@ export function buildPlans(db, validate = false, refs) {
     return nodes.get(id).plan;
   }
   for (const edge of db.stmt(EDGES).iterate()) {
+    // Hidden edges reserve the same number for the recycle bin and restore.
+    if (parents && edge.child_slot != null) {
+      parents.set(edge.source_id, { id: edge.target_id, slot: edge.child_slot });
+    }
     if (edge.hidden && !validate) continue;
     const { source_id: from, target_id: to } = edge;
     if (from === to) throw new Error("任务不能关联自己");
@@ -148,10 +152,26 @@ export function buildPlans(db, validate = false, refs) {
 
 export function attachPlans(db, tasks) {
   if (tasks.length) {
-    const nodes = buildPlans(db);
-    for (const task of tasks) task.plan = nodes.get(task.id)?.plan ?? null;
+    const parents = new Map();
+    const nodes = buildPlans(db, false, undefined, parents);
+    for (const task of tasks) {
+      task.plan = nodes.get(task.id)?.plan ?? null;
+      if (parents.has(task.id)) task.display_id = displayId(task.id, parents);
+    }
   }
   return tasks;
+}
+
+// Resolve the full path even for a one-row query. Never coerce 14.10 to 14.1.
+function displayId(id, parents) {
+  const slots = [];
+  for (let parent; (parent = parents.get(id)); ) {
+    if (slots.length >= parents.size) throw new Error("父子层级不能形成循环");
+    slots.push(parent.slot);
+    id = parent.id;
+  }
+  slots.push(id);
+  return slots.reverse().join(".");
 }
 
 // Only describe the touched tasks and their affected neighbors. Provisional
@@ -162,6 +182,7 @@ export function previewChanges(before, after, createdIds, touchedIds) {
   const touched = new Set(touchedIds);
   const ids = new Set([...previous.keys(), ...projected.keys()]);
   const describe = (t) => !t ? null : {
+    display_id: t.display_id,
     status: t.status, actionable: isActionable(t), note_count: t.note_count,
     group_id: t.group_id, archived: t.archived_at != null || t.group_archived_at != null, origin_id: t.origin_id,
     state: t.status === "canceled" ? "canceled" : t.done ? "done" : t.plan?.blocked_by_ids.length ? "blocked" : "ready",
@@ -171,7 +192,8 @@ export function previewChanges(before, after, createdIds, touchedIds) {
   for (const id of ids) {
     const old = previous.get(id);
     const next = projected.get(id);
-    if (!touched.has(id) && old && next && old.group_archived_at === next.group_archived_at && JSON.stringify(old.plan) === JSON.stringify(next.plan)) continue;
+    if (!touched.has(id) && old && next && old.display_id === next.display_id &&
+        old.group_archived_at === next.group_archived_at && JSON.stringify(old.plan) === JSON.stringify(next.plan)) continue;
     changes.push({ id, title: (next ?? old).title, before: describe(old), after: describe(next) });
   }
   changes.sort((a, b) => Number(touched.has(b.id)) - Number(touched.has(a.id)) || a.id - b.id);
