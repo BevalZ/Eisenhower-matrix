@@ -45,7 +45,7 @@ export function selectDailyTriage(tasks: Task[], nowMs = Date.now()): DailyTriag
   const q1Pending: Task[] = [];
   const seenActionable = new Set<number>();
   for (const task of tasks) {
-    if (task.done) continue;
+    if (task.done || task.status === "canceled") continue;
     const target = urgentTarget(task, nowMs);
     if (target) {
       escalations.push({ task, target });
@@ -94,7 +94,7 @@ export function shouldPromptDailyTriage(
   const dayEnd = endOfLocalDay(nowMs);
   const ids = new Set<number>();
   for (const task of tasks) {
-    if (task.done || task.due_at == null) continue;
+    if (task.done || task.status === "canceled" || task.due_at == null) continue;
     if (task.due_at <= dayEnd || urgentTarget(task, nowMs)) ids.add(task.id);
   }
   return ids.size ? { totalActionable: ids.size } : null;

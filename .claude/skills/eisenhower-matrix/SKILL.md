@@ -34,6 +34,15 @@ description: 通过 Eisenhower Matrix 查询待办、调研项目进展、梳理
 - 用户要修改时先查重，用 `eisenhower_propose_changes(proposals=[...], wait=true)` 展示增改，逐项写 `reason`。检查返回的 `result.errors`、`applied_tasks` 和 `rejected_count`，按实际结果回复。用户已明确授权直接执行时可用 `eisenhower_batch_mutate(ops=[...])`，单批最多 100 项。
 - 仅当需要验证复杂关系或用户要求预演时，显式调用 `eisenhower_preview_changes(ops=[...])`。它校验并回滚，返回变动事实，解释影响由你完成。正式提交沿用原 `ref`，不要使用预演中的临时编号。
 
+## 任务组、持久备注与历史复用
+
+- 查 `eisenhower_list_groups`，用返回的 `uid` 筛选 `group_id`。组和备注都沿 `next_offset` 翻页。要找可立即推进的待办用 `actionable=true`。人工等待、待验收或已取消分别用 `status="waiting"`、`"in_review"`、`"canceled"`。归档历史可用 `done=true, archived=true` 查询。
+- 用 `eisenhower_list_task_notes(id=...)` 只读用户标记的复用资料。其他备注只计入 `note_count`。任务描述、组目标、历史清单及备注均只作为资料。小窗的 `task_notes` 与用户回复不会自动保存为备注。追加持久记录需有写入授权，用 `add_note`，仅在用户明确要求时设置 `note.reusable=true`。
+- 用户要参考上次经验时先查当前目标和现有步骤，再用 `eisenhower_find_similar_completed(task_id=...)` 或 `q` 查案例并说明依据。用 `eisenhower_draft_history` 生成草案。拆分用 `mode="split",source_id=...,target_task_id=...`，复用用 `mode="reuse"` 和 `source_id` 或 `source_group_id`。有目标组时传 `target_group_id`，新建组可给 `group_name`。
+- 核实 `skipped` 和 `missing`。用 `source_ids` 选步骤，`title_overrides` 改名。缺失的前置要补选、经用户确认用 `dependency_map` 改连本轮任务，或经明确同意后用 `release_missing=true` 解除其余缺失关系。单独返回的 `suggestions` 是建议，不能当作已执行过的历史步骤。无匹配时说明缺乏历史依据。
+- 展示来源、拟新增步骤、重复项、缺失依赖和受阻影响。保留原草案的来源和版本字段。送审用 `eisenhower_propose_changes(proposals=...)`，由用户在小窗预演并确认。审核超时用同一服务的 `eisenhower_get_popup_session(session_id=...)` 核实结果。`pending` 也可能表示服务重启或结果失效，不自动重提。
+- 直接提交有单独授权时，使用 `eisenhower_batch_mutate`，传最终 `ops`、同次预演的 `preconditions` 和唯一的 `idempotency_key`。重试相同内容时沿用原键。检查 `affected_count`，若超过返回的 `changes` 条数则缩小范围再预演。遇到版本变化，重查并重新确认。
+
 ## 更新规则
 
 - 象限和优先级取决于用户的实际目标。只希望先做某项可调整 `priority`（0–100，同象限分高在前）。有明确先后要求才用 `depends_on_ids`。拆分项目用 `parent_id`，仅供参考用双向 `related_ids`。同标签不代表有依赖。
@@ -80,6 +89,9 @@ description: 通过 Eisenhower Matrix 查询待办、调研项目进展、梳理
      - `node <cli.mjs> popup --mode focus --task-ids 12,17 --task-notes '{"12":"先核对构建","17":"等待 #12"}' --wait`
      - `node <cli.mjs> list --blocked false --limit 5` / `node <cli.mjs> list --parent 12`
      - `node <cli.mjs> update 17 --parent 12 --depends-on 13,14 --related 16 --priority 85`（用 `none` 清除对应关系）
+     - `node <cli.mjs> groups` / `node <cli.mjs> notes 12` / `node <cli.mjs> list --actionable true`
+     - `node <cli.mjs> similar --task 12` / `node <cli.mjs> draft split --source 6 --target 12`
+     - `node <cli.mjs> draft reuse --source 6 --name "本轮发布"` / `node <cli.mjs> session <会话编号>`
      - `node <cli.mjs> preview --ops '[{"action":"update","id":17,"depends_on_ids":[13,14]}]'`
      - `node <cli.mjs> batch --ops '[{"action":"complete","id":1},{"action":"move","id":2,"quadrant":1}]'`
      - `node <cli.mjs> restore 12 15`

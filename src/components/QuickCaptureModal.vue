@@ -7,8 +7,10 @@ import { recurrenceLabel } from "../recurrence";
 import { useTasks } from "../composables/useTasks";
 import { useTaskMutations } from "../composables/useTaskMutations";
 import { useToast } from "../composables/useToast";
-import { QUADRANT_META, type ClassificationResult, type Quadrant } from "../types";
+import { QUADRANT_META, UNSCORED, type ClassificationResult, type Quadrant } from "../types";
 
+import type { TaskGroup } from "../taskWorkspace";
+const props = defineProps<{ group?: TaskGroup }>();
 const emit = defineEmits<{
   close: [];
   "open-wizard": [];
@@ -41,8 +43,8 @@ async function submit() {
   try {
     const info = parsed.value;
     let quadrant: Quadrant = manualQuadrant.value ?? info.quadrant ?? 2;
-    let importance = quadrant === 1 || quadrant === 2 ? 4 : 2;
-    let urgency = quadrant === 1 || quadrant === 3 ? 4 : 2;
+    let importance = UNSCORED;
+    let urgency = UNSCORED;
     let priority = quadrant === 1 ? 80 : quadrant === 2 ? 60 : quadrant === 3 ? 40 : 20;
 
     // Only invoke AI when user opted in and did not explicitly pick a quadrant.
@@ -59,6 +61,7 @@ async function submit() {
     }
 
     await createTask({
+      group_id: props.group?.uid,
       title: info.title,
       description: "",
       quadrant,
@@ -81,6 +84,7 @@ async function submit() {
 <template>
   <div class="overlay" @click.self="emit('close')" @keydown.esc.stop.prevent="emit('close')">
     <form class="capture-box" @submit.prevent="submit">
+      <p v-if="group" class="tip" style="overflow-wrap:anywhere">添加到「{{ group.name }}」</p>
       <div class="input-row">
         <span class="bolt" aria-hidden="true">⚡</span>
         <input

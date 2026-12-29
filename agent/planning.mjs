@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { isActionable } from "./workspace.mjs";
 
 const EDGES = fs.readFileSync(new URL("./task-edges.sql", import.meta.url), "utf8");
 
@@ -116,6 +117,7 @@ export function buildPlans(db, validate = false, refs) {
       source.depends_on_ids.push(to);
       target.dependent_ids.push(from);
       if (validate || edge.pending) source.blocked_by_ids.push(to);
+      if (edge.pending && edge.canceled) (source.canceled_dependency_ids ??= []).push(to);
     } else {
       source.related_ids.push(to);
       target.related_ids.push(from);
@@ -123,6 +125,7 @@ export function buildPlans(db, validate = false, refs) {
   }
 
   for (const { plan } of nodes.values()) {
+    if (plan.canceled_dependency_ids) plan.canceled_dependency_ids = sortedIds(plan.canceled_dependency_ids);
     for (const key of ["child_ids", "depends_on_ids", "dependent_ids", "related_ids", "blocked_by_ids"]) {
       if (plan[key].length > 1) plan[key] = sortedIds(plan[key]);
     }
@@ -159,14 +162,16 @@ export function previewChanges(before, after, createdIds, touchedIds) {
   const touched = new Set(touchedIds);
   const ids = new Set([...previous.keys(), ...projected.keys()]);
   const describe = (t) => !t ? null : {
-    state: t.done ? "done" : t.plan?.blocked_by_ids.length ? "blocked" : "ready",
+    status: t.status, actionable: isActionable(t), note_count: t.note_count,
+    group_id: t.group_id, archived: t.archived_at != null || t.group_archived_at != null, origin_id: t.origin_id,
+    state: t.status === "canceled" ? "canceled" : t.done ? "done" : t.plan?.blocked_by_ids.length ? "blocked" : "ready",
     quadrant: t.quadrant, priority: t.priority, due_at: t.due_at, plan: t.plan,
   };
   const changes = [];
   for (const id of ids) {
     const old = previous.get(id);
     const next = projected.get(id);
-    if (!touched.has(id) && old && next && JSON.stringify(old.plan) === JSON.stringify(next.plan)) continue;
+    if (!touched.has(id) && old && next && old.group_archived_at === next.group_archived_at && JSON.stringify(old.plan) === JSON.stringify(next.plan)) continue;
     changes.push({ id, title: (next ?? old).title, before: describe(old), after: describe(next) });
   }
   changes.sort((a, b) => Number(touched.has(b.id)) - Number(touched.has(a.id)) || a.id - b.id);

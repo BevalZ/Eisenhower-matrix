@@ -1,0 +1,26 @@
+{
+  "setup": [
+    { "action": "create_group", "title": "桌面发布 · 上轮", "description": "验证桌面包" },
+    { "action": "create", "title": "验证各平台安装包", "quadrant": 1, "group_id": "@new", "ref": "qa" },
+    { "action": "create", "title": "检查 Windows 包", "quadrant": 2, "group_id": "@new", "ref": "win", "parent_id": "@qa", "due_at": 1000 },
+    { "action": "create", "title": "核对校验清单", "quadrant": 3, "group_id": "@new", "parent_id": "@qa", "depends_on_ids": ["@win"] },
+    { "action": "create", "title": "发布说明", "quadrant": 4, "group_id": "@new", "status": "waiting" },
+    { "action": "create", "title": "验证本轮安装包", "quadrant": 2, "status": "in_progress" }
+  ],
+  "finish": [
+    { "action": "complete", "id": 2 },
+    { "action": "set_status", "id": 3, "status": "done" },
+    { "action": "complete", "id": 1 },
+    { "action": "set_status", "id": 4, "status": "canceled" },
+    { "action": "add_note", "id": 1, "note": { "body": "仅限详情" } },
+    { "action": "add_note", "id": 1, "note": { "body": "双架构验收", "kind": "retrospective", "reusable": true } }
+  ],
+  "guarded": [
+    {"action":"update","id":5,"parent_id":null,"due_at":null,"recurrence":null,"group_id":null,"priority":80.25,"depends_on_ids":[2],"related_ids":[]},
+    {"action":"add_note","id":5,"note":{"body":"再次核对 🪴","reusable":true,"kind":"decision"}},
+    {"action":"create_group","title":"本次计划"},
+    {"action":"create","title":"验收","ref":"qa","group_id":"@new","quadrant":4,"status":"pending"},
+    {"action":"create","title":"归档","group_id":"@new","depends_on_ids":["@qa"]}
+  ],
+  "fingerprint": "c4a30d8076ebac2a5c6fcce67f2ec93de019112d213429b14d19655bf4008e33"
+}

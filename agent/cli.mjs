@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { bindAgentTargets, getBindingStatus, unbindAgentTargets } from "./bind.mjs";
 import { EisenhowerBridgeClient } from "./bridge-client.mjs";
-import { startMcpStdio } from "./mcp-server.mjs";
+import { startMcpStdio, executeTool } from "./mcp-server.mjs";
 import { getDbPath } from "./paths.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
 import {
@@ -103,6 +103,13 @@ function printHelp() {
   triage                      输出「今日聚焦」摘要（逾期、今日截止、建议升级象限与 Q1 Top 5）
   digest                      输出省 Token 的浓缩日报/周报摘要（--period daily|weekly --days N）
   list                        查询任务（默认仅未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --has-due true|false --recurring true|false --tag <标签> --due-within-hours N --due-after/--due-before/--created-after/--created-before/--completed-after/--completed-before <ISO|ms> --deleted --include-deleted --blocked true|false --parent ID --sort priority|due_asc|created_desc|created_asc|completed_desc --q 关键词 --ids ID,ID --limit N）
+  groups                      查看任务组（--limit / --offset）
+  notes <id>                  查看供复用参考的备注（--limit / --offset）
+  similar [关键词]             查相似历史（--task ID / --group UID / --completed-after 与 --completed-before ISO|ms）
+  draft <split|reuse>         只读草案（--source ID 或 --source-group UID，--target ID，--group UID，--name 名称，--ids ID,ID）
+  draft 调整步骤               --titles '{"3":"新标题"}' --dependency-map '{"2":6}'，明确解除其余缺失前置时加 --release-missing
+  session <id>                只读查询审核结果（--wait --timeout-ms N）
+  list --status <状态>        按状态查询，可组合 --group UID、--actionable true、--archived true、--done true
   list --compact              精简分页，默认 30 项，--offset N 使用上次 next_offset，按 --ids 取详情时省略 --compact
   add <title>                 创建任务（--quadrant 1..4 --priority 0..100 --desc "..." --due today|tomorrow|ISO|ms --recurrence daily|weekly|monthly|every:N --tags a,b）
   update <id>                 更新任务（--title --desc --quadrant --priority --due --recurrence daily|weekly|monthly|every:N|none --tags a,b --done true|false）
@@ -111,7 +118,7 @@ function printHelp() {
   delete <id>                 删除任务（软删除）
   restore <id...>             从回收站恢复一个或多个软删除任务
   preview                     只读预演同一组 --ops，检查阻塞与优先级变化
-  batch                       单事务原子批量执行混合操作（--ops '<json array>'）
+  batch                       单事务执行 --ops '<json array>'，可传 --preconditions '<预演返回的对象>' 和 --idempotency-key 唯一键
   history <id>                查看单个任务的行为轨迹（延期、跨象限移动、返工重开；--limit N）
   stats                       查看基础统计摘要
   analytics                   深度多维度效率分析（含 #标签 维度与拖延黑洞；--days 30 --stale-days 7）
@@ -292,6 +299,33 @@ async function main() {
         result = await client.call(`/v1/digest${suffix}`);
         break;
       }
+      case "session":
+        result = await executeTool(client, "eisenhower_get_popup_session", {
+          session_id: positionals[1], wait: flags.wait === true, timeout_ms: flags["timeout-ms"],
+        });
+        break;
+      case "groups":
+      case "notes":
+        if (cmd === "notes" && !Number.isSafeInteger(Number(positionals[1]))) throw new Error("请提供任务编号");
+        result = await executeTool(client, cmd === "groups" ? "eisenhower_list_groups" : "eisenhower_list_task_notes", {
+          ...(cmd === "notes" ? { id: Number(positionals[1]) } : {}), limit: flags.limit, offset: flags.offset,
+        });
+        break;
+      case "similar":
+        result = await executeTool(client, "eisenhower_find_similar_completed", {
+          q: positionals.slice(1).join(" ") || flags.q, task_id: flags.task ? Number(flags.task) : undefined, group_id: flags.group,
+          completed_after: parseDue(flags["completed-after"]), completed_before: parseDue(flags["completed-before"]),
+        });
+        break;
+      case "draft":
+        result = await executeTool(client, "eisenhower_draft_history", {
+          mode: positionals[1], source_id: flags.source ? Number(flags.source) : undefined, source_group_id: flags["source-group"],
+          target_task_id: flags.target ? Number(flags.target) : undefined, target_group_id: flags.group,
+          group_name: flags.name, source_ids: flags.ids?.split(",").map(Number), release_missing: flags["release-missing"] === true,
+          title_overrides: flags.titles === undefined ? undefined : JSON.parse(flags.titles),
+          dependency_map: flags["dependency-map"] === undefined ? undefined : JSON.parse(flags["dependency-map"]),
+        });
+        break;
       case "list": {
         const qs = new URLSearchParams();
         for (const key of ["quadrant", "done", "overdue", "q", "ids", "compact", "offset", "limit", "recurring", "sort", "tag", "tags"]) {
@@ -300,7 +334,7 @@ async function main() {
         const flagMap = [
           ["has-due", "has_due"],
           ["parent", "parent_id"],
-          ["blocked", "blocked"],
+          ["blocked", "blocked"], ["status", "status"], ["group", "group_id"], ["actionable", "actionable"], ["archived", "archived"],
           ["due-within-hours", "due_within_hours"],
           ["deleted", "deleted_only"],
           ["deleted-only", "deleted_only"],
@@ -329,7 +363,7 @@ async function main() {
         if (includeDone && flags.done === undefined) {
           qs.set("include_done", "true");
         } else if (flags.done === undefined && !hasCompletedRange && !wantsDeleted) {
-          qs.set("done", "false");
+          qs.set("done", flags.status === "done" ? "true" : "false");
         }
         const suffix = qs.toString() ? `?${qs}` : "";
         result = await client.call(`/v1/tasks${suffix}`);
@@ -340,6 +374,8 @@ async function main() {
         if (!title) throw new Error("请提供任务标题，例如: add \"准备周会材料\" --quadrant 1");
         const body = {
           ...linkFlags(flags),
+          ...(flags.status ? { status: flags.status } : {}),
+          ...(flags.group ? { group_id: flags.group } : {}),
           title,
           description: typeof flags.desc === "string" ? flags.desc : "",
           ...(flags.quadrant !== undefined ? { quadrant: Number(flags.quadrant) } : {}),
@@ -359,6 +395,9 @@ async function main() {
         const id = Number(positionals[1]);
         if (!Number.isInteger(id)) throw new Error("请提供有效的任务 ID");
         const patch = linkFlags(flags);
+        if (flags.status) patch.status = flags.status;
+        if (flags.group) patch.group_id = flags.group === "none" ? null : flags.group;
+        if (flags.archived !== undefined) patch.archived = ["1","true"].includes(String(flags.archived));
         if (typeof flags.title === "string") patch.title = flags.title;
         if (typeof flags.desc === "string") patch.description = flags.desc;
         if (flags.quadrant !== undefined) patch.quadrant = Number(flags.quadrant);
@@ -400,7 +439,15 @@ async function main() {
           throw new Error("请通过 --ops 传入 JSON 数组，例如: batch --ops '[{\"action\":\"complete\",\"id\":1}]'");
         }
         const ops = JSON.parse(flags.ops);
-        result = await client.call(`/v1/tasks/${cmd}`, { method: "POST", body: { ops } });
+        const options = {};
+        if (cmd === "batch") {
+          if (flags.preconditions !== undefined) {
+            options.preconditions = JSON.parse(flags.preconditions);
+            if (!options.preconditions?.request || !options.preconditions?.versions) throw new Error("请输入预演返回的 preconditions 对象");
+          }
+          if (flags["idempotency-key"] !== undefined) options.idempotency_key = flags["idempotency-key"];
+        }
+        result = await client.call(`/v1/tasks/${cmd}`, { method: "POST", body: { ops, ...options } });
         break;
       }
       case "history": {

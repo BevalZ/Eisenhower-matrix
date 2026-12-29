@@ -7,6 +7,9 @@ import { useToast } from "../composables/useToast";
 import { clampIndex, naturalIndex, planDrop, type TaskMove } from "../ordering";
 import { QUADRANT_META, type Quadrant } from "../types";
 
+import { useGroupOptions, useWorkspace } from "../composables/useWorkspace";
+import { onBoard } from "../taskWorkspace";
+
 const props = defineProps<{
   selectedIds: number[];
 }>();
@@ -20,10 +23,30 @@ const { updateTask } = useTaskMutations();
 const { deleteTasksBatch } = useBatchActions();
 const { show, showError } = useToast();
 const busy = ref(false);
+const { applyBatch } = useWorkspace();
+const groups = useGroupOptions();
+const destination = ref("");
+const newGroupName = ref("");
+async function moveToGroup() {
+  const group = destination.value;
+  if (!group) return;
+  const title = group === "@new" ? newGroupName.value.trim() : undefined;
+  if (group === "@new" && !title) return;
+  busy.value = true;
+  try {
+    const ops: object[] = selectedTasks.value.map(t => ({ action: "move_to_group", id: t.id,
+      expected_updated_at: t.updated_at, group_id: group === "none" ? null : group }));
+    if (title) ops.unshift({ action: "create_group", title });
+    await applyBatch(ops);
+    show("任务组已更新");
+    emit("clear");
+  } catch (err) { showError("移组失败", err); }
+  finally { busy.value = false; }
+}
 
 const selectedTasks = computed(() => {
   const idSet = new Set(props.selectedIds);
-  return tasks.value.filter((t) => idSet.has(t.id));
+  return tasks.value.filter((t) => onBoard(t) && idSet.has(t.id));
 });
 
 const undoneCount = computed(() => selectedTasks.value.filter((t) => !t.done).length);
@@ -100,7 +123,7 @@ async function batchComplete() {
     for (const t of list) {
       await toggleTaskDone(t.id);
     }
-    show(`已完成 ${list.length} 项任务`);
+    show(`已完成 ${list.filter(t => t.done).length} 项任务`);
     emit("clear");
   } catch (err) {
     showError("批量完成失败", err);
@@ -138,6 +161,16 @@ async function batchDelete() {
         @click="batchMove(q)"
       >Q{{ q }}</button>
     </div>
+    <select class="batch-btn" style="width:auto;max-width:145px" aria-label="批量移组" :disabled="busy" v-model="destination" @change="destination !== '@new' && moveToGroup()">
+      <option value="">移至任务组</option>
+      <option value="@new">＋ 新建并移入</option>
+      <option value="none">移出任务组</option>
+      <option v-for="g in groups" :key="g.uid" :value="g.uid">{{ g.name }}</option>
+    </select>
+    <form v-if="destination==='@new'" class="batch-group" @submit.prevent="moveToGroup">
+      <input v-model="newGroupName" type="text" maxlength="100" aria-label="新组名称" placeholder="新组名称" />
+      <button class="batch-btn" :disabled="busy || !newGroupName.trim()">建组并移入</button>
+    </form>
     <span class="sep" aria-hidden="true"></span>
     <div class="batch-group">
       <button type="button" class="batch-btn" :disabled="busy || !undoneCount" @click="batchPostpone(1, '明天 18:00')">推迟明天</button>
@@ -152,6 +185,7 @@ async function batchDelete() {
 <style scoped>
 .batch-bar {
   position: fixed;
+  width: max-content; max-width: 95vw;
   left: 50%;
   bottom: 20px;
   transform: translateX(-50%);
@@ -166,12 +200,14 @@ async function batchDelete() {
   border: 1px solid var(--border);
   box-shadow: var(--shadow-lg);
 }
+.batch-group input { width:135px; padding:5px 8px; font-size:12px; }
 .batch-count {
   font-size: 12.5px;
   color: var(--text);
   white-space: nowrap;
 }
 .batch-group {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 4px;

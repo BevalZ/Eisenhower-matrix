@@ -1,155 +1,90 @@
-# Eisenhower Matrix — Agent 二开接手执行手册（AGENT_HANDOFF）
+# Eisenhower Matrix · Agent 开发交接
 
-> **给后续接手的任意 AI Agent（Claude Code / Codex / Cursor 等）**：
-> 你只需读完本文件，即可直接基于当前代码（基线 `v3.10.0`）继续二次开发、测试、提交与全平台打包，**无需重写既有模块，也无需全仓盲扫**。如需逐文件行数与接口明细清单，再按需查阅同目录的 [`PROJECT_ARCHIVE.md`](PROJECT_ARCHIVE.md)。
+**基线为 [v3.11.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.11.0)（`5263872`，2026-12-29）**。桌面 4 个构建任务通过，6 个安装包均已下载并核对 SHA-256。Android 独立手动构建，本轮未运行。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
 
----
+## 0. 接手先做什么
 
-## 0. 接手启动协议（收到用户指令后先做这 3 件事）
+1. 运行 `git status -sb`、`git log -1 --oneline --decorate`，确认当前分支、工作区改动和版本。`main` 可能已领先发布标签。
+2. 查看 [下一步开发建议](#下一步开发建议) 和 [现有接口示例](docs/agent-integration.md)。应用开发使用 Node 22 和 Rust stable，按本机情况检查 `node --version` 和 `cargo --version`。缺少依赖或锁文件变化时运行 `npm ci`。
+3. 先用下面这条命令验证预演。`--db :memory:` 让本次 CLI 使用独立的内存数据库，退出后释放。省略它可能连到用户正在使用的看板。
 
-1. **检查依赖状态（本仓库归档时已清掉本地缓存）**：
-   - 归档状态不含 `node_modules/`、`dist/`、`src-tauri/target/`、`src-tauri/gen/`。
-   - 若根目录缺少 `node_modules/`，先执行：
-     ```bash
-     npm ci
-     ```
-2. **确认当前代码基线**：
-   - 最新正式版：`v3.10.0`（Windows / macOS arm64 & x64 / Linux / Android 全平台可打包）。
-   - 分支约定：核心开发与发布均围绕 `main`；推送 `vX.Y.Z` Annotated Tag 自动触发 `.github/workflows/release.yml` 与 `.github/workflows/android.yml`。
-3. **验证本机工具链**：
-   - 运行 `which cargo || true`：如果本机**没有** Rust 1.90+ 工具链（本项目的常见开发机现状），**不要在本地浪费时间强行跑 `cargo`**；改完 Rust 代码后务必逐行做静态审查（结构体字面量、导入、借用、类型与 `#[test]`），最终由 GitHub Actions `ci.yml` 的 `rust-check`（`cargo check && cargo test`）实测兜底。
-   - 前端与 Agent 集成测试可随时在本地通过 Node 22+ 跑完：`npm test && npm run test:agent && npm run perf:bundle`。
+```bash
+node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","title":"验证"},{"action":"create","title":"部署","depends_on_ids":["@qa"]}]'
+```
 
----
+预期 `preview=true`、`affected_count=2`。“验证”为 `ready`，“部署”为 `blocked`，其 `blocked_by_ids` 包含“验证”的临时编号。跨命令测试请让每次调用的 `--db` 指向同一份临时 SQLite 文件。弹窗会话还依赖同一个运行中的 Bridge 进程。
 
-## 1. 架构速览（30 秒掌握全局数据流）
+## 下一步开发建议
+
+**工作区已实现，尚未发布。** 当前改动待提交并由 GitHub Actions 远程编译验证。先看 [任务组与历史复用](docs/task-workspace.md) 和 [接入示例](docs/agent-integration.md#任务组备注与历史复用)。[离线交互原型](docs/prototypes/task-workspace.html) 使用虚构数据。v3.11.0 的安装包不包含这次改动。本项目约定不在本地运行 Rust 或生产构建。
+
+| 已完成 | 开发和验证入口 |
+|---|---|
+| 备注、六态、归档与任务组 | `TaskEditDialog.vue`、`TaskNotes.vue`、`GroupPanel.vue`、`useWorkspace.ts`。看板按组筛选时，新增任务归入该组，归档任务从「已完成历史」查阅。 |
+| 历史拆分与复用 | [history.mjs](agent/history.mjs) 供看板、MCP 和 CLI 共用。检查 `HistoryDialog.vue`、`HistoryDependencies.vue` 和 `BatchPreview.vue`。重新选择步骤应清除先前对缺失依赖的处理决定。 |
+| 审核、冲突和重试 | [共享版本查询](agent/batch-versions.sql)、[Rust](src-tauri/src/batch_guard.rs) 与 [Node](agent/batch-guard.mjs) 必须对齐。组建、任务和关系一起提交。按 [共享夹具](agent/fixtures/workspace.json) 验证跨端重试和来源变化回滚。 |
+| 迟到的审核回复 | MCP 的 `eisenhower_get_popup_session` 或 CLI 的 `session <id>` 只查同一服务内存中的结果。进程重启、会话被淘汰时可能返回 `pending`。核对原任务和组，避免自动重发。 |
+
+### 下一轮建议
+
+1. 在真实桌面与 Android 窗口检查长标题、中文输入法、软键盘和触屏拖动。重点检查历史步骤跨页选择、冲突后的重查，以及多选移组。
+2. 用两台升级到 schema 4 的设备验证并发备注、归档组恢复及 WebDAV 合并，检查较旧设备的显示差异。单机已有备份、模拟同步和双库合并用例。
+3. 评估是否需要可恢复的任务变更游标，覆盖删除、关系端点、整库恢复和分页期间排序变化。小窗事件不能代表完整任务变动。
+
+### 本轮验证记录
+
+- `npm test` 通过 111 项，`npm run test:agent` 通过 44 项，凭据扫描及 9 项扫描器测试通过。
+- CLI `preview --db :memory:` 已确认新建任务和前置关系会返回 `affected_count=2`，第二项为 `blocked`。
+- 不要把本机的 Rust 或生产构建结果当作验收依据，提交后查看 GitHub Actions 的 `rust-check` 和 `frontend-check`。
+
+## 1. 架构与数据流
 
 ```text
-[Vue 3 + TS 前端 src/]
-   │  仅通过 invoke(...) 调 Tauri IPC（禁止前端直连 DB/网络）
-   │  全局唯一状态源: src/composables/useTasks.ts
-   ▼
-[Rust / Tauri 后端 src-tauri/src/]
-   ├── lib.rs       61 个 IPC 命令装配、窗口管理（主窗/悬浮球/Agent小窗）、每日自动快照
-   ├── db.rs        SQLite (tasks / settings / feedback / sync_peers / task_events)
-   ├── models.rs    全部前后端 & Agent 共享结构体
-   ├── agent.rs     桌面内置 HTTP Bridge (127.0.0.1:47322, Bearer Auth, 25 组 /v1/* 路由)
-   ├── openai.rs / jevai.rs / secrets.rs   多协议 AI 决策 + OS Keyring 密钥管理
-   └── webdav.rs / sync.rs / updater.rs / binding.rs
-        ▲
-        │  同一份 SQLite tasks.db，100% 协议对等
-        ▼
-[Node 22+ Agent 运行时 agent/]（桌面未启动时自动接管）
-   ├── db.mjs                 node:sqlite 完整对等实现
-   ├── standalone-server.mjs  独立 HTTP Bridge + 弹窗静态页托管
-   ├── bridge-client.mjs      优先复用桌面 Bridge，失败自动切 Standalone
-   ├── mcp-server.mjs         MCP stdio（23 Tools / 8 Resources / 5 Prompts）
-   ├── cli.mjs                26 个 CLI 子命令
-   ├── ai.mjs / bind.mjs / updater.mjs / skill/SKILL.md
-   └── agent.test.mjs         23 组端到端集成测试
+主看板 → useTasks / useTaskMutations → Tauri IPC → Rust Db → SQLite
+Agent → MCP / CLI → bridge-client.mjs
+                     ├─ 桌面 Bridge      → agent.rs → db.rs + planning.rs
+                     └─ 独立 HTTP 服务   → standalone-server.mjs → db.mjs + planning.mjs
+审核小窗 → AgentPopup.vue → agentBridge.ts → Tauri IPC 或本机 HTTP
 ```
 
----
+- 默认共用 `tasks.db`。通过 [bridge-client.mjs](agent/bridge-client.mjs) 发现桌面服务，必要时启用独立服务。`checkBridgeSupport` 在发送前检查 `task_planning`、`compact_tasks`、`task_workspace` 和 `guarded_batches`，旧服务缺少相应能力时保留报错和升级提示。
+- Rust 与 Node 共用 [task-edges.sql](agent/task-edges.sql)。新增独立运行时文件时检查 [binding.rs](src-tauri/src/binding.rs) 的嵌入清单，确保安装版也有该文件。
+- 工作区 MCP 提供 **29 个工具、8 个资源、6 个提示词**。v3.11.0 有 24 个工具。工具与示例见 [接入指南](docs/agent-integration.md)。`initialize` 返回的版本来自运行时，Bridge 能力以实际连接结果为准。
 
-## 2. 二开改码路由表（改什么需求 → 直接改哪几个文件）
+## 2. 按需求定位代码
 
-| 你要做的改动 | 必改文件（按顺序） | 必须同步检查的事项 |
-|---|---|---|
-| **新增前端交互 / 弹窗 / 面板** | `src/components/<New>.vue`、`src/App.vue`（用 `defineAsyncComponent` 懒加载）、`src/types.ts`、`src/composables/useTaskMutations.ts` | 跑 `npm run perf:bundle` 确认 `main` JS 不超 `143,360 B`（当前 `142,857 B`，仅余 **503 B**！） |
-| **修改主看板核心逻辑（速记/过滤/排序/拖拽/虚拟列表）** | `src/quickCapture.ts` / `src/boardFilter.ts` / `src/ordering.ts` / `src/triage.ts` / `src/virtualRows.ts` 及对应 `*.test.ts` | 纯逻辑保持在 `src/*.ts` 并配 Vitest 单测；`TaskCard.vue` 必须保留 `touch-action: none` |
-| **新增或修改任务数据字段** | `src-tauri/src/models.rs` → `src-tauri/src/db.rs`（幂等迁移 + `TASK_COLUMNS` + `read_task` + 导入导出）→ `src-tauri/src/agent.rs` → `agent/db.mjs` → `src/types.ts` → UI 组件 | 同步保证 WebDAV/Peer 同步向后兼容；`grep` 检查所有 Rust 结构体字面量（含 `#[cfg(test)]`） |
-| **新增 Agent API / MCP Tool / Resource / Prompt / CLI** | `src-tauri/src/models.rs` → `src-tauri/src/db.rs`（加 Rust `#[test]`）→ `src-tauri/src/agent.rs` → `agent/db.mjs` → `agent/standalone-server.mjs` → `agent/mcp-server.mjs` → `agent/cli.mjs` → `agent/skill/SKILL.md` & `.claude/skills/eisenhower-matrix/SKILL.md` → `agent/agent.test.mjs` | 1. Rust 与 Node 响应字段必须 100% 同名同型<br>2. 增减 MCP Prompt 时务必同步修改 `agent/agent.test.mjs:287` 的 `prompts.length` 断言（当前为 `5`） |
-| **新增 Tauri IPC 命令** | `src-tauri/src/db.rs` → `src-tauri/src/lib.rs`（实现并注册进 `tauri::generate_handler![...]`）→ `src/composables/useTasks.ts` 或 `useTaskMutations.ts` / `useSettingsActions.ts` | 前端统一经 Composable 调用，不在组件里散落裸 `invoke` |
-| **修改 AI 模型协议或密钥逻辑** | `src-tauri/src/{openai,jevai,secrets,models}.rs` + `agent/ai.mjs` | 严禁明文输出/回显 API Key；保留多 provider 独立 profile 记忆 |
-| **修改打包或 CI 流水线** | `.github/workflows/{ci,release,android,build}.yml` | `release.yml` 保持 `macos-x64` 使用 `macos-15-intel`、`checksums` 容错与 `workflow_dispatch` 单平台补跑能力 |
+| 改动 | 入口与相关检查 |
+|---|---|
+| 新增详情或筛选交互 | `src/components/TaskEditDialog.vue`、`TaskCard.vue`、`DoneDrawer.vue`、`BoardFilterBar.vue`，配合 `src/boardFilter.ts`、`src/types.ts` 和 `src/composables/useTaskMutations.ts`。保持按需加载。 |
+| 看板排序、推荐与拖拽 | `src/ordering.ts`、`triage.ts`、`virtualRows.ts`、`taskSnapshot.ts`、`taskDelta.ts` 和对应测试。保留 `TaskCard.vue` 的 `touch-action: none` 与卡片高度重测。 |
+| 任务字段或表 | `src-tauri/src/models.rs`、`db.rs`、`agent.rs`、`agent/db.mjs`、`src/types.ts`。检查迁移、查询列、反序列化、测试构造、备份、WebDAV 和对等同步。 |
+| 关系与预演 | `src-tauri/src/planning.rs`、`agent/planning.mjs`、`agent/task-edges.sql`、`src/components/TaskLinksEditor.vue`。回归 [共享夹具](agent/fixtures/linked-tasks.json) 的等待顺序、循环和回滚。 |
+| Agent 读写和审核 | `src-tauri/src/agent.rs`、`agent/standalone-server.mjs`、`bridge-client.mjs`、`mcp-server.mjs`、`cli.mjs`、`src/agentBridge.ts`、`AgentPopup.vue`。协议变动同步更新测试、接入指南和两份 Skill。 |
+| Tauri IPC | `src-tauri/src/lib.rs` 注册 `tauri::generate_handler!`，前端经 `useTasks.ts`、`useTaskMutations.ts` 或 `useSettingsActions.ts` 调用。 |
+| AI 与凭据 | `src-tauri/src/{openai,jevai,secrets,models}.rs`、`agent/ai.mjs`。检查多协议配置、密钥同步开关和脱敏。 |
 
----
+## 3. v3.11.0 已有能力
 
-## 3. 截至 v3.10.0 已具备的核心功能（勿重复开发）
+- **日常看板** · 原地录入、自然语言速记、标签、过滤、批量操作、已完成抽屉、每日聚焦、悬浮球、截止提醒与 AI 分类纠偏。超过 200 行时按象限开启虚拟列表。
+- **数据** · 支持 `daily`、`weekly`、`monthly` 和 `every:N`（1–365 天），周期任务用确定性 UID 防止重复衍生。软删除可恢复，提供本地快照、WebDAV 和桌面对等增量同步。`clear_done` 会软删除完成项，工作区已将日常入口改为归档。
+- **调研** · `compact=true` 每页默认 30、上限 100。沿 `next_offset` 查到 `null`，再按 `ids` 读完整描述。`plan.blocked_by_ids` 是直接等待项，可跨页。需要核实延期、移动、重开时读 `/v1/tasks/:id/events`。`task_events` 有 180 天保留期限。另有 `digest`、`analytics` 和学习画像。
+- **展示与审核** · `board`、`focus`、`pick`、`review` 小窗支持按 `task_ids` 展示建议，`task_notes` 可注明理由。选择反馈和批准写入分开处理。超时后勿自动重提。
+- **写入** · `/v1/tasks/preview` 与 `/v1/tasks/batch` 复用事务校验，每批最多 100 项。前者回滚，`changes` 最多 40 项，以 `affected_count` 判断是否截断。后者失败整批回滚。带关系或 `ref` 的审核整批应用，普通审核逐项处理。批量目标用 `id`，审核目标用 `task_id`。更新只传变化字段，关系列表整组替换。
 
-- **极简四象限日常流**：象限原地录入 (`InlineQuickAdd.vue`)、单行速记 (`QuickCaptureModal.vue` + `quickCapture.ts`，自然语言日期/象限/重复周期/`#标签`)、卡片视觉去噪、已完成折叠抽屉 (`DoneDrawer.vue`)、快捷过滤 (`BoardFilterBar.vue`)、看板批量操作 (`BatchActionBar.vue`)、每日聚焦 (`DailyTriageModal.vue`)、>200 行虚拟滚动 + 增量 Delta 刷新。
-- **周期任务与数据安全**：`daily`/`weekdays`/`weekly`/`monthly`（月末钳位 + 确定性 UID 防重复衍生）、软删除回收站与一键恢复、每日自动滚动本地备份、WebDAV (ETag) 与 Tailscale/局域网对等同步。
-- **桌面增强与 AI 学习**：置顶悬浮球微交互、到期原生桌面通知、五问 AI 向导与多协议动态模型配置、用户纠偏学习画像（命中率与重要性/紧急性偏差）。
-- **Agent 深度协同（Rust & Node 双端对等）**：
-  - 置顶迷你交互小窗（`board` / `focus` / `pick` / `review` 人机确认闭环）；
-  - 深度统计 `GET /v1/analytics`（自定义窗口环比、逐日序列、周期耗时、按时率、Streak、星期分布、长期积压、`by_tag` Top 30、`procrastination_tasks` Top 15）；
-  - 零 Schema 破坏 `#标签` 无感提取与筛选（自动忽略 `#q1..#q4`、纯数字与 URL 锚点）；
-  - 隐式行为轨迹表 `task_events`（180 天滚动记录 `due_postponed` / `quadrant_moved` / `reopened`，支持 `GET /v1/tasks/:id/events`）；
-  - 原子批量混合写操作 `POST /v1/tasks/batch`（单事务最多 100 条，失败整批回滚）；
-  - 低 Token 浓缩晨报/周报 `GET /v1/digest?period=daily|weekly`（含对应 MCP Resources 与 `weekly-digest` Prompt）。
+## 4. 兼容性与工程约束
 
----
+1. 新增非首屏功能优先懒加载。以 [v3.11.0 CI](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52465718016) 为基线，主窗 JS/CSS 为 132,279 / 16,548 B，悬浮球为 105,820 / 7,981 B。预算见 [check-bundle.mjs](scripts/check-bundle.mjs)。
+2. 两端对齐字段、默认值、错误与事务语义。任务默认查未完成。任务关系对外用本地 ID，存储和同步用稳定 UID。迁移要可重复，旧客户端省略新字段时保留现有数据。
+3. 普通弹窗结果不含连接凭据。`serve` 的启动输出和发现文件含凭据，勿提交或转发。`sync_ai_key` 默认开启时当前 AI 密钥可随同步写入 WebDAV 明文文件。
+4. 两份 Skill 路径为 `agent/skill/SKILL.md` 和 `.claude/skills/eisenhower-matrix/SKILL.md`，保持内容一致。新增提示词需更新 `agent/agent.test.mjs` 中 `prompts.length` 的断言。
+5. 修改后端结构体时同时检查 `#[cfg(test)]` 下的构造点。桌面端在创建窗口前注册 `AppState`。Android 继续使用运行器自带 SDK 和 CI 生成的 `src-tauri/gen/android`。
 
-## 4. 不可违反的 7 条工程红线
+## 5. 验证和发布
 
-1. **首屏包体积硬门禁（`scripts/check-bundle.mjs`）**：
-   - `main` JS ≤ `143,360 B`（当前 `142,857 B`，仅余 503 B）、CSS ≤ `24,576 B`（当前 `16,303 B`）。
-   - `floating-ball` JS ≤ `112,640 B`（当前 `104,342 B`）、CSS ≤ `10,240 B`（当前 `7,981 B`）。
-   - **所有新增非首屏组件与工具逻辑必须懒加载**，禁止直接同步导入 `App.vue` / `TaskCard.vue`。
-2. **Rust / Node 双端 100% 对等**：
-   - 任何 `/v1/*` 接口变更都必须同时落在 `src-tauri/src/` 与 `agent/`，保持字段名、类型、默认值与校验行为一致。
-   - 默认任务查询始终**只返回未完成任务**（`done=false`），仅当调用方显式传 `include_done=true` / `done=true` / `completed_after` 时才返回已完成任务。
-3. **SQLite 零破坏平滑升级**：
-   - 仅允许幂等 `CREATE TABLE IF NOT EXISTS` 与安全的 `ALTER TABLE ADD COLUMN`；禁止破坏 3.x 既有表结构与跨设备导出/同步 JSON 协议。
-4. **密钥与敏感文件零泄漏**：
-   - 永不在日志、接口响应或对话中明文输出 API Key 或同步密钥；永不提交 `.env`、`*.keystore`、`*.jks`、`keystore.properties`。
-5. **交互设计克制（做减法、无感日常）**：
-   - 保持四象限界面干净轻量，不往主卡片和顶栏堆砌重型控件；非核心统计与重型功能优先走按需弹窗或 Agent 能力输出。
-6. **Skill 双路径同步**：
-   - 更新 `agent/skill/SKILL.md` 后必须保持 `.claude/skills/eisenhower-matrix/SKILL.md` 内容完全一致。
-7. **四处版本号统一由脚本同步**：
-   - 升级版本一律使用 `npm run release -- X.Y.Z`（自动同步 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`），禁止手工漏改。
+[HANDOFF.md](HANDOFF.md) 第 6 节列出本地回归命令。针对 Agent 改动先跑 `npm run test:agent`，再按改动覆盖 Rust、前端、首屏预算与凭据扫描。`v3.11.0` 当次 CI 通过 108 项前端、34 项 Agent、9 项扫描器和 78 项 Rust 测试，另有 1 项手动性能基准跳过。
 
----
+发布新版本时，先用 `npm run release -- X.Y.Z --dry-run` 核对，再去掉 `--dry-run` 更新四个版本文件。脚本不更新 `package-lock.json`，需另核对锁文件根包版本和 `.github/workflows/release.yml` 中的 `RELEASE_BODY`。提交时仅暂存本次变更。
 
-## 5. 历次 CI 与跨平台高频踩坑清单
+推送 `main` 只触发 CI。确认发布提交和 CI 后推送对应的 `vX.Y.Z` 附注标签。脚本的 `--tag` 只处理本地标签，不会推送。`release.yml` 构建桌面端，Android 仅手动触发。
 
-- **Rust 无本地 `cargo` 时的编译排雷**：
-  - 每次修改 `src-tauri/src/models.rs` 的结构体字段后，务必执行 `grep -rn "<StructName>" src-tauri/src/` 核对每一处构造点（包括 `#[cfg(test)]` 内的测试代码），防止 CI `rust-check` 报缺字段编译失败。
-- **Agent 测试 `prompts/list` 数量断言**：
-  - `agent/agent.test.mjs:287` 硬断言了 `list.result.prompts.length`（当前为 `5`），新增或删除 MCP Prompt 时必须同步修改该数字。
-- **macOS Release 队列取消处理**：
-  - `.github/workflows/release.yml` 已将 `macos-x64` 切至 `macos-15-intel`，但 `macos-arm64`（`macos-latest`）高峰期偶发排队 15 分钟被 GitHub 自动取消（非代码问题）。遇到时只需补跑单平台即可（完成后会自动重新计算并覆盖完整 `SHA256SUMS.txt`）：
-    ```bash
-    gh workflow run release.yml -f tag=vX.Y.Z -f target=macos-arm64
-    ```
-- **Android 工作流注意点**：
-  - `.github/workflows/android.yml` 使用 runner 镜像自带 Android SDK，**切勿**引入 `android-actions/setup-android@v3`（许可交互会直接 `exit 1`）。`src-tauri/gen` 不入库，由 CI 运行 `tauri android init` 自动生成。
-
----
-
-## 6. 标准验证、提交与发版流程
-
-### 本地全量验证（每次提交前必跑）
-```bash
-npm ci                                         # 首次接手或依赖变化时运行
-npm test                                       # Vitest 前端单测（当前 16 files / 96 tests）
-npm run test:agent                             # Node Agent 端到端测试（当前 23 tests）
-npm run perf:bundle                            # vue-tsc + vite build + 首屏包体积门禁
-```
-
-### 发布新版本（如需发版）
-```bash
-# 1. 更新版本号（同步 4 处版本文件）
-npm run release -- X.Y.Z
-
-# 2. 更新 .github/workflows/release.yml 中的 env.RELEASE_BODY
-
-# 3. 回归 Agent 测试（MCP initialize 会校验动态版本号）
-npm run test:agent
-
-# 4. 提交、打 Annotated Tag 并推送触发全平台构建
-git add -A
-git -c user.name="Eisenhower Matrix" -c user.email="dev@eisenhower.app" commit -m "feat: <改动说明> 并发布 vX.Y.Z"
-git -c user.name="Eisenhower Matrix" -c user.email="dev@eisenhower.app" tag -a vX.Y.Z -m "Release vX.Y.Z"
-git push origin main vX.Y.Z
-
-# 5. 观察 CI 与 Release 直到全部通过（检查 7 项 Release 产物含 SHA256SUMS.txt）
-gh run list --limit 5
-```
-
-### 阶段性收尾清理本地缓存（可选）
-```bash
-rm -rf src-tauri/target src-tauri/gen node_modules dist
-git status --ignored -s   # 确认零残留
-```
+若某平台确已失败或取消，查日志后按需用 `gh workflow run release.yml -f tag=vX.Y.Z -f target=macos-arm64` 单独补跑，替换为实际标签和平台。正常排队无需重复触发。最终逐项核对构建结论、发布页文件与 `SHA256SUMS.txt`，本轮记录见 [HANDOFF.md](HANDOFF.md) 第 0 节。

@@ -63,25 +63,11 @@ export function useTaskMutations() {
 
   async function updateTask(input: TaskUpdate) {
     const task = taskIndex.value.get(input.id);
-    if (!task) return;
-    const prev = {
-      title: task.title,
-      description: task.description,
-      quadrant: task.quadrant,
-      priority: task.priority,
-      due_at: task.due_at,
-      recurrence: task.recurrence ?? null,
-    };
-    const { parent_id, depends_on_ids, related_ids, ...fields } = input;
-    Object.assign(task, { ...fields, title: input.title.trim() });
-    try {
-      await writeTasks("update_task", { input });
-    } catch (err) {
-      Object.assign(task, prev);
-      throw err;
-    }
-    learnFromMove(task, prev.quadrant, input.quadrant);
-    if (parent_id !== undefined || depends_on_ids || related_ids) await refreshPlans();
+    if (!task) throw new Error("任务已被删除");
+    const previous = task.quadrant;
+    await writeTasks("update_task", { input });
+    learnFromMove(task, previous, input.quadrant);
+    await refreshPlans();
   }
 
   async function clearDone() {

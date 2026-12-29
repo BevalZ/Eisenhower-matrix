@@ -11,9 +11,21 @@ const ENDPOINT_VERIFY_TTL_MS = 30_000;
 function checkBridgeSupport(endpoint, path, body) {
   const [route, search] = path.split("?");
   const query = new URLSearchParams(search);
+  if (!endpoint.guardedBatches && (body?.preconditions != null || body?.idempotency_key != null)) {
+    throw new Error("当前 Bridge 不支持预演版本检查和幂等提交，请升级并重启。");
+  }
   if (!endpoint.compactTasks && ((route === "/v1/tasks" && (query.has("compact") || query.has("offset"))) ||
       (route === "/v1/popup" && body?.task_notes != null))) {
     throw new Error("当前 Bridge 不支持精简分页或任务说明，请升级并重启，或先用普通 list 查询。");
+  }
+  const fields = ["status", "group_id", "archived", "origin_id", "expected_updated_at", "target_updated_at"];
+  const workspaceOp = (item) => item && (fields.some(key => item[key] !== undefined) ||
+    ["create_group", "archive_group", "add_note", "set_status", "move_to_group"].includes(item.action));
+  if (!endpoint.taskWorkspace && (route === "/v1/groups" || route.endsWith("/notes") ||
+      (route === "/v1/tasks" && [...fields, "actionable"].some(key => query.has(key))) ||
+      workspaceOp(body) || [body?.tasks, body?.ops, body?.proposals, body?.accepted_proposals]
+        .some(group => Array.isArray(group) && group.some(workspaceOp)))) {
+    throw new Error("当前 Bridge 不支持任务状态、备注或任务组，请升级并重启后再操作。");
   }
   if (endpoint.taskPlanning) return;
   const linked = (item) => item && (item.ref != null || hasLinks(item));
@@ -151,7 +163,7 @@ async function tryLaunchDesktopApp() {
     const disc = readDiscovery();
     if (disc) {
       const ok = await probeBridge(disc.url, disc.token);
-      if (ok) return { url: disc.url, token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks };
+      if (ok) return { url: disc.url, token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, guardedBatches: ok.guarded_batches };
     }
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -190,6 +202,8 @@ export class EisenhowerBridgeClient {
         if (ok) {
           this.endpoint.taskPlanning = ok.task_planning;
           this.endpoint.compactTasks = ok.compact_tasks;
+          this.endpoint.taskWorkspace = ok.task_workspace;
+          this.endpoint.guardedBatches = ok.guarded_batches;
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
         }
@@ -205,7 +219,7 @@ export class EisenhowerBridgeClient {
       if (envUrl) {
         const ok = await probeBridge(envUrl, envToken);
         if (ok) {
-          this.endpoint = { url: envUrl.replace(/\/+$/, ""), token: envToken, mode: ok.mode || "remote", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks };
+          this.endpoint = { url: envUrl.replace(/\/+$/, ""), token: envToken, mode: ok.mode || "remote", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, guardedBatches: ok.guarded_batches };
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
         }
@@ -216,7 +230,7 @@ export class EisenhowerBridgeClient {
       if (disc) {
         const ok = await probeBridge(disc.url, disc.token);
         if (ok) {
-          this.endpoint = { url: disc.url.replace(/\/+$/, ""), token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks };
+          this.endpoint = { url: disc.url.replace(/\/+$/, ""), token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, guardedBatches: ok.guarded_batches };
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
         }
@@ -244,6 +258,8 @@ export class EisenhowerBridgeClient {
       mode: "standalone",
       taskPlanning: true,
       compactTasks: true,
+      taskWorkspace: true,
+      guardedBatches: true,
     };
     this.endpointVerifiedAt = Date.now();
     return this.endpoint;

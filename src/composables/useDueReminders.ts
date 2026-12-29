@@ -61,7 +61,7 @@ export function useDueReminders(
     for (const task of tasks.value) {
       if (task.due_at == null) continue;
       hasDated = true;
-      if (task.done) continue;
+      if (task.done || task.status === "canceled") continue;
       const prefix = `${task.id}:${task.due_at}:`;
       activeKeys.add(`${prefix}soon`);
       activeKeys.add(`${prefix}overdue`);
@@ -135,7 +135,7 @@ export function useDueReminders(
       let signature = "";
       for (const task of tasks.value) {
         if (task.due_at == null) continue;
-        signature += `${task.id}:${task.due_at}:${task.done ? 1 : 0};`;
+        signature += `${task.id}:${task.due_at}:${task.done ? 1 : 0}:${task.status};`;
       }
       return signature;
     },

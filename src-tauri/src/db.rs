@@ -7,18 +7,27 @@ use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 
 use crate::models::*;
 use crate::planning;
+use crate::workspace;
+use crate::batch_guard::{self, Preconditions};
 
 /// Board order for every task query: unfinished first, then higher priority, ties by id.
 const TASK_ORDER: &str = "ORDER BY done ASC, priority DESC, id ASC";
 
-const TASK_COLUMNS: &str = "id, title, description, quadrant, priority,
-                            importance_score, urgency_score, done,
-                            created_at, completed_at, due_at, recurrence";
+const TASK_COLUMNS: &str = include_str!("../../agent/task-columns.sql");
 
 // ORDER BY alone can make SQLite walk every active task (or every tombstone)
 // to avoid sorting. A delta should visit and sort only the changed rows.
-const DELTA_ROWS: &str = "FROM tasks INDEXED BY idx_tasks_updated_at
-                         WHERE updated_at > ?1 AND deleted_at IS NULL";
+// Notes, group archives and the availability of a historical source can change
+// a card without changing that task's own timestamp. Fetch only affected IDs.
+const DELTA_ROWS: &str = "FROM tasks WHERE deleted_at IS NULL AND id IN (
+    SELECT id FROM tasks INDEXED BY idx_tasks_updated_at WHERE updated_at > ?1 AND deleted_at IS NULL
+    UNION SELECT t.id FROM task_comments c INDEXED BY idx_comments_updated
+        CROSS JOIN tasks t ON t.uid = c.task_uid WHERE c.updated_at > ?1
+    UNION SELECT t.id FROM task_groups g INDEXED BY idx_groups_updated
+        CROSS JOIN tasks t ON t.group_uid = g.uid WHERE g.updated_at > ?1
+    UNION SELECT t.id FROM tasks s INDEXED BY idx_tasks_updated_at
+        CROSS JOIN tasks t ON t.origin_uid = s.uid WHERE s.updated_at > ?1
+)";
 const DELTA_REMOVED: &str = "SELECT id FROM tasks INDEXED BY idx_tasks_updated_at
                             WHERE updated_at > ?1 AND deleted_at IS NOT NULL ORDER BY id";
 
@@ -36,6 +45,14 @@ pub fn read_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         completed_at: row.get(9)?,
         due_at: row.get(10)?,
         recurrence: row.get(11)?,
+        status: row.get(12)?,
+        group_id: row.get(13)?,
+        note_count: row.get(14)?,
+        archived_at: row.get(15)?,
+        updated_at: row.get(16)?,
+        group_archived_at: row.get(17)?,
+        origin_id: row.get(18)?,
+        has_origin: row.get(19)?,
         plan: None,
     })
 }
@@ -215,6 +232,7 @@ impl Db {
         .map_err(|e| e.to_string())?;
 
         ensure_sync_columns(&conn)?;
+        conn.execute_batch(include_str!("../../agent/workspace.sql")).map_err(|e|e.to_string())?;
         prune_tombstones(&conn)?;
         let prune_cutoff = Utc::now().timestamp_millis() - 180 * 86_400_000;
         let _ = conn.execute(
@@ -299,11 +317,13 @@ impl Db {
     // ---- Backup / Restore ----
 
     pub fn export_all(&self) -> Result<String, String> {
-        let tasks = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            backup_tasks(&conn, false)?
+        let (tasks,workspace) = {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e|e.to_string())?;
+            (backup_tasks(&tx, false)?,workspace::snapshot(&tx,0,true)?)
         };
         let backup = BackupData {
+            workspace,
             version: 2,
             exported_at: Utc::now().timestamp_millis(),
             tasks,
@@ -356,6 +376,8 @@ impl Db {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let device = self.device_id_with_conn(&tx)?;
         let now = Utc::now().timestamp_millis();
+        tx.execute_batch("DELETE FROM task_events; DELETE FROM task_comments; DELETE FROM task_groups; DELETE FROM batch_receipts;").map_err(|e|e.to_string())?;
+        workspace::merge(&tx,&backup.workspace)?;
         tx.execute("DELETE FROM tasks", params![]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM sync_peers", params![]).map_err(|e| e.to_string())?;
         let mut insert = tx.prepare_cached(
@@ -383,6 +405,7 @@ impl Db {
 
             )
             .map_err(|e| e.to_string())?;
+            write_stored(&tx,&uid,t.done,&t.workspace)?;
         }
         let count = backup.tasks.len();
         drop(insert);
@@ -409,7 +432,7 @@ impl Db {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare_cached(&format!(
-                "SELECT {TASK_COLUMNS} FROM tasks WHERE deleted_at IS NULL AND done = 0 {TASK_ORDER}"
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE deleted_at IS NULL AND done = 0 AND status <> 'canceled' {TASK_ORDER}"
             ))
             .map_err(|e| e.to_string())?;
         let mapped = stmt
@@ -528,6 +551,7 @@ impl Db {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let device = self.device_id_with_conn(&tx)?;
+        self.reseed_stamp(&tx)?;
         let base_now = Utc::now().timestamp_millis();
         let mut insert = tx
             .prepare_cached(
@@ -559,9 +583,17 @@ impl Db {
                 ])
                 .map_err(|e| e.to_string())?;
             let id = tx.last_insert_rowid();
+            let status = workspace::status("pending",input.workspace.status.as_deref(),Some(false))?;
+            if status != "pending" {
+                tx.execute("UPDATE tasks SET status=? WHERE id=?",params![status,id]).map_err(|e|e.to_string())?;
+            }
+            workspace::apply_fields(&tx,id,&input.workspace,status,None,now,device)?;
             input.links.write(&tx, id, &refs, now, device)?;
             input.links.register(&mut refs, id)?;
             created.push(Task {
+                status: status.into(), group_id: input.workspace.group_id.clone().flatten(), note_count: 0,
+                archived_at: None, group_archived_at: None, updated_at: now,
+                origin_id: input.workspace.origin_id, has_origin: input.workspace.origin_id.is_some(),
                 plan: None,
                 id,
                 title: title.to_string(),
@@ -600,6 +632,7 @@ impl Db {
             priority: Some(input.priority),
             due_at: Some(input.due_at),
             recurrence: Some(input.recurrence.clone()),
+            workspace: input.workspace.clone(),
             links: input.links.clone(),
             ..Default::default()
         }])?;
@@ -633,142 +666,18 @@ impl Db {
     fn set_done_inner(&self, id: i64, explicit_target: Option<bool>) -> Result<Option<Task>, String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let parent: (
-            String,
-            String,
-            i64,
-            f64,
-            f64,
-            f64,
-            i64,
-            String,
-            Option<i64>,
-            Option<String>,
-        ) = tx
-            .query_row(
-                "SELECT title, description, quadrant, priority, importance_score, urgency_score,
-                        done, uid, due_at, recurrence
-                 FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                params![id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-            .ok_or("任务不存在或已被删除")?;
-
-        let current_done = parent.6 != 0;
-        let target_done = explicit_target.unwrap_or(!current_done);
-        if current_done == target_done {
-            return Ok(None);
-        }
-
-        let target_i64 = if target_done { 1i64 } else { 0i64 };
-        let wall_now = Utc::now().timestamp_millis();
-        let now = self.next_stamp(wall_now);
-        let completed_at = if target_done { Some(now) } else { None };
-        let device = self.device_id_with_conn(&tx)?;
-        tx.execute(
-            "UPDATE tasks
-             SET done = ?1, completed_at = ?2,
-                 updated_at = ?3, updated_by = ?4
-             WHERE id = ?5 AND deleted_at IS NULL",
-            params![target_i64, completed_at, now, device, id],
-        )
-        .map_err(|e| e.to_string())?;
-
-        if current_done && !target_done {
-            let _ = record_task_event(&tx, id, "reopened", Some("1"), Some("0"), now);
-        }
-
-        let mut next_task = None;
-        if !current_done && target_done {
-            if let Ok(Some(rec)) = normalize_recurrence(parent.9.as_deref()) {
-                if let Some(next_due_at) = next_recurrence_due_at(parent.8, &rec, wall_now) {
-                    let next_uid = deterministic_recurrence_uid(&parent.7, next_due_at);
-                    let exists: Option<i64> = tx
-                        .query_row(
-                            "SELECT 1 FROM tasks WHERE uid = ?1 LIMIT 1",
-                            params![next_uid],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(|e| e.to_string())?;
-                    if exists.is_none() {
-                        let next_stamp = self.next_stamp(wall_now);
-                        tx.prepare_cached(
-                            "INSERT INTO tasks
-                                (title, description, quadrant, priority, importance_score, urgency_score,
-                                 done, created_at, uid, updated_at, updated_by, due_at, recurrence)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12)",
-                        )
-                        .map_err(|e| e.to_string())?
-                        .execute(params![
-                            parent.0,
-                            parent.1,
-                            parent.2,
-                            parent.3,
-                            parent.4,
-                            parent.5,
-                            next_stamp,
-                            next_uid,
-                            next_stamp,
-                            device,
-                            Some(next_due_at),
-                            Some(rec.clone())
-                        ])
-                        .map_err(|e| e.to_string())?;
-                        let next_id = tx.last_insert_rowid();
-                        next_task = Some(Task {
-                            plan: None,
-                            id: next_id,
-                            title: parent.0,
-                            description: parent.1,
-                            quadrant: parent.2,
-                            priority: parent.3,
-                            importance_score: parent.4,
-                            urgency_score: parent.5,
-                            done: false,
-                            created_at: next_stamp,
-                            completed_at: None,
-                            due_at: Some(next_due_at),
-                            recurrence: Some(rec),
-                        });
-                    }
-                }
-            }
-        }
-
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(next_task)
+        let done = tx.query_row("SELECT done FROM tasks WHERE id=? AND deleted_at IS NULL",
+            [id], |r|r.get::<_,bool>(0)).optional().map_err(|e|e.to_string())?.ok_or("任务不存在或已被删除")?;
+        let op = AgentBatchOp { action:"complete".into(), id:Some(id),
+            done:Some(explicit_target.unwrap_or(!done)), ..Default::default() };
+        self.reseed_stamp(&tx)?;
+        let result = Self::stage_ops(&tx,self.device_id_with_conn(&tx)?,&[op],|now|self.next_stamp(now))?;
+        tx.commit().map_err(|e|e.to_string())?;
+        Ok(result.spawned_tasks.into_iter().next())
     }
 
     pub fn delete_task(&self, id: i64) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let now = self.next_stamp(Utc::now().timestamp_millis());
-        let device = self.device_id_with_conn(&conn)?;
-        conn.execute(
-            "UPDATE tasks
-             SET deleted_at = ?1,
-                 updated_at = ?1,
-                 updated_by = ?2
-             WHERE id = ?3 AND deleted_at IS NULL",
-            params![now, device, id],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        self.delete_tasks_batch(&[id]).map(|_| ())
     }
 
     /// Apply a drag-and-drop reorder atomically: either every row moves or none does.
@@ -785,6 +694,7 @@ impl Db {
         }
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        self.reseed_stamp(&tx)?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
         let device = self.device_id_with_conn(&tx)?;
         let mut get_q = tx
@@ -836,6 +746,7 @@ impl Db {
         }
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        self.reseed_stamp(&tx)?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
         let device = self.device_id_with_conn(&tx)?;
         let mut deleted = Vec::new();
@@ -878,6 +789,7 @@ impl Db {
         if ids.is_empty() {
             return Ok(ids);
         }
+        self.reseed_stamp(&tx)?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
         let device = self.device_id_with_conn(&tx)?;
         tx.execute(
@@ -900,6 +812,7 @@ impl Db {
         }
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        self.reseed_stamp(&tx)?;
         let now = self.next_stamp(Utc::now().timestamp_millis());
         let device = self.device_id_with_conn(&tx)?;
         let mut restored = 0usize;
@@ -939,7 +852,7 @@ impl Db {
                 .prepare(
                     "SELECT quadrant, COUNT(*), COALESCE(SUM(done), 0)
                      FROM tasks
-                     WHERE deleted_at IS NULL OR done = 1
+                     WHERE (deleted_at IS NULL OR done = 1) AND status <> 'canceled'
                      GROUP BY quadrant",
                 )
                 .map_err(|e| e.to_string())?;
@@ -1010,7 +923,7 @@ impl Db {
         let overdue: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM tasks
-                 WHERE done = 0 AND deleted_at IS NULL AND due_at IS NOT NULL AND due_at < ?1",
+                 WHERE done = 0 AND deleted_at IS NULL AND status <> 'canceled' AND due_at IS NOT NULL AND due_at < ?1",
                 params![Utc::now().timestamp_millis()],
                 |r| r.get(0),
             )
@@ -1133,13 +1046,13 @@ impl Db {
             .query_row(
                 "SELECT COUNT(*), COUNT(*) FILTER (WHERE quadrant = 1),
                         COUNT(*) FILTER (WHERE due_at < ?1)
-                 FROM tasks WHERE done = 0 AND deleted_at IS NULL",
+                 FROM tasks WHERE done = 0 AND deleted_at IS NULL AND status <> 'canceled'",
                 [now],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|e| e.to_string())?;
         let mut stmt = tx.prepare_cached(&format!(
-            "SELECT {TASK_COLUMNS} FROM tasks WHERE done = 0 AND deleted_at IS NULL
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE done = 0 AND deleted_at IS NULL AND status <> 'canceled'
              ORDER BY (due_at IS NOT NULL AND due_at < ?1) DESC, quadrant, priority DESC, id LIMIT 3"
         )).map_err(|e| e.to_string())?;
         let top_tasks = stmt.query_map([now], read_task)
@@ -1296,7 +1209,7 @@ impl Db {
                 let rows = stmt
                     .query_map(params![], |row| {
                         let task = read_task(row)?;
-                        let deleted_at: Option<i64> = row.get(12)?;
+                        let deleted_at: Option<i64> = row.get("deleted_at")?;
                         Ok((task, deleted_at))
                     })
                     .map_err(|e| e.to_string())?;
@@ -1308,7 +1221,7 @@ impl Db {
                         deleted_count += 1;
                     }
                     // Unfinished deleted tasks are abandoned trash; keep finished tombstones in history stats.
-                    if is_deleted && !task.done {
+                    if task.status == "canceled" || (is_deleted && !task.done) {
                         continue;
                     }
 
@@ -1768,10 +1681,35 @@ impl Db {
 
     /// Atomically execute up to 100 mixed Agent mutations in a single SQLite transaction.
     pub fn execute_batch_ops(&self, ops: &[AgentBatchOp]) -> Result<AgentBatchResult, String> {
+        self.commit_batch(ops, None, None)
+    }
+
+    pub fn commit_batch(
+        &self,
+        ops: &[AgentBatchOp],
+        expected: Option<&Preconditions>,
+        key: Option<&str>,
+    ) -> Result<AgentBatchResult, String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        // Acquire the SQLite write lock before checking for a receipt. A retry
+        // must win over stale versions caused by its own earlier commit.
+        let receipt = key.map(|k| (k, batch_guard::fingerprint(ops)));
+        if let Some((key, request)) = &receipt {
+            if let Some(result) = batch_guard::lookup(&tx, key, request)? {
+                return Ok(result);
+            }
+        }
+        if let Some(expected) = expected {
+            expected.verify(&batch_guard::preconditions(&tx, ops)?)?;
+        }
         let device = self.device_id_with_conn(&tx)?;
+        self.reseed_stamp(&tx)?;
         let result = Self::stage_ops(&tx, device, ops, |now| self.next_stamp(now))?;
+        if let Some((key, request)) = receipt {
+            batch_guard::remember(&tx, key, &request, &result)?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(result)
     }
@@ -1780,6 +1718,7 @@ impl Db {
     pub fn preview_batch_ops(&self, ops: &[AgentBatchOp]) -> Result<planning::Preview, String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let preconditions = batch_guard::preconditions(&tx, ops)?;
         let before = visible_tasks(&tx, None)?;
         // Rollback covers SQLite, but the real writer's monotonic clock is
         // in memory. Repeated simulations must not advance it.
@@ -1790,7 +1729,7 @@ impl Db {
         })?;
         let after = visible_tasks(&tx, None)?;
         tx.rollback().map_err(|e| e.to_string())?;
-        Ok(planning::preview_changes(before, after, result))
+        Ok(planning::preview_changes(before, after, result, preconditions))
     }
 
     fn stage_ops(
@@ -1813,6 +1752,18 @@ impl Db {
         let mut spawned_tasks: Vec<Task> = Vec::new();
         let mut refs = HashMap::new();
 
+        let mut created_group_ids = Vec::new();
+        // A historical parent can also name a descendant as a prerequisite.
+        // Resolve only these forward dependencies after all IDs are available.
+        let create_only = ops.iter().all(|op| matches!(op.action.as_str(), "create" | "create_group"));
+        let mut deferred_deps = Vec::new();
+        for op in ops {
+            if let Some(version) = op.workspace.expected_updated_at {
+                let current: Option<i64> = tx.query_row("SELECT updated_at FROM tasks WHERE id=? AND deleted_at IS NULL",
+                    [op.id.or(op.task_id)], |r|r.get(0)).optional().map_err(|e| e.to_string())?;
+                if current != Some(version) { return Err("任务已变化，请刷新后重新预演".into()); }
+            }
+        }
         for (idx, op) in ops.iter().enumerate() {
             let action = op.action.trim().to_ascii_lowercase();
             if action != "create" && op.links.alias.is_some() {
@@ -1824,7 +1775,23 @@ impl Db {
             let target_id = op.id.or(op.task_id);
             let wall_now = Utc::now().timestamp_millis();
 
+            let patch = &op.workspace;
+            if patch.origin_id.is_some() && action != "create" { return Err("仅创建任务时可指定来源".into()); }
+            if patch.note.is_some() && action != "add_note" { return Err("请用 add_note 添加备注".into()); }
             match action.as_str() {
+                "create_group" => {
+                    if !created_group_ids.is_empty() { return Err("每批最多新建一个任务组".into()); }
+                    created_group_ids.push(workspace::create_group(tx,op.title.as_deref().unwrap_or(""),
+                        op.description.as_deref().unwrap_or(""),stamp(wall_now),device)?);
+                }
+                "archive_group" => workspace::archive_group(tx,patch.group_id.as_ref().and_then(|g|g.as_deref()).ok_or("缺少 group_id")?,
+                    patch.archived.unwrap_or(true),stamp(wall_now),device)?,
+                "add_note" => {
+                    let id = target_id.ok_or("缺少任务 id")?;
+                    let note = patch.note.as_ref().ok_or("缺少 note")?;
+                    workspace::add_note(tx,id,note,"agent",stamp(wall_now),device)?;
+                    updated_ids.push(id);
+                }
                 "create" => {
                     let raw_title = op
                         .title
@@ -1874,11 +1841,33 @@ impl Db {
                     )
                     .map_err(|e| e.to_string())?;
                     let id = tx.last_insert_rowid();
-                    op.links.write(tx, id, &refs, now, device)?;
+                    let forward = create_only && patch.origin_id.is_some()
+                        && op.links.depends_on_ids.iter().flatten().any(|dep| {
+                            matches!(dep, TaskRef::Alias(name)
+                                if name.strip_prefix('@').is_some_and(|key| !refs.contains_key(key)))
+                        });
+                    if forward {
+                        let mut immediate = op.links.clone();
+                        let later = TaskLinkPatch {
+                            depends_on_ids: immediate.depends_on_ids.take(),
+                            ..Default::default()
+                        };
+                        deferred_deps.push((id, now, later));
+                        immediate.write(tx, id, &refs, now, device)?;
+                    } else {
+                        op.links.write(tx, id, &refs, now, device)?;
+                    }
                     op.links.register(&mut refs, id)?;
+                    let status = workspace::status("pending",patch.status.as_deref(),Some(false))?;
+                    if status != "pending" {
+                        tx.execute("UPDATE tasks SET status=? WHERE id=?",params![status,id]).map_err(|e|e.to_string())?;
+                    }
+                    workspace::apply_fields(tx,id,patch,status,created_group_ids.last().map(String::as_str),now,device)?;
                     created_ids.push(id);
                 }
-                "update" | "move" | "complete" => {
+                "update" | "move" | "complete" | "set_status" | "move_to_group" => {
+                    if action == "set_status" && patch.status.is_none() { return Err("缺少 status".into()); }
+                    if action == "move_to_group" && patch.group_id.is_none() { return Err("缺少 group_id".into()); }
                     let id = target_id
                         .ok_or_else(|| format!("第 {} 项 {action} 缺少 id", idx + 1))?;
                     let existing: (
@@ -1892,10 +1881,11 @@ impl Db {
                         String,
                         Option<i64>,
                         Option<String>,
+                        String,
                     ) = tx
                         .query_row(
                             "SELECT title, description, quadrant, priority, importance_score, urgency_score,
-                                    done, uid, due_at, recurrence
+                                    done, uid, due_at, recurrence, status
                              FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
                             params![id],
                             |r| {
@@ -1910,6 +1900,7 @@ impl Db {
                                     r.get(7)?,
                                     r.get(8)?,
                                     r.get(9)?,
+                                    r.get(10)?,
                                 ))
                             },
                         )
@@ -1972,17 +1963,21 @@ impl Db {
                     } else {
                         op.done
                     };
-                    if let Some(done_flag) = target_done {
-                        let cur_done = existing.6 != 0;
-                        if cur_done != done_flag {
+                    let next = workspace::status(&existing.10,patch.status.as_deref(),target_done)?;
+                    let changing = next != existing.10;
+                    let mut fields = patch.clone();
+                    if changing { fields.status = Some(next.to_string()); }
+                    workspace::apply_fields(tx,id,&fields,next,created_group_ids.last().map(String::as_str),now,device)?;
+                    if changing {
+                            let cur_done = existing.6 != 0;
+                            let done_flag = next == "done";
                             let done_stamp = stamp(wall_now);
-                            let completed_at = if done_flag { Some(done_stamp) } else { None };
+                            let completed_at = done_flag.then_some(done_stamp);
                             tx.execute(
-                                "UPDATE tasks SET done = ?1, completed_at = ?2, updated_at = ?3, updated_by = ?4
-                                 WHERE id = ?5 AND deleted_at IS NULL",
-                                params![if done_flag { 1i64 } else { 0i64 }, completed_at, done_stamp, device, id],
-                            )
-                            .map_err(|e| e.to_string())?;
+                                "UPDATE tasks SET done=?, completed_at=?, updated_at=?, updated_by=?, status=? WHERE id=?",
+                                params![done_flag,completed_at,done_stamp,device,next,id],
+                            ).map_err(|e|e.to_string())?;
+                            record_task_event(tx,id,"status_changed",Some(&existing.10),Some(next),done_stamp)?;
                             if cur_done && !done_flag {
                                 let _ = record_task_event(tx, id, "reopened", Some("1"), Some("0"), done_stamp);
                             } else if !cur_done && done_flag {
@@ -2022,6 +2017,8 @@ impl Db {
                                             .map_err(|e| e.to_string())?;
                                             let next_id = tx.last_insert_rowid();
                                             spawned_tasks.push(Task {
+                                                status:"pending".into(), group_id:None, note_count:0, archived_at:None,
+                                                group_archived_at:None, updated_at:next_stamp,origin_id:None, has_origin:false,
                                                 plan: None,
                                                 id: next_id,
                                                 title: new_title,
@@ -2040,7 +2037,6 @@ impl Db {
                                     }
                                 }
                             }
-                        }
                     }
 
                     updated_ids.push(id);
@@ -2083,6 +2079,9 @@ impl Db {
             }
         }
 
+        for (id, now, links) in deferred_deps {
+            links.write(tx, id, &refs, now, device)?;
+        }
         if ops.iter().any(|op| op.links.changed()) {
             planning::validate_batch(tx, &refs)?;
         }
@@ -2094,6 +2093,7 @@ impl Db {
             deleted_ids,
             restored_ids,
             spawned_tasks,
+            created_group_ids,
         })
     }
 
@@ -2261,6 +2261,43 @@ impl Db {
         sync_tasks_since(&conn, since)
     }
 
+    pub fn sync_workspace(&self, since:i64) -> Result<WorkspaceData,String> {
+        let conn = self.conn.lock().map_err(|e|e.to_string())?;
+        workspace::snapshot(&conn,since,false)
+    }
+
+    pub fn groups(&self) -> Result<Vec<TaskGroup>,String> {
+        let conn = self.conn.lock().map_err(|e|e.to_string())?;
+        workspace::groups(&conn,0)
+    }
+
+    pub fn notes(&self,id:i64,reusable:bool,limit:i64,offset:i64) -> Result<Vec<TaskComment>,String> {
+        let conn = self.conn.lock().map_err(|e|e.to_string())?;
+        workspace::notes(&conn,id,reusable,limit,offset)
+    }
+
+    pub fn reference_notes(&self,limit:i64,offset:i64)->Result<Vec<serde_json::Value>,String>{
+        let conn=self.conn.lock().map_err(|e|e.to_string())?;
+        let mut stmt=conn.prepare_cached(include_str!("../../agent/reusable-notes.sql")).map_err(|e|e.to_string())?;
+        let rows=stmt.query_map(params![limit,offset],|r| Ok(serde_json::json!({
+            "task_id":r.get::<_,i64>(0)?,"body":r.get::<_,String>(1)?,"reusable":true
+        }))).map_err(|e|e.to_string())?;
+        rows.collect::<Result<_,_>>().map_err(|e|e.to_string())
+    }
+
+    pub fn save_note(&self,id:i64,edit:Option<(String,i64,String)>,note:Option<NoteInput>)->Result<(),String>{
+        let mut conn = self.conn.lock().map_err(|e|e.to_string())?;
+        let tx = conn.transaction().map_err(|e|e.to_string())?;
+        self.reseed_stamp(&tx)?;
+        let stamp = self.next_stamp(Utc::now().timestamp_millis());
+        let device = self.device_id_with_conn(&tx)?;
+        match edit {
+            Some((uid,version,by))=>workspace::edit_note(&tx,id,&uid,version,&by,note.as_ref(),stamp,device)?,
+            None=>workspace::add_note(&tx,id,note.as_ref().ok_or("缺少备注")?,"user",stamp,device)?,
+        }
+        tx.commit().map_err(|e|e.to_string())
+    }
+
     pub fn sync_watermark(&self) -> Result<i64, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         watermark_of(&conn)
@@ -2336,6 +2373,10 @@ impl Db {
     /// rejected outright, which left two devices unable to sync at all, and one transaction
     /// over every row would hold the write lock for the whole merge.
     pub fn merge_remote(&self, incoming: &[SyncTask], remote_schema: u32) -> Result<usize, String> {
+        self.merge_workspace(incoming,remote_schema,&WorkspaceData::default())
+    }
+
+    pub fn merge_workspace(&self,incoming:&[SyncTask],remote_schema:u32,workspace:&WorkspaceData)->Result<usize,String>{
         /// Must stay above the row count of any realistic history; the real size guard is
         /// the sync payload limit in the HTTP layer.
         const MAX_INCOMING: usize = 200_000;
@@ -2354,13 +2395,18 @@ impl Db {
         let mut applied = 0usize;
         // A graph rewrite may move an edge across chunk boundaries. Validate it
         // as a unit so a cycle cannot leave half the incoming links committed.
-        let chunk_size = if incoming.iter().any(|t| t.links.is_some()) {
-            incoming.len()
+        let has_workspace = !workspace.comments.is_empty() || !workspace.groups.is_empty();
+        let chunk_size = if has_workspace || incoming.iter().any(|t| t.links.is_some()) {
+            incoming.len().max(1)
         } else { MERGE_CHUNK };
-        for chunk in incoming.chunks(chunk_size) {
+        // Notes can arrive without any task edits. Use a single transaction
+        // whenever a payload includes workspace entities.
+        let empty = (has_workspace && incoming.is_empty()).then_some(&incoming[..]);
+        for chunk in incoming.chunks(chunk_size).chain(empty) {
             // Release the mutex between transactions so foreground task commands can run.
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
+            if has_workspace { applied += workspace::merge(&tx,workspace)?; }
             for &remote in chunk {
                 let local = tx
                     .prepare_cached("SELECT updated_at, updated_by FROM tasks WHERE uid = ?1")
@@ -2416,6 +2462,9 @@ impl Db {
                     )
                     .map_err(|e| e.to_string())?;
                 }
+                if remote.workspace.status.is_some() {
+                    write_stored(&tx,&remote.uid,remote.done,&remote.workspace)?;
+                }
                 applied += 1;
             }
             planning::validate(&tx)?;
@@ -2448,7 +2497,9 @@ fn visible_tasks(conn: &Connection, since: Option<i64>) -> Result<Vec<Task>, Str
     }
     .map_err(|e| e.to_string())?;
     let mut tasks = mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-    if since.is_none() {
+    // Link edits already force a full board. Indirectly refreshed rows can
+    // have unchanged links, which must survive a note-only or group-only delta.
+    if since.is_none_or(|cursor| tasks.iter().any(|t| t.updated_at <= cursor)) {
         planning::attach(conn, &mut tasks)?;
     }
     Ok(tasks)
@@ -2467,7 +2518,8 @@ fn removed_since(conn: &Connection, since: i64) -> Result<Vec<i64>, String> {
 
 /// Largest `updated_at` in the table, tombstones included: the cursor for the next delta.
 fn watermark_of(conn: &Connection) -> Result<i64, String> {
-    conn.prepare_cached("SELECT COALESCE(MAX(updated_at), 0) FROM tasks")
+    conn.prepare_cached("SELECT MAX(COALESCE((SELECT MAX(updated_at) FROM tasks),0),
+        COALESCE((SELECT MAX(updated_at) FROM task_groups),0),COALESCE((SELECT MAX(updated_at) FROM task_comments),0))")
         .map_err(|e| e.to_string())?
         .query_row([], |row| row.get(0))
         .map_err(|e| e.to_string())
@@ -2483,6 +2535,10 @@ fn ensure_sync_columns(conn: &Connection) -> Result<(), String> {
         ("due_at", "due_at INTEGER"),
         ("recurrence", "recurrence TEXT"),
         ("links", "links TEXT"),
+        ("status", "status TEXT NOT NULL DEFAULT 'pending'"),
+        ("group_uid", "group_uid TEXT"),
+        ("archived_at", "archived_at INTEGER"),
+        ("origin_uid", "origin_uid TEXT"),
     ] {
         if !columns.contains(column) {
             conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {ddl}"), [])
@@ -2738,14 +2794,26 @@ fn parse_sync_port(value: &str) -> Result<u16, String> {
     Ok(port)
 }
 
+fn write_stored(conn:&Connection,uid:&str,done:bool,w:&StoredWorkspace)->Result<(),String>{
+    let status = workspace::status("pending",w.status.as_deref(),Some(done))?;
+    if w.archived_at.is_some() && !matches!(status,"done"|"canceled") { return Err("进行中的任务不可归档".into()); }
+    conn.prepare_cached("UPDATE tasks SET status=?,group_uid=?,archived_at=?,origin_uid=? WHERE uid=?")
+        .map_err(|e|e.to_string())?.execute(params![status,w.group_uid,w.archived_at,w.origin_uid,uid]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+
+fn read_stored(row:&Row<'_>,start:usize)->rusqlite::Result<StoredWorkspace>{
+    Ok(StoredWorkspace{status:row.get(start)?,group_uid:row.get(start+1)?,archived_at:row.get(start+2)?,origin_uid:row.get(start+3)?})
+}
+
 fn backup_tasks(conn: &Connection, include_deleted: bool) -> Result<Vec<BackupTask>, String> {
     let sql = if include_deleted {
         "SELECT id, title, description, quadrant, priority, importance_score, urgency_score,
-                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence, links
+                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence, links, status, group_uid, archived_at, origin_uid
          FROM tasks"
     } else {
         "SELECT id, title, description, quadrant, priority, importance_score, urgency_score,
-                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence, links
+                done, created_at, completed_at, uid, updated_at, updated_by, deleted_at, due_at, recurrence, links, status, group_uid, archived_at, origin_uid
          FROM tasks WHERE deleted_at IS NULL"
     };
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -2769,6 +2837,7 @@ fn backup_tasks(conn: &Connection, include_deleted: bool) -> Result<Vec<BackupTa
                 due_at: row.get(14)?,
                 recurrence: row.get(15)?,
                 links: planning::read_links(row, 16)?,
+                workspace: read_stored(row,17)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -2779,7 +2848,7 @@ fn sync_tasks(conn: &Connection) -> Result<Vec<SyncTask>, String> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT uid, title, description, quadrant, priority, importance_score, urgency_score,
-                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence, links
+                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence, links, status, group_uid, archived_at, origin_uid
              FROM tasks",
         )
         .map_err(|e| e.to_string())?;
@@ -2791,7 +2860,7 @@ fn sync_tasks_since(conn: &Connection, since: i64) -> Result<Vec<SyncTask>, Stri
     let mut stmt = conn
         .prepare_cached(
             "SELECT uid, title, description, quadrant, priority, importance_score, urgency_score,
-                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence, links
+                    done, created_at, completed_at, updated_at, updated_by, deleted_at, due_at, recurrence, links, status, group_uid, archived_at, origin_uid
              FROM tasks
              WHERE updated_at > ?1
              ORDER BY updated_at ASC, id ASC",
@@ -2810,6 +2879,7 @@ pub fn parse_webdav_backup(json: &str) -> Result<(BackupData, Option<SyncAiSetti
         let backup = BackupData {
             version: 2,
             exported_at: Utc::now().timestamp_millis(),
+            workspace: envelope.workspace,
             tasks: envelope
                 .tasks
                 .into_iter()
@@ -2831,6 +2901,7 @@ pub fn parse_webdav_backup(json: &str) -> Result<(BackupData, Option<SyncAiSetti
                     deleted_at: t.deleted_at,
                     due_at: t.due_at,
                     recurrence: t.recurrence,
+                    workspace: t.workspace,
                     links: t.links,
                 })
                 .collect(),
@@ -2848,12 +2919,12 @@ pub fn parse_webdav_backup(json: &str) -> Result<(BackupData, Option<SyncAiSetti
 /// without a uid can't be matched to local ones and are skipped.
 pub fn parse_webdav_payload(
     json: Option<&str>,
-) -> Result<(Vec<SyncTask>, u32, Option<SyncAiSettings>), String> {
+) -> Result<(Vec<SyncTask>, u32, Option<SyncAiSettings>, WorkspaceData), String> {
     let Some(json) = json else {
-        return Ok((Vec::new(), SYNC_SCHEMA, None));
+        return Ok((Vec::new(), SYNC_SCHEMA, None,WorkspaceData::default()));
     };
     if let Ok(envelope) = serde_json::from_str::<SyncEnvelope>(json) {
-        return Ok((envelope.tasks, envelope.schema, envelope.ai));
+        return Ok((envelope.tasks, envelope.schema, envelope.ai,envelope.workspace));
     }
     let backup: BackupData =
         serde_json::from_str(json).map_err(|e| format!("WebDAV 文件解析失败: {}", e))?;
@@ -2877,10 +2948,11 @@ pub fn parse_webdav_payload(
             deleted_at: t.deleted_at,
             due_at: t.due_at,
             recurrence: t.recurrence,
-            links: t.links,
+            workspace: t.workspace,
+                    links: t.links,
         })
         .collect();
-    Ok((tasks, 0, None))
+    Ok((tasks, 0, None,backup.workspace))
 }
 
 fn read_sync_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncTask> {
@@ -2901,6 +2973,7 @@ fn read_sync_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncTask> {
         due_at: row.get(13)?,
         recurrence: row.get(14)?,
         links: planning::read_links(row, 15)?,
+        workspace: read_stored(row,16)?,
     })
 }
 
@@ -3301,6 +3374,7 @@ mod tests {
 
     fn input(title: &str, quadrant: i64, priority: f64) -> TaskInput {
         TaskInput {
+            workspace: Default::default(),
             links: Default::default(),
             title: title.into(),
             description: String::new(),
@@ -3373,6 +3447,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let t = db.create_task(&input("old", 1, 50.0)).unwrap();
         let edit = |title: &str, quadrant: i64| TaskUpdate {
+            workspace: Default::default(),
             links: Default::default(),
             id: t.id,
             title: title.into(),
@@ -3493,6 +3568,7 @@ mod tests {
 
     fn delta_task(uid: &str, updated_at: i64) -> SyncTask {
         SyncTask {
+            workspace: Default::default(),
             links: None,
             uid: uid.into(),
             title: format!("peer {uid}"),
@@ -3592,6 +3668,7 @@ mod tests {
         // Two writes inside the same millisecond still get distinct stamps, so the second one
         // cannot hide behind a watermark it shares a timestamp with.
         let edit = |title: &str| TaskUpdate {
+            workspace: Default::default(),
             links: Default::default(),
             id: b.id,
             title: title.into(),
@@ -3774,6 +3851,7 @@ mod tests {
         // Split over several merge chunks: a long history must not be rejected any more.
         let incoming: Vec<SyncTask> = (0..4_500)
             .map(|i| SyncTask {
+                workspace: Default::default(),
                 links: None,
                 uid: format!("uid-{i:08}"),
                 title: format!("task {i}"),
@@ -3978,9 +4056,10 @@ mod tests {
 
     /// One WebDAV round as `sync_to_webdav` does it, with `file` standing in for the server.
     fn webdav_round(db: &Db, file: &mut Option<String>) -> usize {
-        let (incoming, schema, _ai) = parse_webdav_payload(file.as_deref()).unwrap();
-        let applied = db.merge_remote(&incoming, schema).unwrap();
+        let (incoming, schema, _ai,workspace) = parse_webdav_payload(file.as_deref()).unwrap();
+        let applied = db.merge_workspace(&incoming, schema,&workspace).unwrap();
         let envelope = SyncEnvelope {
+            workspace:db.sync_workspace(0).unwrap(),
             device_id: db.device_id().unwrap(),
             tasks: db.sync_snapshot().unwrap(),
             schema: SYNC_SCHEMA,
@@ -4064,7 +4143,7 @@ mod tests {
         task.as_object_mut().unwrap().remove("due_at");
         let legacy = legacy.to_string();
 
-        let (incoming, schema, _ai) = parse_webdav_payload(Some(&legacy)).unwrap();
+        let (incoming, schema, _ai,_) = parse_webdav_payload(Some(&legacy)).unwrap();
         assert_eq!(schema, 0);
         db.merge_remote(&incoming, schema).unwrap();
         let t = db.get_tasks().unwrap().remove(0);
@@ -4195,7 +4274,8 @@ mod tests {
                 .unwrap()
         };
 
-        let updated_plan = explain("SELECT COALESCE(MAX(updated_at), 0) FROM tasks");
+        let updated_plan = explain("SELECT MAX(COALESCE((SELECT MAX(updated_at) FROM tasks),0),
+        COALESCE((SELECT MAX(updated_at) FROM task_groups),0),COALESCE((SELECT MAX(updated_at) FROM task_comments),0))");
         assert!(
             updated_plan.iter().any(|l| l.contains("idx_tasks_updated_at")),
             "{updated_plan:?}"
@@ -4579,6 +4659,7 @@ mod tests {
 
         // Postpone due date and escalate Q2 -> Q1.
         db.update_task(&TaskUpdate {
+            workspace: Default::default(),
             links: Default::default(),
             id: t.id,
             title: t.title.clone(),
@@ -4595,7 +4676,8 @@ mod tests {
         db.set_done(t.id, false).unwrap();
 
         let events = db.get_task_events(t.id, 10).unwrap();
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 5);
+        assert_eq!(events.iter().filter(|e|e.kind=="status_changed").count(),2);
 
         let analytics = db.get_analytics(7, 7).unwrap();
         assert_eq!(analytics.postpone_events_in_window, 1);
@@ -4619,6 +4701,7 @@ mod tests {
         // Atomic batch rollback when second op fails.
         let bad_ops = vec![
             AgentBatchOp {
+                workspace: Default::default(),
                 links: Default::default(),
                 action: "create".into(),
                 id: None,
@@ -4635,6 +4718,7 @@ mod tests {
                 tags: Some(vec!["回滚".into()]),
             },
             AgentBatchOp {
+                workspace: Default::default(),
                 links: Default::default(),
                 action: "delete".into(),
                 id: Some(999_999),
@@ -4657,6 +4741,7 @@ mod tests {
         // Valid mixed batch: create + complete existing.
         let ok_ops = vec![
             AgentBatchOp {
+                workspace: Default::default(),
                 links: Default::default(),
                 action: "create".into(),
                 id: None,
@@ -4673,6 +4758,7 @@ mod tests {
                 tags: Some(vec!["后端".into()]),
             },
             AgentBatchOp {
+                workspace: Default::default(),
                 links: Default::default(),
                 action: "complete".into(),
                 id: Some(t.id),
@@ -4696,4 +4782,325 @@ mod tests {
         assert!(db.get_task(t.id).unwrap().unwrap().done);
     }
 
+
+    fn workspace_ops(key: &str) -> Vec<AgentBatchOp> {
+        let data: serde_json::Value = serde_json::from_str(include_str!("../../agent/fixtures/workspace.json")).unwrap();
+        serde_json::from_value(data[key].clone()).unwrap()
+    }
+
+    fn execute_workspace(db: &Db, ops: serde_json::Value) -> Result<AgentBatchResult, String> {
+        let ops: Vec<AgentBatchOp> = serde_json::from_value(ops).unwrap();
+        db.execute_batch_ops(&ops)
+    }
+
+    #[test]
+    fn guarded_batch_checks_neighbors_and_replays_before_checking_stale_versions() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch_ops(&workspace_ops("setup")).unwrap();
+        let ops = workspace_ops("guarded");
+        let first = db.preview_batch_ops(&ops).unwrap().preconditions;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../agent/fixtures/workspace.json")).unwrap();
+        assert_eq!(batch_guard::fingerprint(&ops), fixture["fingerprint"]);
+        let key = Some("workspace.execute-1");
+        let commit = |expected: &Preconditions| db.commit_batch(&ops, Some(expected), key);
+        execute_workspace(&db, json!([{"action":"update","id":2,"due_at":777}])).unwrap();
+        assert!(commit(&first).unwrap_err().contains("任务 #2"));
+        let second = db.preview_batch_ops(&ops).unwrap().preconditions;
+        execute_workspace(&db, json!([{"action":"create","title":"新增子项","parent_id":5}])).unwrap();
+        assert!(commit(&second).unwrap_err().contains("任务 #6"));
+        let current = db.preview_batch_ops(&ops).unwrap().preconditions;
+        let mut changed = ops.clone();
+        changed[0].links.parent_id = None;
+        assert!(db.commit_batch(&changed, Some(&current), key).unwrap_err().contains("操作内容"));
+        assert!(db.notes(5, false, 10, 0).unwrap().is_empty());
+        assert_eq!(db.groups().unwrap().len(), 1);
+        execute_workspace(&db, json!([{"action":"update","id":4,"title":"无关编辑"}])).unwrap();
+        let committed = commit(&current).unwrap();
+        assert_eq!(committed.created_ids, [7, 8]);
+        assert_eq!(json!(commit(&current).unwrap()), json!(committed));
+        assert!(db.commit_batch(&changed, Some(&current), key).unwrap_err().contains("幂等键"));
+        assert_eq!(db.notes(5, false, 10, 0).unwrap().len(), 1);
+        assert_eq!(db.groups().unwrap().len(), 2);
+        assert_eq!(db.get_tasks().unwrap().len(), 8);
+        let backup = db.export_all().unwrap();
+        assert!(!backup.contains("workspace.execute-1"));
+        db.import_all(&backup).unwrap();
+        assert!(commit(&current).is_err(), "旧提交记录不应跨整库恢复");
+    }
+
+    #[test]
+    fn history_resolves_forward_dependencies_in_the_same_transaction() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch_ops(&workspace_ops("setup")).unwrap();
+        db.execute_batch_ops(&workspace_ops("finish")).unwrap();
+        execute_workspace(&db, json!([{"action":"update","id":1,"depends_on_ids":[3]}])).unwrap();
+        let ops: Vec<AgentBatchOp> = serde_json::from_value(json!([
+            {"action":"create_group","title":"新一轮"},
+            {"action":"create","title":"验证","ref":"s1","group_id":"@new","depends_on_ids":["@s3"],
+             "origin_id":1,"origin_updated_at":find(&db,1).updated_at},
+            {"action":"create","title":"检查","ref":"s2","parent_id":"@s1","group_id":"@new",
+             "origin_id":2,"origin_updated_at":find(&db,2).updated_at},
+            {"action":"create","title":"清单","ref":"s3","parent_id":"@s1","group_id":"@new",
+             "depends_on_ids":["@s2"],"origin_id":3,"origin_updated_at":find(&db,3).updated_at}
+        ])).unwrap();
+        let preview = db.preview_batch_ops(&ops).unwrap();
+        assert!(db.execute_batch_ops(&ops[..3]).unwrap_err().contains("@ref"));
+        let mut cycle = ops.clone();
+        cycle[2].links.depends_on_ids = Some(vec![TaskRef::Alias("@s1".into())]);
+        assert!(db.execute_batch_ops(&cycle).unwrap_err().contains("循环"));
+        let mut ordinary = ops.clone();
+        ordinary[1].workspace = Default::default();
+        assert!(db.execute_batch_ops(&ordinary).unwrap_err().contains("@ref"));
+        assert_eq!(db.get_tasks().unwrap().len(), 5);
+        assert_eq!(db.groups().unwrap().len(), 1);
+        let result = db.commit_batch(&ops, Some(&preview.preconditions), None).unwrap();
+        assert_eq!(result.created_ids, [6, 7, 8]);
+        let plan = find(&db, 6).plan.unwrap();
+        assert_eq!(plan.child_ids, [7, 8]);
+        assert_eq!(plan.depends_on_ids, [8]);
+        assert_eq!(plan.blocked_by_ids, [7, 8]);
+        assert_eq!(find(&db, 8).plan.unwrap().depends_on_ids, [7]);
+        assert_eq!(find(&db, 1).plan.unwrap().depends_on_ids, [3]);
+    }
+
+    #[test]
+    fn split_checks_reference_notes_on_the_root_and_rechecks_blank_steps() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch_ops(&workspace_ops("setup")).unwrap();
+        db.execute_batch_ops(&workspace_ops("finish")).unwrap();
+        let ops: Vec<AgentBatchOp> = serde_json::from_value(json!([{
+            "action":"create","title":"检查","parent_id":5,
+            "origin_id":2,"origin_updated_at":find(&db,2).updated_at,
+            "target_id":5,"target_updated_at":find(&db,5).updated_at
+        }])).unwrap();
+        let guard = db.preview_batch_ops(&ops).unwrap().preconditions;
+        db.save_note(1, None, Some(NoteInput { body: "补充复盘".into(), kind: None, reusable: true })).unwrap();
+        assert!(db.commit_batch(&ops, Some(&guard), None).unwrap_err().contains("复用备注 #1"));
+        let mut manual = ops;
+        manual[0].workspace.origin_id = None;
+        manual[0].workspace.origin_updated_at = None;
+        assert_eq!(db.execute_batch_ops(&manual).unwrap().created_ids, [6]);
+        assert!(db.preview_batch_ops(&manual).is_err_and(|e| e.contains("同名步骤")));
+        assert_eq!(db.get_tasks().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn reusable_comment_changes_invalidate_history_but_private_edits_do_not() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch_ops(&workspace_ops("setup")).unwrap();
+        db.execute_batch_ops(&workspace_ops("finish")).unwrap();
+        let ops: Vec<AgentBatchOp> = serde_json::from_value(json!([{
+            "action":"create","title":"复核本次","origin_id":1,"origin_updated_at":find(&db,1).updated_at
+        }])).unwrap();
+        let guard = db.preview_batch_ops(&ops).unwrap().preconditions;
+        let note = |reusable| Some(NoteInput { body: "经验".into(), kind: None, reusable });
+        db.save_note(1, None, note(true)).unwrap();
+        assert!(db.commit_batch(&ops, Some(&guard), None).unwrap_err().contains("复用备注 #1"));
+        let guard = db.preview_batch_ops(&ops).unwrap().preconditions;
+        db.save_note(1, None, note(false)).unwrap();
+        assert_eq!(db.commit_batch(&ops, Some(&guard), None).unwrap().created_ids, [6]);
+    }
+
+    #[test]
+    fn workspace_migration_preserves_legacy_done_and_description() {
+        let db = Db::open_in_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch("DROP TABLE tasks;
+                CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT, description TEXT,
+                  quadrant INTEGER,priority REAL,importance_score REAL,urgency_score REAL,
+                  done INTEGER, created_at INTEGER, completed_at INTEGER);
+                INSERT INTO tasks VALUES (9,'旧项','原文',2,80,3,2,1,100,777),
+                  (10,'验证','目标',4,20,1,1,0,100,NULL);").unwrap();
+        }
+        db.migrate().unwrap();
+        db.migrate().unwrap();
+        let old = find(&db,9);
+        assert_eq!(old.status,"done");
+        assert_eq!(old.description,"原文");
+        assert_eq!(old.completed_at,Some(777));
+        assert_eq!(find(&db,10).status,"pending");
+        execute_workspace(&db,serde_json::json!([
+            {"action":"set_status","id":10,"status":"in_progress"},
+            {"action":"update","id":10,"title":"已开始","done":false}
+        ])).unwrap();
+        db.migrate().unwrap();
+        assert_eq!(find(&db,10).status,"in_progress");
+        db.conn.lock().unwrap().execute("UPDATE tasks SET done=1,completed_at=999 WHERE id=10",[]).unwrap();
+        assert_eq!(find(&db,10).status,"done");
+    }
+
+    #[test]
+    fn workspace_comments_groups_and_history_roundtrip() {
+        use serde_json::json;
+        let db=Db::open_in_memory().unwrap();
+        let setup=workspace_ops("setup");
+        let finish=workspace_ops("finish");
+        db.preview_batch_ops(&setup).unwrap();
+        assert!(db.groups().unwrap().is_empty());
+        let result=db.execute_batch_ops(&setup).unwrap();
+        let group=&result.created_group_ids[0];
+        let archive=json!([{"action":"archive_group","group_id":group}]);
+        assert!(execute_workspace(&db,archive.clone()).is_err());
+        db.preview_batch_ops(&finish).unwrap();
+        assert_eq!(find(&db,1).note_count,0);
+        assert!(db.get_task_events(1,100).unwrap().is_empty());
+        db.execute_batch_ops(&finish).unwrap();
+        let completed=find(&db,1);
+        assert_eq!(completed.note_count,2);
+        assert_eq!(completed.group_id.as_ref(),Some(group));
+        assert_eq!(db.notes(1,true,10,0).unwrap()[0].body,"双架构验收");
+        assert_eq!(db.reference_notes(10,0).unwrap().len(),1);
+        assert_eq!(db.get_pending_tasks().unwrap().len(),1);
+        assert_eq!(db.get_stats().unwrap().total,4);
+        assert_eq!(db.get_stats().unwrap().done,3);
+        assert_eq!(db.get_ball_summary().unwrap().total_pending,1);
+        execute_workspace(&db,archive).unwrap();
+        assert!(find(&db,1).group_archived_at.is_some());
+        assert!(db.toggle_done(1).is_err());
+        let reuse=json!([
+            {"action":"create","title":"下一轮验收","origin_id":1,"origin_updated_at":completed.updated_at,
+             "target_id":5,"target_updated_at":find(&db,5).updated_at,"parent_id":5}
+        ]);
+        let added=execute_workspace(&db,reuse.clone()).unwrap().created_ids[0];
+        assert_eq!(find(&db,added).origin_id,Some(1));
+        assert_eq!(find(&db,added).note_count,0);
+        assert_eq!(find(&db,5).plan.unwrap().blocked_by_ids,vec![added]);
+        assert!(execute_workspace(&db,reuse).is_err());
+        let backup = db.export_all().unwrap();
+        let dest=Db::open_in_memory().unwrap();
+        dest.import_all(&backup).unwrap();
+        assert_eq!(dest.notes(1,false,10,0).unwrap().len(),2);
+        assert_eq!(dest.groups().unwrap()[0].name,"桌面发布 · 上轮");
+        assert_eq!(find(&dest,1).completed_at,completed.completed_at);
+        assert_eq!(find(&dest,4).status,"canceled");
+        assert_eq!(find(&dest,added).origin_id,Some(1));
+        let mut file=None;
+        webdav_round(&db,&mut file);
+        let other=Db::open_in_memory().unwrap();
+        webdav_round(&other,&mut file);
+        let synced=other.get_tasks().unwrap();
+        let copy=synced.iter().find(|t|t.title==completed.title).unwrap();
+        assert_eq!(copy.note_count,2);
+        assert_eq!(copy.group_id.as_ref(),Some(group));
+        assert_eq!(synced.iter().find(|t|t.title=="下一轮验收").unwrap().origin_id,Some(copy.id));
+        other.restore_webdav(file.as_deref().unwrap()).unwrap();
+        assert_eq!(other.sync_workspace(0).unwrap().comments.len(),2);
+    }
+
+    #[test]
+    fn workspace_delta_updates_only_members_notes_and_copies_of_changed_sources() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        let read = |prev: &TaskDelta| {
+            db.get_tasks_delta(Some(prev.generation), Some(prev.watermark)).unwrap()
+        };
+        let group = db.execute_batch_ops(&workspace_ops("setup")).unwrap().created_group_ids.remove(0);
+        db.execute_batch_ops(&workspace_ops("finish")).unwrap();
+        let cursor = db.get_tasks_delta(None, None).unwrap();
+        db.save_note(3, None, Some(NoteInput { body: "进展".into(), kind: None, reusable: false })).unwrap();
+        let notes = read(&cursor);
+        assert!(!notes.full);
+        assert_eq!(notes.tasks.len(), 1);
+        assert_eq!(notes.tasks[0].id, 3);
+        assert_eq!(notes.tasks[0].note_count, 1);
+        assert_eq!(notes.tasks[0].plan.as_ref().unwrap().depends_on_ids, [2]);
+        execute_workspace(&db, json!([{"action":"archive_group","group_id":group}])).unwrap();
+        let archived = read(&notes);
+        assert!(!archived.full);
+        assert_eq!(archived.tasks.len(), 4);
+        assert!(archived.tasks.iter().all(|t| t.group_archived_at.is_some()));
+        execute_workspace(&db, json!([{"action":"complete","id":5}])).unwrap();
+        execute_workspace(&db, json!([{"action":"create","title":"复用单项","origin_id":5,
+            "origin_updated_at":find(&db,5).updated_at}])).unwrap();
+        let ready = read(&archived);
+        assert_eq!(find(&db, 6).origin_id, Some(5));
+        db.delete_task(5).unwrap();
+        let deleted = read(&ready);
+        assert!(!deleted.full);
+        assert_eq!(deleted.removed, [5]);
+        assert_eq!(deleted.tasks.len(), 1);
+        assert!(deleted.tasks[0].has_origin);
+        assert_eq!(deleted.tasks[0].origin_id, None);
+        db.restore_tasks(&[5]).unwrap();
+        let restored = read(&deleted);
+        assert!(!restored.full);
+        assert_eq!(restored.tasks.len(), 2);
+        assert_eq!(restored.tasks.iter().find(|t| t.id == 6).unwrap().origin_id, Some(5));
+        assert!(read(&restored).tasks.is_empty());
+    }
+
+    #[test]
+    fn comments_merge_per_uid_and_stale_edits_fail_without_touching_tasks() {
+        let a=Db::open_in_memory().unwrap();
+        let b=Db::open_in_memory().unwrap();
+        let item=a.create_task(&input("进展",2,88.0)).unwrap();
+        b.merge_remote(&a.sync_snapshot().unwrap(),SYNC_SCHEMA).unwrap();
+        let note=|body:&str|Some(NoteInput{body:body.to_string(),kind:None,reusable:false});
+        let cursor=a.get_tasks_delta(None,None).unwrap();
+        a.save_note(item.id,None,note("本机")).unwrap();
+        let delta=a.get_tasks_delta(Some(cursor.generation),Some(cursor.watermark)).unwrap();
+        assert_eq!(delta.tasks[0].note_count,1);
+        b.save_note(item.id,None,note("另一台设备")).unwrap();
+        a.merge_workspace(&[],SYNC_SCHEMA,&b.sync_workspace(0).unwrap()).unwrap();
+        let a_data=a.sync_workspace(0).unwrap();
+        assert_eq!(b.merge_workspace(&[],SYNC_SCHEMA,&a_data).unwrap(),1);
+        assert_eq!(b.merge_workspace(&[],SYNC_SCHEMA,&a_data).unwrap(),0);
+        assert_eq!(find(&a,item.id).note_count,2);
+        assert_eq!(find(&a,item.id).updated_at,item.updated_at);
+        let old=a.notes(item.id,false,10,0).unwrap().remove(0);
+        let version=Some((old.uid.clone(),old.updated_at,old.updated_by.clone()));
+        a.save_note(item.id,version.clone(),note("新版本")).unwrap();
+        assert!(a.save_note(item.id,version,note("不能覆盖")).is_err());
+        let changed=a.notes(item.id,false,10,0).unwrap().remove(0);
+        assert_eq!(changed.body,"新版本");
+        let since=a.sync_watermark().unwrap();
+        a.save_note(item.id,Some((changed.uid,changed.updated_at,changed.updated_by)),None).unwrap();
+        let diff=a.sync_workspace(since).unwrap();
+        assert_eq!(diff.comments.len(),1);
+        assert!(diff.comments[0].deleted_at.is_some());
+        b.merge_workspace(&[],SYNC_SCHEMA,&diff).unwrap();
+        a.merge_workspace(&[],SYNC_SCHEMA,&a_data).unwrap();
+        assert_eq!(find(&a,item.id).note_count,1);
+        assert_eq!(find(&b,item.id).note_count,1);
+        assert!(a.notes(item.id,true,10,0).unwrap().is_empty());
+        assert!(a.save_note(item.id,None,note("   ")).is_err());
+    }
+
+    #[test]
+    fn stages_keep_dependency_blocking_separate_and_only_done_spawns() {
+        use serde_json::json;
+        let db=Db::open_in_memory().unwrap();
+        execute_workspace(&db,json!([
+            {"action":"create","title":"前置","ref":"dep"},
+            {"action":"create","title":"等待回复","status":"waiting","ref":"parent","depends_on_ids":["@dep"],"recurrence":"daily","due_at":1000},
+            {"action":"create","title":"子任务","parent_id":"@parent"},
+            {"action":"set_status","id":3,"status":"canceled"},
+            {"action":"set_status","id":1,"status":"canceled"}
+        ])).unwrap();
+        let plan=find(&db,2).plan.unwrap();
+        assert_eq!(plan.blocked_by_ids,vec![1]);
+        assert_eq!(plan.canceled_dependency_ids,vec![1]);
+        db.set_done(1,true).unwrap();
+        let wait=find(&db,2);
+        assert!(wait.plan.as_ref().unwrap().blocked_by_ids.is_empty());
+        assert_eq!(wait.status,"waiting");
+        assert!(!wait.actionable());
+        let first=execute_workspace(&db,json!([
+            {"action":"set_status","id":2,"status":"in_review"},
+            {"action":"set_status","id":2,"status":"done"},
+            {"action":"set_status","id":2,"status":"done"}
+        ])).unwrap();
+        assert_eq!(first.spawned_tasks.len(),1);
+        assert_eq!(first.spawned_tasks[0].status,"pending");
+        assert_eq!(db.get_task_events(2,20).unwrap().len(),2);
+        db.toggle_done(2).unwrap();
+        assert_eq!(find(&db,2).status,"pending");
+        assert!(find(&db,2).actionable());
+        assert!(execute_workspace(&db,json!([{"action":"update","id":2,"status":"waiting","done":true}])).is_err());
+    }
 }

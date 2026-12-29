@@ -3,13 +3,15 @@ import type { Task, TaskPlan } from "./types";
 
 // Compile-time coverage: adding a Task field requires including it in reconciliation.
 export const TASK_FIELDS = Object.keys({
+  status: true, note_count: true, group_id: true, archived_at: true, group_archived_at: true,
+  updated_at: true, has_origin: true, origin_id: true,
   id: true, title: true, description: true, quadrant: true, priority: true,
   importance_score: true, urgency_score: true, done: true, created_at: true,
   completed_at: true, due_at: true, recurrence: true, plan: true,
 } satisfies Record<keyof Task, true>) as (keyof Task)[];
 
 const PLAN_FIELDS = Object.keys({
-  parent_id: true,
+  parent_id: true, canceled_dependency_ids: true,
   child_ids: true, depends_on_ids: true, dependent_ids: true, related_ids: true, blocked_by_ids: true,
 } satisfies Record<keyof TaskPlan, true>) as (keyof TaskPlan)[];
 

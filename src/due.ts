@@ -28,7 +28,7 @@ export function dueLabel(dueAt: number, now: number): string {
  * deadline is near (or passed) belongs in the urgent row. Returns the suggested quadrant.
  */
 export function urgentTarget(task: Task, now: number): Quadrant | null {
-  if (task.done || task.due_at == null || dueState(task.due_at, now) === "later") return null;
+  if (task.done || task.status === "canceled" || task.due_at == null || dueState(task.due_at, now) === "later") return null;
   if (task.quadrant === 2) return 1;
   if (task.quadrant === 4) return 3;
   return null;

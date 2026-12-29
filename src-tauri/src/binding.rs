@@ -18,6 +18,13 @@ mod desktop {
         ("paths.mjs", include_str!("../../agent/paths.mjs")),
         ("db.mjs", include_str!("../../agent/db.mjs")),
         ("planning.mjs", include_str!("../../agent/planning.mjs")),
+        ("reusable-notes.sql", include_str!("../../agent/reusable-notes.sql")),
+        ("workspace.sql", include_str!("../../agent/workspace.sql")),
+        ("batch-guard.mjs", include_str!("../../agent/batch-guard.mjs")),
+        ("batch-versions.sql", include_str!("../../agent/batch-versions.sql")),
+        ("task-columns.sql", include_str!("../../agent/task-columns.sql")),
+        ("history.mjs", include_str!("../../agent/history.mjs")),
+        ("workspace.mjs", include_str!("../../agent/workspace.mjs")),
         ("task-edges.sql", include_str!("../../agent/task-edges.sql")),
         ("ai.mjs", include_str!("../../agent/ai.mjs")),
         ("updater.mjs", include_str!("../../agent/updater.mjs")),
@@ -46,7 +53,7 @@ mod desktop {
         let agent_dir = data_dir.join("agent");
         let marker_path = agent_dir.join(BUNDLE_MARKER);
         // The bundled protocol can change between builds of the same app version.
-        let version = concat!(env!("CARGO_PKG_VERSION"), "-agent-3");
+        let version = concat!(env!("CARGO_PKG_VERSION"), "-agent-5");
 
         let mcp_path = agent_dir.join("mcp-server.mjs");
         let skill_path = agent_dir.join("skill").join("SKILL.md");

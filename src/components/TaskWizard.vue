@@ -34,6 +34,8 @@ import {
   type WizardField,
 } from "../wizard";
 
+import type { TaskGroup } from "../taskWorkspace";
+const props = defineProps<{ group?: TaskGroup }>();
 const emit = defineEmits<{ close: []; "open-settings": [] }>();
 const { settings } = useTasks();
 const { createTask, recordQuadrantCorrection } = useTaskMutations();
@@ -248,6 +250,7 @@ async function save() {
   const ai = result.value;
   try {
     await createTask({
+      group_id: props.group?.uid,
       ...links.value,
       title: form.title,
       description: form.note,
@@ -301,7 +304,7 @@ function submit() {
           </div>
           <div>
             <h3>新建任务</h3>
-            <span class="head-sub">AI 对话式创建</span>
+            <span class="head-sub" style="overflow-wrap:anywhere">{{ group ? '添加到「' + group.name + '」' : 'AI 对话式创建' }}</span>
           </div>
         </div>
         <button class="close-btn" aria-label="关闭" @click="emit('close')">

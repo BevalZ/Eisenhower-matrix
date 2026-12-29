@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import BatchPreview from "./BatchPreview.vue";
 import {
   filterPopupTasks,
   formatTasksForAgent,
@@ -9,6 +10,7 @@ import {
   resolvePopupTransport,
   type AgentPopupTransport,
 } from "../agentBridge";
+import { confirmCompletion, statusNames } from "../taskWorkspace";
 import { dueLabel, dueState } from "../due";
 import { recurrenceLabel } from "../recurrence";
 import { createRefreshQueue } from "../refreshQueue";
@@ -18,6 +20,7 @@ import {
   type AgentPopupMode,
   type AgentPopupPayload,
   type AgentProposal,
+  type PreviewResult,
   type Quadrant,
   type Task,
 } from "../types";
@@ -57,6 +60,11 @@ const QUADRANTS: Quadrant[] = [1, 2, 3, 4];
 
 const ACTION_LABELS: Record<AgentProposal["action"], string> = {
   create: "新增",
+  set_status: "改状态",
+  add_note: "添加备注",
+  create_group: "创建任务组",
+  archive_group: "归档或恢复组",
+  move_to_group: "移组",
   update: "更新",
   move: "移动",
   complete: "完成",
@@ -64,7 +72,7 @@ const ACTION_LABELS: Record<AgentProposal["action"], string> = {
 };
 
 const focus = computed(() => payload.value.mode === "focus");
-const sortedTasks = computed(() => orderPopupTasks(tasks.value, payload.value));
+const sortedTasks = computed(() => orderPopupTasks(tasks.value.filter(t => t.status !== "canceled"), payload.value));
 
 const filteredTasks = computed(() =>
   filterPopupTasks(sortedTasks.value, {
@@ -101,7 +109,15 @@ const acceptedProposals = computed(() => proposals.value.filter((p) => p.accepte
 const missingRef = computed(() => missingProposalRef(acceptedProposals.value));
 const taskIndex = computed(() => new Map(tasks.value.map((t) => [t.id, t])));
 const selectedChanges = computed(() => acceptedProposals.value.map(({ accepted: _keep, ...rest }) => rest));
+const preview = ref<PreviewResult>();
+const truncated = computed(() => !!preview.value && preview.value.affected_count > preview.value.changes.length);
+let commitKey = "";
+watch(selectedChanges, () => {
+  preview.value = undefined;
+  commitKey = "";
+}, { deep: true, flush: "sync" });
 function proposedTarget(id: number | string) {
+  if (id === "@new" && proposals.value.some(p=>p.action==="create_group")) return "本次新建的任务组";
   const title = typeof id === "number" ? taskIndex.value.get(id)?.title
     : proposals.value.find((p) => p.ref && "@" + p.ref === id)?.title;
   const label = typeof id === "number" ? "#" + id : id;
@@ -168,11 +184,12 @@ async function refreshTasks() {
 }
 
 async function toggleDone(task: Task) {
+  if (!task.done && !confirmCompletion(task)) return;
   const prev = task.done;
   task.done = !prev;
   try {
     await transport.toggleTaskDone(task.id);
-    if (task.plan) await refreshTasks();
+    await refreshTasks();
   } catch (err) {
     task.done = prev;
     errorMsg.value = `切换失败：${err instanceof Error ? err.message : String(err)}`;
@@ -241,11 +258,20 @@ async function sendToAgent(action: "submitted" | "cancelled" | "message") {
   errorMsg.value = "";
   try {
     const isReviewSubmit = action === "submitted" && activeTab.value === "review" && proposals.value.length > 0;
-    if (isReviewSubmit && missingRef.value) return;
+    if (isReviewSubmit && (missingRef.value || truncated.value)) return;
     const accepted = isReviewSubmit ? selectedChanges.value : [];
     const rejectedCount = isReviewSubmit ? proposals.value.length - accepted.length : 0;
+    if (accepted.length && !preview.value) {
+      const result = await transport.previewPopup(accepted);
+      if (accepted !== selectedChanges.value) return;
+      if (!result.preconditions) throw new Error("请升级并重启 Bridge 后再审核");
+      commitKey ||= crypto.randomUUID();
+      preview.value = result;
+      return;
+    }
 
     const submission = await transport.submitPopup({
+      ...(accepted.length ? { preconditions: preview.value?.preconditions, idempotency_key: commitKey } : {}),
       session_id: payload.value.session_id,
       action,
       note: agentNote.value.trim(),
@@ -256,7 +282,8 @@ async function sendToAgent(action: "submitted" | "cancelled" | "message") {
     });
 
     if (submission.session_id !== payload.value.session_id) return;
-    if (submission.applied_tasks.length > 0 || (action !== "message" && !submission.errors.length)) {
+    const count = submission.applied_count ?? submission.applied_tasks.length;
+    if (count > 0 || (action !== "message" && !submission.errors.length)) {
       if (accepted.length) await refreshTasks();
       proposals.value = [];
       if (activeTab.value === "review") activeTab.value = "board";
@@ -265,11 +292,12 @@ async function sendToAgent(action: "submitted" | "cancelled" | "message") {
     agentNote.value = "";
 
     if (submission.errors.length > 0) {
+      preview.value = undefined;
       errorMsg.value = `执行失败：${submission.errors.join("；")}`;
     } else if (action === "cancelled") {
       flashStatus("已取消并通知 Agent");
-    } else if (submission.applied_tasks.length > 0) {
-      flashStatus(`已应用 ${submission.applied_tasks.length} 项变更并回复 Agent`);
+    } else if (count > 0) {
+      flashStatus(`已应用 ${count} 项变更并回复 Agent`);
     } else {
       flashStatus(
         submission.selected_tasks.length > 0
@@ -278,7 +306,7 @@ async function sendToAgent(action: "submitted" | "cancelled" | "message") {
       );
     }
   } catch (err) {
-    errorMsg.value = `回传失败：${err instanceof Error ? err.message : String(err)}`;
+    errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
     submitting.value = false;
   }
@@ -523,7 +551,7 @@ onUnmounted(() => {
     <!-- Main scrollable body -->
     <main class="popup-body">
       <!-- Review mode: Agent proposals -->
-      <div v-if="activeTab === 'review'" class="review-panel">
+      <fieldset v-if="activeTab === 'review'" class="review-panel" :disabled="submitting">
         <div class="review-toolbar">
           <span class="hint">勾选提案，可调整标题、象限和优先级</span>
           <div class="inline-actions">
@@ -550,7 +578,7 @@ onUnmounted(() => {
               <span v-if="item.task_id">#{{ item.task_id }}</span>
               <span v-if="item.ref" class="ref-label">@{{ item.ref }}</span>
             </label>
-            <div class="q-picker">
+            <div v-if="['create','update','move'].includes(item.action)" class="q-picker">
               <button
                 v-for="q in QUADRANTS"
                 :key="q"
@@ -564,13 +592,22 @@ onUnmounted(() => {
             </div>
           </div>
           <input
+            v-if="['create','update','move','create_group','complete','delete'].includes(item.action)"
             v-model="item.title"
             type="text"
             class="proposal-title-input"
             :disabled="!item.accepted || item.action === 'delete'"
             :placeholder="taskIndex.get(item.task_id ?? 0)?.title || '任务标题'"
           />
-          <div v-if="item.action !== 'delete'" class="proposal-meta">
+          <p v-if="item.task_id && !item.title" class="proposal-links">{{ taskIndex.get(item.task_id)?.title }}</p>
+          <p v-if="item.note" class="proposal-desc">{{ item.note.body }}{{ item.note.reusable ? ' · 供复用参考' : '' }}</p>
+          <p v-if="item.status" class="proposal-links">状态 · {{ statusNames[item.status] }}</p>
+          <p v-if="item.origin_id" class="proposal-links">历史来源 #{{ item.origin_id }}</p>
+          <p v-if="item.group_id !== undefined" class="proposal-links">
+            任务组 · {{ item.group_id === '@new' ? '本次新建' : item.group_id ?? '移出' }}
+          </p>
+          <p v-if="item.archived != null || item.action==='archive_group'" class="proposal-links">{{ item.archived !== false ? '归档' : '恢复归档' }}</p>
+          <div v-if="['create','update','move'].includes(item.action)" class="proposal-meta">
             <label>优先级
               <input class="proposal-priority" type="number" min="0" max="100" step="any"
                 :value="item.priority" :disabled="!item.accepted"
@@ -584,7 +621,8 @@ onUnmounted(() => {
           <p v-if="item.description" class="proposal-desc">{{ item.description }}</p>
           <p v-if="item.reason" class="task-note"><strong>Agent</strong> {{ item.reason }}</p>
         </article>
-      </div>
+        <BatchPreview v-if="preview" :preview="preview" />
+      </fieldset>
 
       <!-- Board & Pick modes -->
       <template v-else>
@@ -758,7 +796,7 @@ onUnmounted(() => {
         class="note-input"
         :placeholder="
           activeTab === 'review'
-            ? '给 Agent 的补充说明（可选，Ctrl+Enter 确认）'
+            ? '给 Agent 的补充说明（可选）'
             : '输入给 Agent 的指令或反馈（Ctrl+Enter 发送）'
         "
         @keydown="onNoteKeydown"
@@ -787,10 +825,10 @@ onUnmounted(() => {
             v-if="activeTab === 'review' && proposals.length > 0"
             type="button"
             class="btn btn-primary btn-sm"
-            :disabled="submitting || !!missingRef"
+            :disabled="submitting || !!missingRef || truncated"
             @click="sendToAgent('submitted')"
           >
-            确认应用 ({{ acceptedProposals.length }}) 并回复
+            {{ !acceptedProposals.length ? '全部跳过并回复' : preview ? '确认应用 (' + acceptedProposals.length + ') 并回复' : '预演变更 (' + acceptedProposals.length + ')' }}
           </button>
           <button
             v-else
@@ -808,6 +846,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+fieldset.review-panel { border: 0; min-width: 0; padding: 0; margin: 0; }
 .popup-shell {
   height: 100%;
   display: flex;

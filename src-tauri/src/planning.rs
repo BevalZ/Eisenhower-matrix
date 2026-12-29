@@ -245,6 +245,9 @@ fn graph(
                 task.depends_on_ids.push(to);
                 if waiting {
                     task.blocked_by_ids.push(to);
+                    if row.get::<_,bool>(5).map_err(|e|e.to_string())? {
+                        task.canceled_dependency_ids.push(to);
+                    }
                 }
                 nodes.entry(to).or_default().plan.dependent_ids.push(from);
             }
@@ -261,6 +264,7 @@ fn graph(
         unique(&mut plan.dependent_ids);
         unique(&mut plan.related_ids);
         unique(&mut plan.blocked_by_ids);
+        unique(&mut plan.canceled_dependency_ids);
     }
     if !validate {
         return Ok(nodes);
@@ -402,6 +406,7 @@ pub fn blocked(task: &Task) -> bool {
 
 #[derive(serde::Serialize)]
 pub struct Preview {
+    pub preconditions: crate::batch_guard::Preconditions,
     preview: bool,
     provisional_ids: Vec<i64>,
     affected_count: usize,
@@ -418,6 +423,12 @@ struct Change {
 
 #[derive(serde::Serialize)]
 struct PreviewState {
+    status: String,
+    actionable: bool,
+    note_count: i64,
+    group_id: Option<String>,
+    archived: bool,
+    origin_id: Option<i64>,
     state: &'static str,
     quadrant: i64,
     priority: f64,
@@ -428,7 +439,13 @@ struct PreviewState {
 impl From<&Task> for PreviewState {
     fn from(t: &Task) -> Self {
         Self {
-            state: if t.done {
+            status: t.status.clone(),
+            actionable: t.actionable(),
+            note_count: t.note_count,
+            group_id: t.group_id.clone(),
+            archived: t.archived_at.is_some() || t.group_archived_at.is_some(),
+            origin_id:t.origin_id,
+            state: if t.status=="canceled" { "canceled" } else if t.done {
                 "done"
             } else if blocked(t) {
                 "blocked"
@@ -447,6 +464,7 @@ pub fn preview_changes(
     before: Vec<Task>,
     after: Vec<Task>,
     result: crate::models::AgentBatchResult,
+    preconditions: crate::batch_guard::Preconditions,
 ) -> Preview {
     let previous: HashMap<_, _> = before.into_iter().map(|t| (t.id, t)).collect();
     let projected: HashMap<_, _> = after.into_iter().map(|t| (t.id, t)).collect();
@@ -467,7 +485,7 @@ pub fn preview_changes(
         .filter(|id| {
             touched.contains(id)
                 || match (previous.get(id), projected.get(id)) {
-                    (Some(a), Some(b)) => a.plan != b.plan,
+                    (Some(a), Some(b)) => a.plan != b.plan || a.group_archived_at != b.group_archived_at,
                     _ => true,
                 }
         })
@@ -489,6 +507,7 @@ pub fn preview_changes(
         })
         .collect();
     Preview {
+        preconditions,
         preview: true,
         provisional_ids: result
             .created_ids

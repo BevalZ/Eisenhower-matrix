@@ -14,8 +14,17 @@ const emit = defineEmits<{
   close: [];
 }>();
 
-const { tasks } = useTasks();
-const filter = reactive(emptyBoardFilter());
+import { onBoard, statusNames, type TaskGroup } from "../taskWorkspace";
+import { useGroupOptions } from "../composables/useWorkspace";
+const { tasks: allTasks } = useTasks();
+const tasks = computed(() => allTasks.value.filter(onBoard));
+const group = defineModel<TaskGroup>("group");
+const groups = useGroupOptions();
+const filter = reactive({ ...emptyBoardFilter(), group: group.value?.uid ?? "" });
+watch(groups, rows => {
+  if (filter.group && filter.group !== "none" && !rows.some(g => g.uid === filter.group)) filter.group = "";
+});
+watch(() => filter.group, uid => { group.value = groups.value.find(g => g.uid === uid); });
 const inputEl = ref<HTMLInputElement>();
 
 const active = computed(() => isBoardFilterActive(filter));
@@ -60,7 +69,7 @@ function closeBar() {
   emit("close");
 }
 
-onMounted(() => focusInput());
+onMounted(() => { if (!filter.group) focusInput(); });
 onUnmounted(() => emit("change", null));
 
 defineExpose({ focusInput });
@@ -105,11 +114,22 @@ defineExpose({ focusInput });
         :aria-pressed="filter.dueTodayOrOverdue"
         @click="filter.dueTodayOrOverdue = !filter.dueTodayOrOverdue"
       >今日或逾期</button>
-      <select v-if="tasks.some(t => t.plan) || filter.readiness !== 'all'" v-model="filter.readiness"
-        aria-label="执行状态" class="chip" :class="{ active: filter.readiness !== 'all' }">
-        <option value="all">全部状态</option>
+      <select v-model="filter.status" class="chip" aria-label="执行状态" :class="{ active: filter.status }">
+        <option value="">全部状态</option>
+        <template v-for="(label,key) in statusNames" :key="key">
+          <option v-if="key !== 'canceled'" :value="key">{{ label }}</option>
+        </template>
+      </select>
+      <select v-if="groups.length" v-model="filter.group" class="chip" aria-label="筛选任务组" :class="{ active: filter.group }">
+        <option value="">全部任务组</option><option value="none">未分组</option>
+        <option v-for="g in groups" :key="g.uid" :value="g.uid">{{ g.name }}</option>
+      </select>
+      <select v-model="filter.readiness"
+        aria-label="推进条件" class="chip" :class="{ active: filter.readiness !== 'all' }">
+        <option value="all">推进条件</option>
+        <option value="actionable">可推进</option>
         <option value="ready">无等待项</option>
-        <option value="blocked">等待中</option>
+        <option value="blocked">有阻塞</option>
       </select>
       <span class="sep" aria-hidden="true"></span>
       <button
@@ -216,7 +236,7 @@ defineExpose({ focusInput });
   color: var(--text-secondary);
   transition: all var(--dur-fast) var(--ease);
 }
-select.chip { width: auto; }
+select.chip { width: auto; max-width: 155px; }
 .chip:hover {
   border-color: var(--primary);
   color: var(--primary);
@@ -259,5 +279,11 @@ select.chip { width: auto; }
 .close-btn:hover {
   background: var(--surface-2);
   color: var(--text);
+}
+@media (max-width: 720px) {
+  .filter-bar { padding: 6px 8px; gap: 5px; max-height: 36dvh; overflow-y: auto; }
+  .chips { gap: 4px; }
+  .chip { padding: 4px 7px; }
+  .bar-right { gap: 5px; flex-wrap: wrap; }
 }
 </style>

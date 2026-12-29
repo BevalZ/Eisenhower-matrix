@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>任务组与历史复用 · 四象限交互原型</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--bg:#f4f6fa;--ink:#20283b;--sub:#5b687f;--line:#e1e6ef;--blue:#3457d5;--soft:#edf2ff;--green:#087758;--amber:#975a11;--shadow:0 2px 5px #21365a06}
+body{margin:0;color:var(--ink);background:var(--bg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif}
+button,input,select,textarea{font:inherit;color:inherit}button,select,input[type=checkbox]{cursor:pointer}button{background:none;border:0;padding:0;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;gap:6px;font-weight:500}
+input:not([type=checkbox]),select,textarea{background:white;border:1px solid #d6ddea;border-radius:8px;padding:8px 10px;min-width:0;max-width:100%}
+textarea{resize:vertical;width:100%;display:block}input[type=checkbox]{width:17px;height:17px;accent-color:var(--blue);flex-shrink:0}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid #9bb1ff;outline-offset:2px}
+button:not(:disabled):hover{filter:brightness(.95);color:var(--blue)}button:disabled{opacity:.46;cursor:not-allowed}
+.btn{border:1px solid #d8dfeb;background:white;padding:8px 13px;min-height:38px;line-height:1.4;box-shadow:var(--shadow);white-space:nowrap}
+.btn.primary,.btn.primary:hover{background:var(--blue);color:white;border-color:var(--blue)}.txt{max-width:100%;overflow-wrap:anywhere;text-align:left;color:var(--blue);padding:4px 0}
+.danger,.danger:hover{color:#b13142!important}.sm,small{font-size:12px;color:var(--sub)}.ico{width:17px;height:17px;flex:none;vertical-align:middle}
+h1,h2,h3,p{margin:0;overflow-wrap:anywhere}h1{font-size:24px;letter-spacing:-.6px;line-height:1.45}h2{font-size:18px;line-height:1.5}h3{font-size:14px}
+.row{display:flex;align-items:center;gap:10px}.between{justify-content:space-between}.wrap{flex-wrap:wrap}.grow{flex:1;min-width:0}.quiet{color:var(--sub)}
+header{background:#fff;border-bottom:1px solid var(--line)}.header-in,.layout{max-width:1520px;margin:auto;padding:0 3.2%}.header-in{min-height:66px}
+.brand{gap:11px;font-size:17px;font-weight:700}.logo{display:grid;grid-template-columns:repeat(2,11px);gap:3px;transform:rotate(-5deg)}.logo i{height:11px;border-radius:3px;background:var(--blue)}.logo i:nth-child(2){background:#e77065}.logo i:nth-child(3){background:#9cabc2}.logo i:nth-child(4){background:#f5b75f}
+.demo{padding:2px 9px;border-radius:6px;color:#465981;background:#f0f3fa;font-weight:500;font-size:12px}
+.layout{display:grid;grid-template-columns:198px minmax(0,1fr);gap:30px;align-items:start;padding-top:26px;padding-bottom:44px}
+.sidebar{padding:3px 0}.side-title{padding:14px 9px 7px;font-weight:600;letter-spacing:.6px;font-size:12px;color:var(--sub)}
+.nav{padding:10px 11px;display:flex;justify-content:flex-start;width:100%;text-align:left;gap:10px;font-size:13px;line-height:1.6;margin-bottom:3px}
+.nav span{flex:1;overflow-wrap:anywhere}.nav b{font-size:11px;font-weight:500;color:var(--sub)}.nav:hover{background:#fff}.nav.active{color:#2748ba;background:#e4ebff;font-weight:650}
+.nav .dot{width:9px;height:9px;border-radius:3px;background:var(--tint,#91a0b7);flex:none;margin:0 4px}.sidenote{background:#e9eef9;border-radius:11px;padding:15px;font-size:12px;color:#506180;line-height:1.8;margin-top:24px}
+.sidenote strong{display:block;color:#314e93;font-size:13px;margin-bottom:4px}
+.mainHead{margin:2px 0 20px}.mainHead .actions{flex-shrink:0}.mainHead p{margin-top:5px;font-size:13px;color:var(--sub)}.mainHead .title{min-width:0;flex:1}
+.panel{border-radius:14px;border:1px solid var(--line);background:#fff;box-shadow:var(--shadow);min-width:0}
+.progress{margin:12px 0 18px;background:#fff;padding:15px 19px;gap:22px}.bar{height:7px;flex:1;min-width:60px;border-radius:8px;background:#e8edf5;overflow:hidden}.bar i{display:block;height:100%;background:#238668;border-radius:8px}.data{font-size:13px;color:var(--sub)}.data b{font-size:17px;color:var(--ink);margin-right:4px;font-variant-numeric:tabular-nums}
+.workspace{display:grid;grid-template-columns:minmax(0,1.47fr) minmax(322px,1fr);gap:17px;align-items:start}
+.toolbar{padding:14px;gap:8px;border-bottom:1px solid var(--line)}.toolbar select{font-size:12px;padding:6px 8px}
+.switch{background:#f1f4f9;border-radius:8px;padding:3px;gap:1px;display:inline-flex}.switch button{padding:5px 10px;color:var(--sub);font-size:13px}.switch button.active{background:#fff;color:var(--blue);box-shadow:0 1px 4px #182d5620}
+.tasks{padding:6px 9px}.task{position:relative;gap:10px;padding:13px 10px;border:1px solid transparent;border-radius:9px;margin:3px 0;cursor:pointer}
+.task:not(.chosen):hover{background:#f5f7fc}.task.chosen{background:#f0f4ff;border-color:#c8d5ff}.task-main{text-align:left;align-items:flex-start;flex-direction:column;gap:5px;line-height:1.5;flex:1;min-width:0;overflow-wrap:anywhere}
+.task-main>strong{font-weight:600;max-width:100%;white-space:normal}.task-main small{font-weight:400;font-size:11.5px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.task-main small span{display:inline-flex;align-items:center;gap:3px}.task-main small .ico{width:13px;height:13px}.done .task-main>strong,.canceled .task-main>strong{text-decoration:line-through;color:#778499}
+.check{height:18px;width:18px;flex:none;border-radius:50%;border:1.6px solid #a8b5c9;color:white;font-size:12px}.done .check{background:#238668;border-color:#238668}.done .check:hover{color:white!important}
+.tag{border-radius:6px;padding:3px 7px;line-height:1.5;font-size:12px;font-weight:500;white-space:nowrap;color:var(--fg,#51617b);background:var(--tbg,#eef1f6);display:inline-flex;align-items:center;gap:5px}
+.tag i{height:7px;width:7px;border-radius:50%;background:currentColor}.in_progress{--fg:#254cc7;--tbg:#e2ebff}.waiting{--fg:#8d530b;--tbg:#fff1d9}.in_review{--fg:#6e49b9;--tbg:#f1eaff}.done{--fg:#077354;--tbg:#ddf5eb}.canceled{--fg:#7d4e57;--tbg:#f6e9ed}
+.footer{border-top:1px solid var(--line);padding:12px 18px}.quadrants{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;padding:12px}
+.quadrant{border-radius:9px;background:var(--qb);min-height:135px;padding:9px}.quadrant h3{font-size:12px;color:var(--qc);margin:0 3px 8px}
+.quadrant .task{display:block;background:white;margin:7px 0;padding:10px}.quadrant .task.chosen{border-color:var(--blue)}.quadrant .task-main{font-size:13px}.quadrant .task>.tag{margin-top:8px}.quadrant .check{display:none}
+.detail{overflow:hidden}.section{padding:18px 19px}.section+.section{border-top:1px solid var(--line)}.detail h2{margin:5px 0 8px}.desc{font-size:13px;color:var(--sub);white-space:pre-wrap}
+.props{display:grid;grid-template-columns:1fr;gap:9px;margin-top:18px}.props label{display:grid;grid-template-columns:55px minmax(0,1fr);align-items:center;gap:9px;font-size:12px;color:var(--sub)}
+.props select{width:100%;font-size:13px;padding:7px;color:var(--ink)}.notice{border-radius:8px;padding:10px 12px;margin-top:11px;background:#fff5e4;color:#875509;font-size:12px;overflow-wrap:anywhere}.notice.info{background:var(--soft);color:#3954a4}
+.notice button{max-width:100%;overflow-wrap:anywhere;text-align:left;text-decoration:underline;text-underline-offset:2px}.noteForm{margin:10px 0 16px}.noteForm textarea{border:0;padding:9px 11px;background:transparent;font-size:13px}.noteForm{border:1px solid #cbd6e5;border-radius:9px}.noteForm:focus-within{border-color:var(--blue)}.noteForm .row{padding:6px 9px}.noteForm select{padding:3px 6px;font-size:12px;background:#f3f5f9;border:0}.noteForm .btn{min-height:29px;font-size:12px;padding:5px 10px}
+.note{position:relative;margin:4px 0 0;padding:0 0 14px 16px;border-left:1px solid var(--line)}.note::before{content:"";position:absolute;width:7px;height:7px;left:-4px;top:7px;border-radius:50%;background:#8fa2d1;box-shadow:0 0 0 3px white}.note:last-child{border-left-color:transparent;padding-bottom:1px}
+.note p{font-size:13px;white-space:pre-wrap;margin:4px 0}.note button{font-size:12px;color:var(--sub)}.note button.txt{color:var(--green)}.note button:focus-visible,.nav:focus-visible{outline-offset:0}
+.empty{padding:30px 18px;text-align:center;color:var(--sub);font-size:13px}.hint{color:var(--amber)}
+dialog{border:1px solid var(--line);border-radius:17px;color:var(--ink);width:min(730px,94vw);max-width:none;max-height:92dvh;padding:0;box-shadow:0 24px 80px #10234433}dialog::backdrop{background:#19264065;backdrop-filter:blur(3px)}
+.modal-head,.modal-foot{padding:16px 22px;position:sticky;z-index:1;background:white}.modal-head{top:0;border-bottom:1px solid var(--line)}.modal-foot{bottom:0;border-top:1px solid var(--line)}.modal-content{padding:18px 22px}.modal-content label.field{display:grid;gap:6px;margin:0 0 13px;font-size:13px;font-weight:500}
+.close{padding:4px 8px;font-size:22px;color:var(--sub);line-height:1}.dialogSmall{width:min(442px,94vw)}.source{padding:13px 14px;border:1px solid var(--line);border-radius:10px;margin-top:9px}.source p{font-size:12px;color:var(--sub);margin-top:4px}
+.source p.learn{color:var(--green)}.source b{overflow-wrap:anywhere}.source .btn{font-size:12px;padding:6px 11px;min-height:34px}.source h3{font-size:15px}.modal-content .sm{overflow-wrap:anywhere}.sourcetext{min-width:0}.modal-content .row.wrap input[type=search]{min-width:132px}
+.previewRow{padding:10px 0;border-bottom:1px solid var(--line);gap:9px;align-items:flex-start}.previewRow input[type=checkbox]{margin-top:10px}.previewRow input[type=text]{padding:6px 8px;font-size:13px;width:100%}.previewRow small{display:block;margin-top:4px;overflow-wrap:anywhere}.previewRow .tag{margin-top:7px}
+#toast{background:#232e48;color:white;border-radius:10px;position:fixed;bottom:25px;left:50%;transform:translateX(-50%);max-width:90vw;width:max-content;box-shadow:0 5px 20px #0e21471c;padding:10px 17px;z-index:10}
+[hidden]{display:none!important}.mobile{display:none}
+@media(min-width:1450px){.layout{grid-template-columns:212px minmax(0,1fr)}.workspace{grid-template-columns:minmax(0,1.5fr) minmax(345px,1fr)}}
+@media(max-width:1140px){.layout{grid-template-columns:169px minmax(0,1fr);gap:17px}.header-in,.layout{padding-left:2%;padding-right:2%}.workspace{gap:12px}.progress{gap:14px}.task{padding:10px 7px}.mainHead{align-items:flex-start;flex-direction:column}.task-main small{gap:5px}.sidebar .nav{padding-left:5px}}
+@media(max-width:960px){.layout{display:block;padding:14px 3% 30px}.sidebar{display:none}.mobile{display:flex}.mainHead{margin-top:15px;align-items:center;flex-direction:row}.header-in{padding:0 3%}.workspace{grid-template-columns:minmax(0,1.2fr) minmax(300px,1fr)}.header-in .sm{display:none}.mainHead h1{font-size:21px}}
+@media(max-width:740px){.workspace{display:block}.mainHead{flex-direction:column;align-items:flex-start;gap:12px}.progress{gap:10px;padding:11px 14px;font-size:12px;flex-wrap:wrap}.progress .data{font-size:12px}.progress .data b{font-size:14px}.bar{min-width:65px}.detail{margin-top:14px;scroll-margin-top:12px}.task{min-height:65px}.demo{font-size:11px}.brand{font-size:16px}.header-in{min-height:55px}.modal-head,.modal-foot,.modal-content{padding:13px 15px}.modal-foot{flex-wrap:wrap;gap:7px}.modal-foot .btn{font-size:13px}.tab-task{font-size:13px}.modal-head h2{font-size:16px}.source .row{flex-wrap:wrap}.quadrants{padding:8px;gap:6px}.quadrant{padding:6px}.quadrant .task{padding:8px}.section{padding:15px}.mobile select{width:60%}.mobile{flex-wrap:wrap}.toolbar{padding:10px}.switch button{font-size:12px}.sourcetext{min-width:150px}.modal-content .row{gap:7px}.top-message{font-size:12px}}
+@media(max-width:385px){.task>.tag{font-size:11px;padding:3px 5px}.modal-content .source .btn{padding:5px 8px}.progress .bar{order:5;flex-basis:100%}.demo{display:none}.btn{padding:8px 10px}.header-in{gap:5px}.mainHead .actions{gap:6px}.toolbar .switch button{padding:6px}.task{gap:7px}}
+</style>
+</head>
+<body>
+<header><div class="header-in row between">
+  <div class="brand row"><span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span>四象限<span class="demo">交互原型</span></div>
+  <div class="row"><span class="sm">本地示例数据 · 刷新即重置 · 未连接真实 Agent</span><button class="btn" data-act="reset">重置演示</button></div>
+</div></header>
+<main class="layout"><nav id="sidebar" class="sidebar" aria-label="任务组"></nav><div class="grow">
+  <div class="mobile row" id="mobileNav"></div>
+  <div id="overview"></div>
+  <div class="workspace">
+    <section class="panel" id="board" aria-label="任务列表"></section>
+    <section class="panel detail" id="detail" aria-label="任务详情"></section>
+  </div>
+</div></main>
+<dialog id="pop" aria-labelledby="popTitle"></dialog>
+<div id="toast" role="status" hidden></div>
+<script>
+"use strict";
+
+const $=selector=>document.querySelector(selector);
+const esc=value=>String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const paths={
+  plus:'M12 5v14M5 12h14', copy:'M8 8h12v12H8zM16 5V3H3v13h2', list:'M8 6h13M8 12h13M8 18h13M3 6h.1M3 12h.1M3 18h.1',
+  grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+  note:'M4 4h16v12H9l-5 4zM8 8h8M8 12h5', clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2',
+  split:'M12 3v6M5 14v-4h14v4M2 15h6v5H2zM16 15h6v5h-6z', lock:'M6 10h12v10H6zM8 10V7a4 4 0 0 1 8 0v3',
+  spark:'M10 3l2.5 7 6.5 2-6.5 2.5L10 21l-2.5-6.5L1 12l6.5-2L10 3zM19 2v6M16 5h6',
+  archive:'M3 4h18v4H3zM5 8v12h14V8M10 12h4', check:'M5 12l4 4L19 6'
+};
+function icon(key){return `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[key]}"/></svg>`}
+function button(act,text,id="",css="btn",disabled=false){
+  return `<button type="button" class="${css}" data-act="${act}" data-id="${id}" ${disabled?"disabled":""}>${text}</button>`
+}
+const statuses={pending:["待处理","Pending"],in_progress:["进行中","In Progress"],waiting:["等待反馈","Waiting"],in_review:["待验收","In Review"],done:["已完成","Done"],canceled:["已取消","Canceled"]};
+const quadrants={1:["重要且紧急","#ba4556","#fff1f1"],2:["重要不紧急","#3154bd","#edf2ff"],3:["紧急不重要","#ad6211","#fff5e6"],4:["不重要不紧急","#52627e","#f2f4f7"]};
+const kinds=["进展","决策","复盘"];
+const tags=key=>`<span class="tag ${key}"><i></i>${statuses[key][0]}</span>`;
+function options(entries,value){
+  return entries.map(([key,label])=>`<option value="${key}" ${String(key)===String(value)?"selected":""}>${esc(label)}</option>`).join("")
+}
+const closed=t=>["done","canceled"].includes(t.status);
+const stamp=()=>new Date().toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});
+const comment=(text,kind="进展",author="我",time="12/29 10:20",reusable=false)=>({text,kind,author,time,reusable});
+const task=(id,group,title,status,q,extra={})=>({id,group,title,status,q,desc:"",deps:[],parent:null,notes:[],steps:[],source:null,events:[],...extra});
+function demo(){
+  const groups=[
+    {id:1,name:"桌面端发版准备",purpose:"完成多平台验证，准备本轮桌面版发布。",color:"#425ed0"},
+    {id:2,name:"新用户引导",purpose:"让第一次使用的用户能轻松建立看板。",color:"#2c9c89"},
+    {id:0,name:"未分组",purpose:"暂时独立的任务。",color:"#8897af"},
+    {id:3,name:"桌面端发布 · 上一轮",purpose:"完成桌面平台验证，发布安装包并复盘。",color:"#899ab2",archived:true},
+    {id:4,name:"移动端发布 · 上一轮",purpose:"完成移动端回归和发布。",color:"#899ab2",archived:true},
+    {id:5,name:"入门指南改版",purpose:"优化新用户文档。",color:"#899ab2",archived:true}
+  ];
+  const tasks=[
+    task(212,1,"验证各平台安装包","in_progress",1,{desc:"核对 Windows、macOS、Linux 安装包的架构、版本号和校验值。",deps:[211],notes:[
+      comment("已核对 Windows 安装版和便携版。接下来验证两种 Mac 架构。","进展","我","12/29 11:20"),
+      comment("本轮只发布桌面包。移动端在独立任务组验收。","决策","我","12/29 09:14")
+    ]}),
+    task(213,1,"发布正式版本","pending",1,{desc:"确认安装包齐全后，将本轮设为最新正式版。",deps:[212,215]}),
+    task(214,1,"确认更新页插图","waiting",3,{desc:"请设计同学确认最终插图。",notes:[comment("已发送第二版，等设计同学确认。")]}),
+    task(215,1,"核对发布说明","in_review",2,{desc:"复核更新内容和升级注意事项。",notes:[comment("已整理升级路径，请核对旧版兼容说明。","进展","Agent","12/29 10:05")]}),
+    task(216,1,"整理常见问题","pending",2,{desc:"为用户准备下载和更新常见问题的答复。"}),
+    task(211,1,"冻结版本与清单","done",1,{desc:"确定本轮交付范围。",finished:"12/29"}),
+    task(231,2,"设计首次使用引导","in_progress",2,{desc:"让新用户能在首次打开时创建第一条任务。"}),
+    task(232,2,"收集首批体验反馈","pending",3,{deps:[231]}),
+    task(240,0,"整理本周工作记录","pending",4),
+    task(101,3,"完成回归测试","done",1,{finished:"12/20",desc:"覆盖桌面端主要流程。",steps:["确认本次改动范围","运行核心用例","整理回归结论"]}),
+    task(102,3,"构建桌面安装包","done",1,{finished:"12/21",deps:[101],desc:"按操作系统和 CPU 架构分别构建。",steps:["确认目标平台","触发各平台构建","汇总构建产物"]}),
+    task(103,3,"验证各平台安装包","done",1,{finished:"12/22",deps:[102],desc:"核对安装包并记录验证结果。",notes:[
+      comment("两个 Mac 安装包要分别检查应用架构，不能只看文件名。","复盘","我","12/22 16:40",true),
+      comment("第二次下载已完成。","进展","我","12/22 15:08")
+    ],stepDeps:[[],[],[],[1,2,3]],steps:["核对 Windows 安装版和便携版","核对两个 Mac 包内的应用架构","验证 Linux 两种安装包","比对所有文件的 SHA-256"]}),
+    task(104,3,"核对发布说明","done",2,{finished:"12/22",steps:["核对功能清单","注明升级路径","检查下载链接"]}),
+    task(105,3,"发布正式版本","done",1,{finished:"12/22",deps:[103,104],steps:["确认上传清单齐全","设置最新正式版","抽查公开下载链接"]}),
+    task(111,4,"构建移动端安装包","done",1,{finished:"11/28",steps:["确认版本号","执行移动端构建","核对签名信息"]}),
+    task(112,4,"验证移动端安装包","done",1,{finished:"11/29",deps:[111],steps:["安装测试包","测试冷启动和更新","验证同步及触控"]}),
+    task(113,4,"发布移动端更新","done",2,{finished:"11/30",deps:[112],steps:["准备更新说明","提交审核","抽查下载页"]}),
+    task(121,5,"设计首次使用引导","done",2,{finished:"11/05",steps:["梳理首次使用路径","设计空看板提示","验证首条任务创建"]}),
+    task(122,5,"整理常见问题","done",2,{finished:"11/06",steps:["归纳高频问题","编写解决步骤","校对入门文档"]})
+  ];
+  return {groups,tasks,group:1,selected:212,view:"list",filter:"all",nextId:301,nextGroup:6,drafts:{},editor:null}
+}
+let S=demo(),flow=null,timer;
+const get=id=>S.tasks.find(t=>t.id===Number(id));
+const group=id=>S.groups.find(g=>g.id===Number(id));
+const members=id=>S.tasks.filter(t=>t.group===id);
+const focus=()=>get(S.selected);
+const current=()=>group(S.group);
+const blockers=t=>closed(t)?[]:[...new Set([...t.deps.map(get).filter(b=>b&&b.status!=="done"),...S.tasks.filter(item=>item.parent===t.id&&!closed(item))])];
+const actionable=t=>["pending","in_progress"].includes(t.status)&&!blockers(t).length;
+const match=t=>S.filter==="all"||t.status===S.filter||(S.filter==="ready"&&actionable(t))||(S.filter==="blocked"&&blockers(t).length>0);
+function toast(message){const box=$("#toast");clearTimeout(timer);box.textContent=message;box.hidden=false;timer=setTimeout(()=>box.hidden=true,3200)}
+function choose(id,scroll=false){
+  const t=get(id); if(!t)return;
+  if(t.group!==S.group||!match(t))S.filter="all";
+  S.selected=t.id; S.group=t.group; S.editor=null; render();
+  if(scroll&&matchMedia("(max-width:740px)").matches)$("#detail").scrollIntoView({block:"start"})
+}
+function selectGroup(id){
+  S.group=Number(id);S.filter="all";S.editor=null;S.selected=members(S.group)[0]?.id??null;render();
+  if(matchMedia("(max-width:740px)").matches)window.scrollTo(0,0)
+}
+function paintSidebar(){
+  const nav=g=>button("group",`<i class="dot" style="--tint:${g.color}"></i><span>${esc(g.name)}</span><b>${members(g.id).filter(t=>g.archived||!closed(t)).length}</b>`,g.id,"nav"+(g.id===S.group?" active":""));
+  $("#sidebar").innerHTML=`<div class="side-title row between">我的任务组${button("newGroup",icon("plus")+" 新建","","txt")}</div>
+    ${S.groups.filter(g=>!g.archived).map(nav).join("")}
+    <div class="side-title row">${icon("archive")}已归档</div>${S.groups.filter(g=>g.archived).map(nav).join("")}
+    <div class="sidenote"><strong>试试历史复用</strong>选择一条待办，用历史案例把它拆成步骤。也可以从已完成的任务组开始下一轮工作。</div>`;
+  $("#mobileNav").innerHTML=`<select aria-label="切换任务组" class="grow" id="mobileGroup">${options(S.groups.map(g=>[g.id,(g.archived?"归档 · ":"")+g.name]),S.group)}</select>${button("newGroup",icon("plus")+" 建组")}<div class="sm" style="width:100%">本地示例 · 刷新重置 · 未连接真实 Agent</div>`
+}
+function paintOverview(){
+  const g=current(), rows=members(g.id), n=rows.filter(t=>t.status!=="canceled").length, done=rows.filter(t=>t.status==="done").length;
+  $("#overview").innerHTML=`<div class="mainHead row between"><div class="title"><h1>${esc(g.name)}</h1><p>${g.archived?"已归档 · 可查阅历史或复用到新组":esc(g.purpose)}</p></div>
+  <div class="row actions">${g.archived?button("restoreGroup","恢复任务组"):button("newTask",icon("plus")+" 新任务")}
+  ${button(g.archived?"copyGroup":"history",icon("spark")+(g.archived?"复用整组":"从历史复用"),g.id,"btn primary",g.archived&&!done)}</div></div>
+  <div class="panel progress row"><span class="data">${n?`<b>${done} / ${n}</b>已完成`:"暂无有效任务"}</span>
+  <div class="bar" title="已取消的任务不计入分母"><i style="width:${n?done/n*100:0}%"></i></div>
+  <span class="data"><b>${rows.filter(actionable).length}</b>可推进</span>
+  <span class="data"><b>${rows.filter(t=>blockers(t).length).length}</b>有阻塞</span>
+  <span class="data"><b>${rows.filter(t=>t.status==="canceled").length}</b>已取消</span></div>`
+}
+function taskRow(t){
+  const blocked=blockers(t).length, isCurrent=S.selected===t.id;
+  return `<div data-row="${t.id}" class="task row ${isCurrent?"chosen":""} ${t.status}">
+    ${current().archived||t.status==="canceled"?"":`<button class="check" data-act="toggle" data-id="${t.id}" aria-label="${t.status==="done"?"重新打开":"完成"} ${esc(t.title)}">${t.status==="done"?icon("check"):""}</button>`}
+    <button class="task-main" data-act="choose" data-id="${t.id}" aria-pressed="${isCurrent}"><strong>${t.parent?"↳ ":""}${esc(t.title)}</strong>
+    <small><span>#${t.id}</span><span>Q${t.q}</span>${t.notes.length?`<span>${icon("note")}${t.notes.length}</span>`:""}
+    ${blocked?`<span class="hint">${icon("lock")}阻塞 ${blocked} 项</span>`:""}${t.source?`<span>源自 #${t.source}</span>`:""}</small></button>
+    ${tags(t.status)}</div>`
+}
+function paintBoard(){
+  const rows=members(S.group).filter(match).sort((a,b)=>Number(closed(a))-Number(closed(b)));
+  if(!rows.some(t=>t.id===S.selected)){S.selected=rows[0]?.id??null;S.editor=null}
+  const filters=[["all","全部状态"],["ready","可推进"],["blocked","有阻塞"],...Object.entries(statuses).map(([k,v])=>[k,v[0]])];
+  const tabs=button("view",icon("list")+"列表","list",S.view==="list"?"active":"")+button("view",icon("grid")+"四象限","grid",S.view==="grid"?"active":"");
+  let content=`<div class="empty">当前没有匹配的任务</div>`;
+  if(rows.length)content=S.view==="list"?`<div class="tasks">${rows.map(taskRow).join("")}</div>`:
+    `<div class="quadrants">${[2,1,4,3].map(q=>`<section class="quadrant" style="--qb:${quadrants[q][2]};--qc:${quadrants[q][1]}"><h3>Q${q} · ${quadrants[q][0]}</h3>${rows.filter(t=>t.q===q).map(taskRow).join("")}</section>`).join("")}</div>`;
+  const canArchive=!current().archived&&S.group!==0&&members(S.group).length>0&&members(S.group).every(closed);
+  $("#board").innerHTML=`<div class="toolbar row between wrap"><div class="switch">${tabs}</div><select id="filter" aria-label="筛选状态">${options(filters,S.filter)}</select></div>
+    ${content}<div class="row between footer sm"><span>显示 ${rows.length} 项 · 已取消不计入进度</span>
+    ${canArchive?button("archive","归档任务组","","txt"):S.filter!=="all"?button("clearFilter","清除筛选","","txt"):""}</div>`
+}
+
+function paintDetail(){
+  const t=focus(),box=$("#detail");
+  if(!t){box.innerHTML='<div class="empty">选择一条任务查看详情</div>';return}
+  const archived=current().archived,draft=S.drafts[t.id]??{text:"",kind:"进展"}, blocked=blockers(t);
+  const kids=S.tasks.filter(k=>k.parent===t.id);
+  S.editor=draft.index??null;
+  const link=id=>button("choose",`#${id} ${esc(get(id)?.title)}`,id,"txt");
+  const log=t.notes.map((n,i)=>`<div class="note"><div class="row between wrap sm"><span>${esc(n.author)} · ${esc(n.kind)} · ${esc(n.time)}${n.edited?" · 已编辑":""}</span></div>
+    <p>${esc(n.text)}</p><div class="row wrap">${button("useNote",n.reusable?"✓ 供复用参考":"标记为可复用",i,n.reusable?"txt":"")}
+    ${n.author==="我"?button("editNote","编辑",i,"")+button("deleteNote","删除",i,""):""}</div></div>`).join("");
+  const choices=Object.entries(statuses).map(([k,v])=>[k,v.join(" · ")]);
+  box.innerHTML=`<div class="section">
+    <div class="row between"><span class="sm">任务 #${t.id} · Q${t.q}</span>
+      ${t.status==="done"?button("copyOne",icon("copy")+"复用此任务",t.id,"txt sm"):closed(t)?"":button("split",icon("split")+"用历史拆分",t.id,"txt sm")}</div>
+    <h2>${esc(t.title)}</h2><p class="desc">${esc(t.desc||"暂无描述")}</p>
+    ${archived?`<p class="sm" style="margin-top:10px">已归档 · 恢复任务组后可调整状态</p>`:
+    `<div class="props"><label>状态<select id="state">${options(choices,t.status)}</select></label>
+      <label>任务组<select id="moveGroup">${options(S.groups.filter(g=>!g.archived).map(g=>[g.id,g.name]),t.group)}</select></label></div>`}
+    ${t.status==="waiting"?'<div class="notice info">人工等待中，可在备注中写明等谁回复、何时跟进。</div>':""}
+    ${blocked.length?`<div class="notice">仍有 ${blocked.length} 项阻塞${blocked.map(b=>`<div>${link(b.id)}${b.status==="canceled"?"（已取消，需处理）":""}</div>`).join("")}</div>`:""}
+    ${t.source?`<div class="sm" style="margin-top:8px">复用来源 · ${link(t.source)}</div>`:""}
+    ${t.parent?`<div class="sm">父任务 · ${link(t.parent)}</div>`:""}
+    ${kids.length?`<details class="sm" style="margin-top:9px"><summary>子任务 · ${kids.length} 项</summary>${kids.map(k=>`<div>${link(k.id)} ${tags(k.status)}</div>`).join("")}</details>`:""}
+    ${t.events.length?`<details class="sm" style="margin-top:9px"><summary>状态记录 · ${t.events.length} 条</summary>${t.events.map(e=>`<p>${esc(e)}</p>`).join("")}</details>`:""}
+  </div>
+  <div class="section"><div class="row between"><h3>备注 <span class="quiet">${t.notes.length}</span></h3><span class="sm">仅标记的备注可供复用</span></div>
+    <form class="noteForm" id="noteForm">
+      <textarea id="noteText" aria-label="备注内容" maxlength="4000" rows="2" placeholder="记录新的进展、决定或经验…" required>${esc(draft.text)}</textarea>
+      <div class="row between"><select id="noteKind" aria-label="备注类型">${options(kinds.map(k=>[k,k]),draft.kind)}</select>
+       <div class="row">${S.editor!==null?button("cancelEdit","取消","","sm"):""}<button class="btn primary">${S.editor!==null?"保存修改":"添加备注"}</button></div></div>
+    </form>
+    ${log||'<p class="sm">还没有备注。完成后也可以在这里补充复盘。</p>'}</div>`
+}
+function render(){paintSidebar();paintOverview();paintBoard();paintDetail()}
+function updateStatus(t,status){
+  if(t.status===status)return;
+  const changes=()=>{t.events.unshift(stamp()+" · "+statuses[t.status][0]+" → "+statuses[status][0]);t.status=status;
+    t.finished=status==="done"?stamp():"";render();toast("状态已更新，任务关系已重新计算")};
+  if(status==="done"&&blockers(t).length){
+    paintDetail(); confirmAction("仍有任务未解决","记录本项已完成，不会自动完成其他任务。","仍然完成",changes)
+  }else changes()
+}
+const dialog=$("#pop");
+function modal(title,body,footer,small=false){
+  dialog.className=small?"dialogSmall":"";
+  dialog.innerHTML=`<div class="modal-head row between"><h2 id="popTitle">${esc(title)}</h2><button type="button" class="close" data-act="close" aria-label="关闭">×</button></div>
+    <div class="modal-content">${body}</div><div class="modal-foot row between">${footer}</div>`;
+  if(!dialog.open)dialog.showModal();
+  dialog.scrollTop=0
+}
+function dismiss(){dialog.close();flow=null}
+let confirmFn;
+function confirmAction(title,body,label,fn){
+  confirmFn=fn;modal(title,`<p>${esc(body)}</p>`,button("close","取消")+button("confirmAction",label,"","btn primary"),true)
+}
+function createForm(kind){
+  flow={kind};
+  const forGroup=kind==="group";
+  modal(forGroup?"新建任务组":"新建任务",`<label class="field">${forGroup?"组名":"任务标题"}<input id="newName" maxlength="100" placeholder="${forGroup?"例如，春季发布":"要完成什么？"}"></label>
+    <label class="field">${forGroup?"目标":"描述"}<textarea rows="3" id="newDesc" maxlength="2000"></textarea></label>
+    ${forGroup?"":`<label class="field">象限<select id="newQ">${options(Object.entries(quadrants).map(([id,q])=>[id,"Q"+id+" · "+q[0]]),2)}</select></label>`}<p class="sm hint" id="formError" role="alert"></p>`,
+    button("close","取消")+button("saveNew","创建","","btn primary"),true);
+  $("#newName").focus()
+}
+function saveNew(){
+  const name=$("#newName").value.trim(),desc=$("#newDesc").value.trim();
+  if(!name){$("#formError").textContent="请填写名称";return}
+  if(flow.kind==="group"){
+    if(S.groups.some(g=>g.name===name)){ $("#formError").textContent="已有同名任务组，请换个名称";return }
+    const id=S.nextGroup++;S.groups.unshift({id,name,purpose:desc,color:"#238577"});dismiss();selectGroup(id)
+  }else{
+    const t=task(S.nextId++,S.group,name,"pending",Number($("#newQ").value),{desc});S.tasks.unshift(t);dismiss();choose(t.id)
+  }
+}
+function saveNote(){
+  const t=focus(),text=$("#noteText").value.trim(),kind=$("#noteKind").value;
+  if(!text){ $("#noteText").focus();toast("请输入备注内容");return }
+  if(S.editor===null)t.notes.unshift(comment(text,kind,"我",stamp()));
+  else Object.assign(t.notes[S.editor],{text,kind,edited:true});
+  delete S.drafts[t.id];S.editor=null;render();toast("备注已保存在本次演示中")
+}
+function draftNote(){
+  const t=focus();S.drafts[t.id]={text:$("#noteText").value,kind:$("#noteKind").value,index:S.editor}
+}
+function startHistory(mode){
+  flow={mode,target:mode==="split"?focus().id:null,query:mode==="split"?focus().title:"发布",scope:mode==="split"?"task":"group"};
+  showHistory()
+}
+function showHistory(){
+  const split=flow.mode==="split";
+  modal(split?"为当前任务拆分步骤":"从已完成的历史中复用",
+    `<p class="quiet top-message">${split?"当前目标 · "+esc(get(flow.target).title):"选择整组流程或单项任务，预演后再建立新组。"}</p>
+    <div class="row between wrap" style="margin:14px 0 10px"><input type="search" class="grow" id="historyQuery" aria-label="搜索历史" placeholder="按任务、组名或经验搜索" value="${esc(flow.query)}">
+    ${split?"":`<div class="switch">${button("scope","整组","group",flow.scope==="group"?"active":"")}${button("scope","单项","task",flow.scope==="task"?"active":"")}</div>`}</div>
+    <p class="sm">仅检索示例中的已完成任务和已标记经验，可清空搜索词查看全部。</p>
+    <div id="hits"></div>`,`<span class="sm">1 / 2　选择来源</span>${button("close","取消")}`);
+  paintSources();$("#historyQuery").focus();$("#historyQuery").select()
+}
+function paintSources(){
+  const q=flow.query.trim().toLowerCase(),split=flow.mode==="split",whole=flow.scope==="group";
+  const results=[];
+  for(const g of S.groups){
+    const done=members(g.id).filter(t=>t.status==="done");
+    if(!done.length)continue;
+    const bundles=whole?[done]:done.map(t=>[t]);
+    for(const list of bundles){
+      const n=list.flatMap(t=>t.notes.filter(n=>n.reusable).map(n=>n.text));
+      const fields=[g.name,...list.map(t=>t.title),...list.map(t=>t.desc),...n];
+      const found=fields.find(x=>x.toLowerCase().includes(q));
+      if(q&&!found)continue;
+      const exact=!whole&&list[0].title.toLowerCase()===q;
+      const title=whole?g.name:list[0].title;
+      const fact=whole?list.map(t=>t.title).join(" · "):g.name+" · #"+list[0].id+" · "+list[0].finished+" 完成";
+      const reason=q?(exact?"标题完全一致":"匹配「"+found.slice(0,50)+"」"):"已完成记录";
+      const html=`<div class="source"><div class="row between"><div class="sourcetext grow"><b>${esc(title)}</b> <span class="sm">${whole?list.length+" 条已完成":""}</span>
+       <p>${esc(reason)}</p><p>${esc(fact)}</p>${n.length?`<p class="learn">经验 · ${esc(n[0].slice(0,120))}</p>`:""}</div>
+       ${button(whole?"sourceGroup":"sourceTask",split?"参考拆分":"选择复用",whole?g.id:list[0].id,"btn")}</div></div>`;
+      results.push({html,score:exact?2:title.toLowerCase().includes(q)?1:0})
+    }
+  }
+  $("#hits").innerHTML=results.sort((a,b)=>b.score-a.score).map(x=>x.html).join("")||`<div class="empty">没有找到匹配的已完成记录<br>${button("clearHistory","查看全部已完成任务","","txt")}</div>`
+}
+
+function prepare(ids){
+  const split=flow.mode==="split",source=ids.map(get),first=source[0],sameGroup=flow.scope==="group";
+  flow.sourceTitle=sameGroup?group(first.group).name:first.title;
+  flow.name=flow.sourceTitle.replace(/ · 上一轮$/,"")+" · 新一轮";
+  flow.reference=source.flatMap(t=>t.notes.filter(n=>n.reusable).map(n=>"#"+t.id+" · "+n.text));
+  if(split){
+    const steps=first.steps.length?first.steps:["明确「"+first.title+"」的验收范围","执行核心步骤","检查结果并记录复盘"];
+    flow.rows=steps.map((name,i)=>({key:i+1,source:first.id,name,q:get(flow.target).q,deps:first.stepDeps?.[i]??(i?[i]:[]),parent:null,take:true,drop:false}));
+    flow.template=first.stepDeps?"前三项可并行，最后再比对校验清单":first.steps.length?"按示例预设的历史步骤拆分":"没有历史步骤，以下是通用草案";
+  }else{
+    flow.rows=source.map(t=>({key:t.id,source:t.id,name:t.title,q:t.q,deps:[...t.deps],parent:t.parent,take:true,drop:false}))
+  }
+  showPreview()
+}
+function showPreview(){
+  const split=flow.mode==="split";
+  const dest=split?group(get(flow.target).group).name+" / "+get(flow.target).title:"新任务组";
+  const heading=split?"预演拆分":"预演复用";
+  modal(heading,`<p class="sm">来源 · ${esc(flow.sourceTitle)}　→　${esc(dest)}</p>
+    ${flow.reference.map(n=>`<div class="notice info">可参考经验　${esc(n)}</div>`).join("")}
+    <div style="margin:14px 0">${split?`<p class="sm">${esc(flow.template)}。新步骤将作为当前目标的子任务。</p>`:
+      `<label class="field">新组名称<input id="targetName" maxlength="240" value="${esc(flow.name)}"></label>`}
+    <p class="sm">可改名或取消勾选。新任务从待处理开始，不复制完成时间、旧期限、周期、备注或历史事件。</p></div>
+    <div id="previewRows">${flow.rows.map((r,i)=>`<div class="row previewRow">
+       <input type="checkbox" aria-label="选择步骤 ${i+1}" data-take="${i}" ${r.take?"checked":""}>
+       <div class="grow"><input type="text" data-title="${i}" aria-label="步骤 ${i+1} 名称" maxlength="200" value="${esc(r.name)}">
+       <small id="relation-${i}"></small></div><div id="result-${i}"></div></div>`).join("")}</div>
+    <div class="notice" role="alert" id="previewAlert" hidden></div><div id="summary" class="sm" aria-live="polite" style="margin-top:12px"></div>`,
+    `${button("back","返回选择")}<div class="row">${button("close","取消")}${button("apply",split?"确认拆分":"确认建组","","btn primary")}</div>`);
+  refreshPreview()
+}
+function calculate(){
+  const rows=flow.rows.filter(r=>r.take);
+  const chosen=new Map(rows.map(r=>[r.key,r]));
+  const split=flow.mode==="split", errors=[];
+  const name=flow.name.trim();
+  if(!split&&!name)errors.push("请填写新组名称");
+  if(!split&&S.groups.some(g=>g.name===name))errors.push("已有同名组，请更换组名");
+  if(!rows.length)errors.push("请至少选择一项");
+  let blocked=0;
+  const existing=split?S.tasks.filter(t=>t.parent===flow.target).map(t=>t.title):[];
+  const seen=new Set(existing);
+  for(const [i,r] of flow.rows.entries()){
+    const info=$("#relation-"+i),badge=$("#result-"+i);
+    if(!r.take){info.textContent="已排除";badge.innerHTML="";continue}
+    const key=r.name.trim();
+    if(!key)errors.push("第 "+(i+1)+" 项需要标题");
+    if(seen.has(key))errors.push("存在重复步骤，请重命名或取消勾选");
+    seen.add(key);
+    const missing=r.deps.filter(id=>!chosen.has(id));
+    const parents=r.parent!=null&&!chosen.has(r.parent);
+    const linked=r.deps.map(id=>chosen.get(id)).filter(Boolean);
+    const child=rows.some(x=>x.parent===r.key);
+    const locks=linked.length>0||child;
+    if(locks)blocked++;
+    const text=[split?(get(r.source).steps.length&&!(get(r.source).stepDeps&&i===3)?"历史步骤":"Agent 建议"):"复用步骤","源自 #"+r.source,...linked.map(x=>"等待「"+x.name+"」")];
+    if(child)text.push("等待子任务");
+    if(r.parent!=null&&chosen.has(r.parent))text.push("父任务「"+chosen.get(r.parent).name+"」");
+    let alert="";
+    if(missing.length||parents){
+      if(!r.drop)errors.push("第 "+(i+1)+" 项引用了未选中的前置或父任务");
+      const label=r.drop?"已解除遗漏的关系，撤销":"仅在新计划中解除该关系";
+      alert=`<div class="hint">原关系未纳入草案 · ${button("detach",label,i,"txt")}</div>`
+    }
+    info.innerHTML=esc(text.join(" · "))+alert;
+    badge.innerHTML=locks?'<span class="tag waiting">有阻塞</span>':'<span class="tag done">可推进</span>'
+  }
+  $("#previewAlert").textContent=[...new Set(errors)].join("。");
+  $("#previewAlert").hidden=!errors.length;
+  $("#summary").textContent=`将新增 ${rows.length} 项，${rows.length-blocked} 项可推进，${blocked} 项有阻塞。${split?"父任务将等待子任务完成。":""}原记录保持不变。`;
+  $('[data-act="apply"]').disabled=!!errors.length;
+  return errors.length?null:rows
+}
+function refreshPreview(){calculate()}
+function apply(){
+  if(!flow?.rows||!dialog.open)return;
+  const rows=calculate(); if(!rows)return;
+  const split=flow.mode==="split",target=split?get(flow.target):null;
+  const gid=split?target.group:S.nextGroup++;
+  const ids=new Map(rows.map(r=>[r.key,S.nextId++]));
+  const created=rows.map(r=>task(ids.get(r.key),gid,r.name.trim(),"pending",r.q,{
+    deps:r.deps.filter(d=>ids.has(d)).map(d=>ids.get(d)),parent:target?.id??ids.get(r.parent)??null,source:r.source,
+    desc:split?"来自历史拆分建议，请补充本次验收标准。":""
+  }));
+  if(!split)S.groups.unshift({id:gid,name:flow.name.trim(),purpose:"从「"+flow.sourceTitle+"」复用，已保留来源。",color:"#238577"});
+  S.tasks.unshift(...created);
+  dismiss();S.filter="all";S.view="list";choose(split?target.id:created[0].id);
+  toast("已在演示中创建 "+created.length+" 项，来源记录未改变")
+}
+document.addEventListener("click",event=>{
+  const el=event.target.closest("button[data-act]");
+  if(!el){
+    const item=event.target.closest("[data-row]");
+    if(item)choose(item.dataset.row,true);
+    return
+  }
+  const a=el.dataset.act,id=Number(el.dataset.id),t=focus();
+  switch(a){
+    case "reset":S=demo();flow=null;render();toast("演示已重置");break;
+    case "group":selectGroup(id);break;
+    case "choose":choose(id,true);break;
+    case "view":S.view=el.dataset.id;paintBoard();break;
+    case "clearFilter":S.filter="all";render();break;
+    case "newGroup":createForm("group");break;
+    case "newTask":createForm("task");break;
+    case "saveNew":saveNew();break;
+    case "archive":current().archived=true;render();toast("已归档，历史仍可检索");break;
+    case "restoreGroup":current().archived=false;render();break;
+    case "toggle":updateStatus(get(id),get(id).status==="done"?"pending":"done");break;
+    case "editNote":S.editor=id;S.drafts[t.id]={...t.notes[id],index:id};paintDetail();$("#noteText").focus();break;
+    case "deleteNote":confirmAction("删除这条备注？","删除后，该备注不会再用于匹配历史任务。","删除",()=>{
+      t.notes.splice(id,1);S.editor=null;delete S.drafts[t.id];render()
+    });break;
+    case "cancelEdit":delete S.drafts[t.id];S.editor=null;paintDetail();break;
+    case "useNote":t.notes[id].reusable=!t.notes[id].reusable;paintDetail();break;
+    case "history":startHistory("reuse");break;
+    case "split":startHistory("split");break;
+    case "scope":flow.scope=el.dataset.id;showHistory();break;
+    case "clearHistory":flow.query="";showHistory();break;
+    case "copyGroup":flow={mode:"reuse",query:"",scope:"group"};prepare(members(id).filter(x=>x.status==="done").map(x=>x.id));break;
+    case "copyOne":flow={mode:"reuse",query:"",scope:"task"};prepare([id]);break;
+    case "sourceGroup":prepare(members(id).filter(x=>x.status==="done").map(x=>x.id));break;
+    case "sourceTask":prepare([id]);break;
+    case "back":showHistory();break;
+    case "detach":flow.rows[id].drop=!flow.rows[id].drop;refreshPreview();break;
+    case "apply":apply();break;
+    case "confirmAction":dismiss();confirmFn();break;
+    case "close":dismiss();break;
+  }
+});
+document.addEventListener("input",event=>{
+  const el=event.target;
+  if(el.id==="noteText")draftNote();
+  if(el.id==="historyQuery"&&flow){flow.query=el.value;paintSources()}
+  if(el.id==="targetName"){flow.name=el.value;refreshPreview()}
+  if(el.dataset.title!==undefined){flow.rows[Number(el.dataset.title)].name=el.value;refreshPreview()}
+});
+document.addEventListener("change",event=>{
+  const el=event.target,t=focus();
+  switch(el.id){
+    case "mobileGroup":selectGroup(el.value);break;
+    case "state":updateStatus(t,el.value);break;
+    case "filter":S.filter=el.value;S.editor=null;render();break;
+    case "moveGroup":t.group=Number(el.value);choose(t.id);toast("已移入所选任务组，原关系保留");break;
+    case "noteKind":draftNote();break;
+  }
+  if(el.dataset.take!==undefined){flow.rows[Number(el.dataset.take)].take=el.checked;flow.rows.forEach(r=>r.drop=false);refreshPreview()}
+});
+document.addEventListener("submit",event=>{event.preventDefault();if(event.target.id==="noteForm")saveNote()});
+document.addEventListener("keydown",event=>{
+  if(dialog.open&&event.key==="Escape"&&!event.isComposing){event.preventDefault();dismiss();return}
+  if(event.target.id==="noteText"&&(event.metaKey||event.ctrlKey)&&event.key==="Enter"){event.preventDefault();saveNote()}
+  if(event.target.id==="newName"&&event.key==="Enter"&&!event.isComposing){event.preventDefault();saveNew()}
+});
+dialog.addEventListener("cancel",()=>{flow=null});
+render();
+</script>
+</body>
+</html>

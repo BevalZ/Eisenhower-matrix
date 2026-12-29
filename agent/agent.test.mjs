@@ -1221,7 +1221,7 @@ test("bundled MCP and update checks use the desktop version without a source che
   const installed = path.join(dir, "agent");
   fs.mkdirSync(installed);
   for (const file of fs.readdirSync(__dirname)) {
-    if ((file.endsWith(".mjs") && !file.endsWith(".test.mjs")) || file === "task-edges.sql") {
+    if ((file.endsWith(".mjs") && !file.endsWith(".test.mjs")) || file.endsWith(".sql")) {
       fs.copyFileSync(path.join(__dirname, file), path.join(installed, file));
     }
   }
@@ -1928,7 +1928,8 @@ test("Agent v3.10 #tag analytics/filtering, behavior trajectory (postpone/Q2->Q1
     await executeTool(client, "eisenhower_update_task", { id: tPay.id, done: false });
 
     const history = await executeTool(client, "eisenhower_get_task_history", { id: tPay.id, limit: 10 });
-    assert.equal(history.count, 3);
+    assert.equal(history.count, 5);
+    assert.equal(history.events.filter((e) => e.kind === "status_changed").length, 2);
     const kinds = new Set(history.events.map((e) => e.kind));
     assert.ok(kinds.has("quadrant_moved"));
     assert.ok(kinds.has("due_postponed"));
@@ -2405,6 +2406,7 @@ test("MCP reads direct links across pages without inventing scores, deadlines or
     assert.equal(second.next_offset, null);
     assert.deepEqual(second.tasks[0], {
       id: 2, title: "构建", quadrant: 4, priority: 12, due_at: null,
+      status: "pending", archived: false, group_id: null, note_count: 0,
       done: false, tags: ["流水线"], plan: created[1].plan,
     });
     assert.deepEqual((await tool("list_tasks", { ids: [2, 2, 404] })).tasks, [created[1]]);
@@ -2649,4 +2651,375 @@ test("long chains remain local on read and simulations never advance write curso
   } finally {
     db.close();
   }
+});
+
+const workspaceFixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures/workspace.json"), "utf8"));
+
+test("workspace migrates legacy done without resetting stages, manual waiting or deadlines", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { dir, dbPath } = tempDbPath();
+  const old = new DatabaseSync(dbPath);
+  old.exec(`CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT,description TEXT,
+    quadrant INTEGER,priority REAL,importance_score REAL,urgency_score REAL,done INTEGER,created_at INTEGER,completed_at INTEGER);
+    INSERT INTO tasks VALUES(1,'旧任务','原描述',1,60,2,2,1,100,999),(2,'待办','原文',2,60,2,2,0,100,NULL)`);
+  old.close();
+  let db = new AgentTaskDb(dbPath);
+  try {
+    assert.equal(db.getTask(1).status, "done");
+    assert.equal(db.getTask(1).completed_at, 999);
+    assert.equal(db.getTask(2).status, "pending");
+    db.patchTask(2, { status: "in_progress", due_at: 1 });
+    db.close();
+    db = new AgentTaskDb(dbPath);
+    assert.equal(db.patchTask(2, { title: "已改名", done: false }).status, "in_progress");
+    const child = db.createTask({ title: "子项", parent_id: 2 });
+    const dep = db.createTask({ title: "前置" });
+    db.patchTask(2, { status: "waiting", depends_on_ids: [dep.id] });
+    db.patchTask(child.id, { status: "canceled" });
+    db.patchTask(dep.id, { status: "canceled" });
+    assert.deepEqual(db.getTask(2).plan.blocked_by_ids, [dep.id]);
+    assert.deepEqual(db.getTask(2).plan.canceled_dependency_ids, [dep.id]);
+    assert.equal(db.getStats().total, 2);
+    assert.equal(db.getStats().pending, 1);
+    assert.equal(db.filterTasks({ status: "canceled" }).length, 2);
+    db.setDone(dep.id, true);
+    assert.deepEqual(db.getTask(2).plan.blocked_by_ids, []);
+    assert.equal(db.getTask(2).status, "waiting");
+    assert.equal(db.filterTasks({ actionable: true }).length, 0);
+    db.patchTask(2, { status: "in_review" });
+    assert.equal(db.filterTasks({ actionable: true }).length, 0);
+    db.patchTask(2, { status: "in_progress" });
+    assert.deepEqual(db.filterTasks({ actionable: true }).map(t => t.id), [2]);
+    assert.equal(db.getTask(2).description, "原文");
+    assert.equal(db.getTask(2).due_at, 1);
+    assert.throws(() => db.patchTask(2, { status: "in_progress", done: true }), /冲突/);
+    assert.throws(() => db.patchTask(2, { status: "blocked" }), /状态/);
+    db.conn.exec("UPDATE tasks SET done=1,completed_at=999 WHERE id=2");
+    assert.equal(db.getTask(2).status, "done");
+    db.conn.exec("UPDATE tasks SET done=0,completed_at=NULL WHERE id=2");
+    assert.equal(db.getTask(2).status, "pending");
+  } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("workspace preview, group archive, opt-in notes, similarity and split keep earlier work intact", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const list = async args => (await tool("list_tasks", args)).tasks;
+  const run = ops => tool("batch_mutate", { ops });
+  try {
+    const { setup, finish } = workspaceFixture;
+    await tool("preview_changes", { ops: setup });
+    assert.equal((await tool("list_groups")).count, 0);
+    const group = (await run(setup)).created_group_ids[0];
+    assert.equal((await tool("list_groups")).groups[0].uid, group);
+    assert.equal((await list({ group_id: group })).length, 4);
+    await assert.rejects(run([{ action: "archive_group", group_id: group }]), /未完成/);
+    await tool("preview_changes", { ops: finish });
+    assert.equal((await tool("list_task_notes", { id: 1 })).count, 0);
+    assert.deepEqual(await list({ done: true }), []);
+    await run(finish);
+    assert.equal((await list({ status: "done" })).length, 3);
+    assert.equal((await list({ status: "canceled" }))[0].id, 4);
+    await run([{ action: "archive_group", group_id: group }]);
+    assert.equal((await list({ done: true, archived: true })).length, 3);
+    await assert.rejects(tool("update_task", { id: 1, done: false }), /归档/);
+    const reference = await tool("list_task_notes", { id: 1 });
+    assert.equal(reference.count, 1);
+    assert.equal(reference.notes[0].author, "agent");
+    assert.equal(reference.notes[0].body, "双架构验收");
+    const original = await list({ done: true });
+    assert.equal(original.find(t => t.id === 1).note_count, 2);
+    assert.ok(!JSON.stringify(original).includes("仅限详情"));
+    assert.equal((await tool("find_similar_completed", { q: "仅限详情" })).count, 0);
+    const noteHit = await tool("find_similar_completed", { q: "双架构" });
+    assert.equal(noteHit.matches[0].id, 1);
+    assert.deepEqual(noteHit.matches[0].reasons, ["可复用备注相关"]);
+    const hit = await tool("find_similar_completed", { task_id: 5 });
+    assert.equal(hit.matches[0].id, 1);
+    assert.equal(hit.matches[0].steps, 2);
+    const options = { mode: "split", source_id: 1, target_task_id: 5 };
+    const missing = await tool("draft_history", { ...options, source_ids: [3] });
+    assert.deepEqual(missing.ops, []);
+    assert.equal(missing.missing[0].dependency_id, 2);
+    const draft = await tool("draft_history", options);
+    assert.equal(draft.ops.length, 2);
+    assert.deepEqual(draft.ops[1].depends_on_ids, ["@s2"]);
+    assert.deepEqual(draft.preview.provisional_ids, [6, 7]);
+    assert.equal((await list({})).length, 1);
+    await tool("update_task", { id: 5, status: "waiting" });
+    await assert.rejects(run(draft.ops), /拆分目标已变化/);
+    const final = await tool("draft_history", options);
+    await run(final.ops);
+    const pending = await list({});
+    assert.equal(pending.find(t => t.id === 5).status, "waiting");
+    assert.deepEqual(pending.find(t => t.id === 5).plan.child_ids, [6, 7]);
+    assert.equal(pending.find(t => t.id === 6).due_at, null);
+    assert.equal(pending.find(t => t.id === 7).origin_id, 3);
+    assert.deepEqual(pending.find(t => t.id === 7).plan.blocked_by_ids, [6]);
+    assert.deepEqual(await list({ done: true }), original);
+    assert.equal((await tool("draft_history", options)).skipped.length, 2);
+    await assert.rejects(run(final.ops), /同名步骤/);
+    const reuse = await tool("draft_history", { mode: "reuse", source_group_id: group, group_name: "新一轮" });
+    assert.equal(reuse.ops.length, 4);
+    await tool("update_task", { id: 3, title: "来源已变" });
+    await assert.rejects(run(reuse.ops), /来源任务已变化/);
+    assert.equal((await tool("list_groups")).count, 1);
+    await tool("delete_task", { id: 1 });
+    assert.equal((await tool("find_similar_completed", { q: "双架构" })).count, 0);
+    assert.equal((await tool("list_task_notes", { id: 1 })).count, 0);
+  } finally { await client.close(); }
+});
+
+test("late review after timeout is idempotent, interleaved cancellation does not write", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const lookup = session_id => tool("get_popup_session", { session_id });
+  const submit = body => client.call("/v1/popup/submit", { method: "POST", body });
+  try {
+    const proposals = [{ action: "create_group", title: "本轮" },
+      { action: "create", title: "验证", group_id: "@new", status: "in_progress" },
+      { action: "create", title: "发布说明", group_id: "@new" }];
+    const first = await tool("propose_changes", { proposals, no_browser: true, wait: true, timeout_ms: 1000 });
+    assert.equal(first.status, "timeout");
+    assert.equal((await lookup(first.session_id)).status, "pending");
+    const second = await tool("propose_changes", { proposals, no_browser: true, wait: false });
+    await submit({ session_id: second.session_id, action: "cancelled", accepted_proposals: proposals });
+    const yes = { session_id: first.session_id, action: "submitted", accepted_proposals: proposals.slice(0,2), rejected_count: 1, note: "只要验证" };
+    const accepted = await submit(yes);
+    assert.deepEqual(await submit(yes), accepted);
+    const reply = await lookup(first.session_id);
+    assert.deepEqual(reply, await lookup(first.session_id));
+    assert.equal(reply.result.applied_tasks[0].status, "in_progress");
+    assert.equal(reply.result.rejected_count, 1);
+    assert.equal(reply.result.note, "只要验证");
+    assert.equal((await lookup(second.session_id)).status, "cancelled");
+    assert.equal((await lookup("unknown")).status, "pending");
+    assert.equal((await tool("list_tasks")).count, 1);
+    assert.equal((await tool("list_groups")).count, 1);
+    await client.close();
+    assert.equal((await lookup(first.session_id)).status, "pending");
+  } finally { await client.close(); }
+});
+
+test("guarded batches reject stale inbound links and dates, replay committed IDs across restart", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const ops = workspaceFixture.guarded;
+  const preview = () => tool("preview_changes", { ops });
+  const commit = (preconditions, changes = ops) => tool("batch_mutate", {
+    ops: changes, preconditions, idempotency_key: "workspace.execute-1",
+  });
+  try {
+    await tool("batch_mutate", { ops: workspaceFixture.setup });
+    const first = await preview();
+    assert.equal(first.preconditions.request, workspaceFixture.fingerprint);
+    assert.equal(JSON.stringify(first).includes(ops[1].note.body), false);
+    await tool("update_task", { id: 2, due_at: 777 });
+    await assert.rejects(commit(first.preconditions), /任务 #2.*重新查询/);
+    const updated = await preview();
+    await tool("create_tasks", { tasks: [{ title: "新增子项", parent_id: 5 }] });
+    await assert.rejects(commit(updated.preconditions), /任务 #6/);
+    const latest = await preview();
+    const changed = structuredClone(ops);
+    delete changed[0].parent_id;
+    await assert.rejects(commit(latest.preconditions, changed), /操作内容已变化/);
+    assert.equal((await tool("list_groups")).count, 1);
+    assert.equal((await tool("list_task_notes", { id: 5 })).count, 0);
+    await tool("update_task", { id: 4, title: "与本次操作无关" });
+    const original = await commit(latest.preconditions);
+    assert.deepEqual(original.created_ids, [7, 8]);
+    await client.close();
+    assert.deepEqual(await commit(latest.preconditions), original);
+    await assert.rejects(commit(latest.preconditions, changed), /幂等键/);
+    assert.equal((await tool("list_groups")).count, 2);
+    assert.equal((await tool("list_task_notes", { id: 5 })).count, 1);
+    assert.equal((await tool("list_tasks")).count, 8);
+  } finally { await client.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("guarded review checks only reusable source notes and commits the final selection once", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  const post = (path, body) => client.call("/v1/" + path, { method: "POST", body });
+  try {
+    await post("tasks/batch", { ops: workspaceFixture.setup });
+    await post("tasks/batch", { ops: workspaceFixture.finish });
+    const draft = await executeTool(client, "eisenhower_draft_history", { mode: "reuse", source_id: 1 });
+    const accepted_proposals = draft.proposals.slice(0, 2);
+    const { session_id } = await post("popup", { proposals: draft.proposals, no_browser: true });
+    const project = () => post("popup/preview", { accepted_proposals });
+    const submit = preconditions => post("popup/submit", { accepted_proposals, session_id, preconditions,
+      rejected_count: 2, action: "submitted", idempotency_key: "review." + session_id });
+    const first = await project();
+    const note = reusable => post("tasks/batch", { ops: [{ action: "add_note", id: 1, note: { body: "验收变更", reusable } }] });
+    await note(true);
+    const stale = await submit(first.preconditions);
+    assert.deepEqual(stale.applied_tasks, []);
+    assert.match(stale.errors[0], /复用备注 #1/);
+    assert.equal((await client.call("/v1/groups")).count, 1);
+    const next = await project();
+    await note(false);
+    const applied = await submit(next.preconditions);
+    assert.equal(applied.applied_count, 2);
+    assert.equal(applied.applied_tasks[0].origin_id, 1);
+    assert.equal(applied.created_group_ids[0], applied.applied_tasks[0].group_id);
+    await client.close();
+    const replay = await submit(next.preconditions);
+    assert.deepEqual(replay.created_group_ids, applied.created_group_ids);
+    assert.deepEqual(replay.applied_tasks, applied.applied_tasks);
+    assert.equal((await client.call("/v1/groups")).count, 2);
+    assert.equal((await client.call("/v1/tasks?include_done=true")).count, 5);
+  } finally { await client.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("split keeps missing prerequisites visible until a current step is chosen or explicitly released", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const batch = ops => tool("batch_mutate", { ops });
+  const draft = extra => tool("draft_history", { mode: "split", source_id: 1, target_task_id: 5, ...extra });
+  try {
+    await batch(workspaceFixture.setup);
+    await batch(workspaceFixture.finish);
+    await batch([{ action: "create", title: "检查 Windows 包", parent_id: 5 }]);
+    const gap = await draft({});
+    assert.deepEqual(gap.ops, []);
+    assert.deepEqual(gap.proposals, []);
+    assert.equal(gap.skipped[0].existing_id, 6);
+    assert.equal(gap.missing[0].existing_id, 6);
+    assert.equal(gap.missing[0].dependency_id, 2);
+    const released = await draft({ source_ids: [3], release_missing: true });
+    assert.deepEqual(released.ops[0].depends_on_ids, []);
+    assert.equal(released.missing.length, 1);
+    for (const invalid of [1, 2, 3, 4, 5, 900]) {
+      await assert.rejects(draft({ source_ids: [3], dependency_map: { 2: invalid } }), /本轮可用/);
+    }
+    await assert.rejects(draft({ dependency_map: { 12: 6 } }), /不需要替换/);
+    await assert.rejects(draft({ source_ids: [3], title_overrides: { 2: "未选步骤" } }), /未选中/);
+    await assert.rejects(draft({ title_overrides: { 2: "同名", 3: " 同名 " } }), /同名/);
+    const args = { source_ids: [3], title_overrides: { 3: "核对本轮清单" }, dependency_map: { 2: 6 } };
+    const plan = await draft(args);
+    assert.equal(plan.ops[0].title, "核对本轮清单");
+    assert.equal(plan.ops[0].origin_id, 3);
+    assert.deepEqual(plan.proposals[0].depends_on_ids, [6]);
+    assert.deepEqual(plan.preview.changes[0].after.plan.blocked_by_ids, [6]);
+    assert.equal((await tool("list_tasks")).count, 2);
+    const commit = draft => tool("batch_mutate", { ops: draft.ops, preconditions: draft.preview.preconditions });
+    await batch([{ action: "update", id: 6, title: "检查安装版" }]);
+    await assert.rejects(commit(plan), /任务 #6/);
+    const next = await draft(args);
+    await batch([{ action: "add_note", id: 1, note: { body: "复盘已变", reusable: true } }]);
+    await assert.rejects(commit(next), /复用备注 #1/);
+    assert.equal((await tool("list_tasks")).count, 2);
+    const result = await commit(await draft(args));
+    assert.deepEqual(result.created_ids, [7]);
+    assert.deepEqual((await tool("list_tasks", { ids: [7] })).tasks[0].plan.depends_on_ids, [6]);
+    assert.deepEqual((await tool("list_tasks", { ids: [3], done: true })).tasks[0].plan.depends_on_ids, [2]);
+  } finally { await client.close(); }
+});
+
+test("history can copy a parent depending on its child while rejecting real cycles and incomplete selections", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const run = ops => tool("batch_mutate", { ops });
+  try {
+    await run(workspaceFixture.setup);
+    await run(workspaceFixture.finish);
+    await run([{ action: "update", id: 1, depends_on_ids: [3] }]);
+    const draft = await tool("draft_history", { mode: "reuse", source_id: 1 });
+    assert.equal(draft.ops.length, 4);
+    const [group, root, win, check] = draft.ops;
+    assert.deepEqual(root.depends_on_ids, ["@s3"]);
+    assert.equal(win.parent_id, "@s1");
+    assert.equal(check.parent_id, "@s1");
+    await assert.rejects(run([group, root, win]), /@ref/);
+    await assert.rejects(run([group, root, { ...win, depends_on_ids: ["@s1"] }, check]), /循环/);
+    await assert.rejects(run([{ action: "create", title: "普通任务", depends_on_ids: ["@later"] },
+      { action: "create", title: "常规后项", ref: "later" }]), /@ref/);
+    assert.equal((await tool("list_groups")).count, 1);
+    assert.equal((await tool("list_tasks")).count, 1);
+    const result = await tool("batch_mutate", { ops: draft.ops, preconditions: draft.preview.preconditions });
+    const [p, w, c] = result.created_ids;
+    const created = (await tool("list_tasks", { group_id: result.created_group_ids[0] })).tasks;
+    const parent = created.find(t => t.id === p);
+    assert.deepEqual(parent.plan.child_ids, [w, c]);
+    assert.deepEqual(parent.plan.depends_on_ids, [c]);
+    assert.deepEqual(parent.plan.blocked_by_ids, [w, c]);
+    assert.deepEqual(created.find(t => t.id === c).plan.depends_on_ids, [w]);
+    assert.deepEqual((await tool("list_tasks", { ids: [1], done: true })).tasks[0].plan.depends_on_ids, [3]);
+  } finally { await client.close(); }
+});
+
+test("checklist suggestions span note pages, stay optional and exclude ordinary notes", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const run = ops => tool("batch_mutate", { ops });
+  const options = { mode: "split", source_id: 1, target_task_id: 2 };
+  try {
+    await run([
+      { action: "create", title: "上轮发版", description: "准备工作\n- [x] 验证安装包\n2、核对说明" },
+      { action: "create", title: "本轮发版", quadrant: 1 },
+      { action: "complete", id: 1 },
+      { action: "add_note", id: 1, note: { body: "- 个人备忘" } },
+      { action: "add_note", id: 1, note: { body: "* 核对说明\n- 比对校验清单", reusable: true } },
+    ]);
+    await run(Array.from({ length: 100 }, () => ({ action: "add_note", id: 1, note: { body: "进展", reusable: true } })));
+    const draft = await tool("draft_history", options);
+    assert.deepEqual(draft.ops, []);
+    assert.deepEqual(draft.proposals, []);
+    assert.deepEqual(draft.suggestions.map(s => s.title), ["验证安装包", "核对说明", "比对校验清单"]);
+    assert.ok(draft.suggestions.every(s => s.parent_id === 2 && s.origin_id === 1 && s.reason.includes("建议")));
+    assert.equal((await tool("draft_history", { ...options, source_ids: [] })).suggestions, undefined);
+    assert.equal((await tool("list_tasks")).count, 1);
+    assert.equal((await tool("list_groups")).count, 0);
+  } finally { await client.close(); }
+});
+
+test("CLI workspace queries, draft edits and guarded retries use the same task IDs", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const { execFileSync } = await import("node:child_process");
+  const run = (...args) => JSON.parse(execFileSync(process.execPath, [
+    path.join(__dirname, "cli.mjs"), ...args, "--db", dbPath,
+  ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+  try {
+    const group = run("batch", "--ops", JSON.stringify(workspaceFixture.setup)).created_group_ids[0];
+    run("batch", "--ops", JSON.stringify(workspaceFixture.finish));
+    assert.equal(run("groups", "--limit", "1").groups[0].uid, group);
+    assert.deepEqual(run("notes", "1").notes.map(n => n.body), ["双架构验收"]);
+    assert.equal(run("list", "--status", "done", "--group", group).count, 3);
+    assert.equal(run("list", "--status", "canceled").tasks[0].id, 4);
+    assert.deepEqual(taskIds(run("list", "--actionable", "true").tasks), [5]);
+    assert.equal(run("similar", "--task", "5", "--group", group).matches[0].id, 1);
+    assert.equal(run("similar", "双架构", "--completed-before", "1000").count, 0);
+    const current = run("add", "本轮包", "--status", "in_review").task;
+    assert.equal(current.status, "in_review");
+    const args = ["draft", "split", "--source", "1", "--target", "5", "--ids", "3"];
+    assert.equal(run(...args).missing[0].dependency_id, 2);
+    assert.deepEqual(run(...args, "--release-missing").ops[0].depends_on_ids, []);
+    const draft = run(...args, "--titles", '{"3":"核对本轮"}', "--dependency-map", JSON.stringify({ 2: current.id }));
+    assert.equal(draft.ops[0].title, "核对本轮");
+    assert.deepEqual(draft.ops[0].depends_on_ids, [current.id]);
+    assert.equal(run("list").count, 2);
+    const confirm = () => run("batch", "--ops", JSON.stringify(draft.ops),
+      "--preconditions", JSON.stringify(draft.preview.preconditions), "--idempotency-key", "cli.test");
+    assert.deepEqual(confirm().created_ids, [7]);
+    assert.deepEqual(confirm().created_ids, [7]);
+    assert.equal(run("list").count, 3);
+    assert.equal(run("session", "unknown").status, "pending");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the integration guide lists the MCP tools and both distributed skills describe the workspace", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  try {
+    const reply = await handleRpcMessage(client, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const guide = fs.readFileSync(path.join(REPO_ROOT, "docs/agent-integration.md"), "utf8");
+    const documented = [...guide.matchAll(/^\| `(eisenhower_\w+)` \|/gm)].map(m => m[1]);
+    assert.deepEqual(documented.sort(), reply.result.tools.map(t => t.name).sort());
+    const skill = fs.readFileSync(path.join(__dirname, "skill/SKILL.md"), "utf8");
+    assert.equal(skill, fs.readFileSync(path.join(REPO_ROOT, ".claude/skills/eisenhower-matrix/SKILL.md"), "utf8"));
+    for (const name of ["list_groups", "list_task_notes", "find_similar_completed", "draft_history", "get_popup_session"]) {
+      assert.ok(skill.includes("eisenhower_" + name));
+    }
+  } finally { await client.close(); }
 });

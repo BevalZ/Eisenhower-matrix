@@ -6,6 +6,8 @@ import type { Task, Settings, Quadrant } from "../types";
 import { compareTasks, type TaskMove } from "../ordering";
 import { useToast } from "./useToast";
 
+import { confirmCompletion, onBoard } from "../taskWorkspace";
+
 const toast = useToast();
 
 const tasks = ref<Task[]>([]);
@@ -92,9 +94,12 @@ async function refreshPlans() {
 async function toggleTaskDone(id: number) {
   const task = taskIndex.value.get(id);
   if (!task) return;
+  if (!task.done && !confirmCompletion(task)) return;
+  const previousStatus = task.status;
   const prevDone = task.done;
   const prevCompleted = task.completed_at;
   task.done = !task.done;
+  task.status = task.done ? "done" : "pending";
   task.completed_at = task.done ? Date.now() : null;
   try {
     const nextTask = await writeTasks<Task | null | undefined>("toggle_task_done", { id });
@@ -102,9 +107,10 @@ async function toggleTaskDone(id: number) {
       tasks.value = [...tasks.value, nextTask];
       toast.show(`已生成下一次「${shortTitle(nextTask.title)}」`);
     }
-    if (task.plan) await refreshPlans();
+    if (task.plan || task.updated_at != null) await refreshPlans();
   } catch (err) {
     task.done = prevDone;
+    task.status = previousStatus;
     task.completed_at = prevCompleted;
     toast.showError("更新任务失败", err);
   }
@@ -121,7 +127,7 @@ async function deleteTask(id: number) {
   const [removed] = tasks.value.splice(idx, 1);
   try {
     await writeTasks("delete_task", { id });
-    if (removed.plan) await refreshPlans();
+    if (removed.plan || removed.done) await refreshPlans();
   } catch (err) {
     tasks.value.splice(Math.min(idx, tasks.value.length), 0, removed);
     toast.showError("删除失败", err);
@@ -158,6 +164,8 @@ async function reorderTasks(moves: TaskMove[]) {
   }
   try {
     await writeTasks("reorder_tasks", { moves: changes.map((c) => c.move) });
+    // Drag release waits for this write. A queued refresh must wait for release.
+    void refreshPlans();
   } catch (err) {
     for (const { task, prevQuadrant, prevPriority } of changes) {
       task.quadrant = prevQuadrant;
@@ -197,7 +205,7 @@ function sameListRef(a: Task[] | undefined, b: Task[]): boolean {
 /** Board order, bucketed per quadrant and sorted independently; unchanged quadrants retain their array identity. */
 const byQuadrant = computed<Record<Quadrant, Task[]>>((prev) => {
   const buckets: Record<Quadrant, Task[]> = { 1: [], 2: [], 3: [], 4: [] };
-  for (const task of tasks.value) buckets[task.quadrant].push(task);
+  for (const task of tasks.value) if (onBoard(task)) buckets[task.quadrant].push(task);
   for (const q of [1, 2, 3, 4] as Quadrant[]) {
     buckets[q].sort(compareTasks);
     if (prev && sameListRef(prev[q], buckets[q])) buckets[q] = prev[q];

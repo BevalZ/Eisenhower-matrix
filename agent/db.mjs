@@ -2,7 +2,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fingerprint, lookupReceipt, preconditions, verify } from "./batch-guard.mjs";
 import { attachPlans, buildPlans, hasLinks, previewChanges, registerRef, writeLinks } from "./planning.mjs";
+
+import { addAgentNote, applyFields, archiveGroup, createGroup, initFields, isActionable, nextStatus, statuses } from "./workspace.mjs";
+
+const TASK_COLUMNS = fs.readFileSync(new URL("./task-columns.sql", import.meta.url), "utf8");
+const REFERENCE_NOTES = fs.readFileSync(new URL("./reusable-notes.sql", import.meta.url), "utf8");
+const WORKSPACE = fs.readFileSync(new URL("./workspace.sql", import.meta.url), "utf8");
+const WATERMARK = `SELECT MAX(COALESCE((SELECT MAX(updated_at) FROM tasks),0),
+  COALESCE((SELECT MAX(updated_at) FROM task_groups),0),COALESCE((SELECT MAX(updated_at) FROM task_comments),0)) AS wm`;
 
 const QUADRANT_NAMES = {
   1: "重要且紧急（立即做）",
@@ -276,6 +285,9 @@ export function appendTagsToTitle(title, description = "", tags = []) {
 function rowToTask(row) {
   return {
     id: Number(row.id),
+    status: row.status, updated_at: row.updated_at,
+    note_count: row.note_count, group_id: row.group_id, archived_at: row.archived_at,
+    group_archived_at: row.group_archived_at, origin_id: row.origin_id, has_origin: Boolean(row.has_origin),
     plan: null,
     title: String(row.title),
     description: String(row.description ?? ""),
@@ -392,6 +404,10 @@ export class AgentTaskDb {
       ["due_at", "due_at INTEGER"],
       ["recurrence", "recurrence TEXT"],
       ["links", "links TEXT"],
+      ["status", "status TEXT NOT NULL DEFAULT 'pending'"],
+      ["group_uid", "group_uid TEXT"],
+      ["archived_at", "archived_at INTEGER"],
+      ["origin_uid", "origin_uid TEXT"],
     ];
     for (const [col, ddl] of additions) {
       if (!cols.has(col)) {
@@ -427,7 +443,8 @@ export class AgentTaskDb {
     const pruneCutoff = Date.now() - 180 * 24 * 3600 * 1000;
     this.conn.prepare("DELETE FROM task_events WHERE created_at < ?").run(pruneCutoff);
 
-    const wm = this.conn.prepare("SELECT COALESCE(MAX(updated_at), 0) AS wm FROM tasks").get();
+    this.conn.exec(WORKSPACE);
+    const wm = this.conn.prepare(WATERMARK).get();
     this.lastStamp = Number(wm?.wm ?? 0);
   }
 
@@ -490,11 +507,24 @@ export class AgentTaskDb {
     }
   }
 
+  groups() {
+    return this.stmt("SELECT uid,name,goal,archived_at,updated_at,updated_by FROM task_groups ORDER BY updated_at DESC,uid").all();
+  }
+
+  referenceNotes(limit, offset) {
+    return this.stmt(REFERENCE_NOTES).all(limit, offset).map(n => ({ ...n, reusable: true }));
+  }
+
+  notes(id, reusable = false, limit = 100, offset = 0) {
+    return this.stmt(`SELECT uid,task_uid,body,kind,author,reusable,created_at,updated_at,updated_by,deleted_at
+      FROM task_comments WHERE task_uid=(SELECT uid FROM tasks WHERE id=? AND deleted_at IS NULL)
+      AND deleted_at IS NULL AND (NOT ? OR reusable=1) ORDER BY created_at DESC,uid LIMIT ? OFFSET ?`)
+      .all(id, Number(reusable), limit, offset).map((note) => ({ ...note, reusable: Boolean(note.reusable) }));
+  }
+
   getTasks() {
     const rows = this.stmt(
-      `SELECT id, title, description, quadrant, priority,
-              importance_score, urgency_score, done,
-              created_at, completed_at, due_at, recurrence
+      `SELECT ${TASK_COLUMNS}
        FROM tasks
        WHERE deleted_at IS NULL
        ORDER BY done ASC, priority DESC, id ASC`,
@@ -541,6 +571,11 @@ export class AgentTaskDb {
       const parsed = parseBool(rawDone);
       doneVal = parsed !== null ? parsed : includeDone ? null : false;
     }
+    const status = query.status || null;
+    if (status && !statuses.includes(status)) throw new Error("无效的任务状态");
+    if (status === "done" && rawDone === null) doneVal = true;
+    const actionable = parseBool(query.actionable);
+    const archived = parseBool(query.archived);
     const overdueOnly = parseBool(query.overdue) === true;
     if (overdueOnly && doneVal === true) return [];
 
@@ -602,6 +637,19 @@ export class AgentTaskDb {
     let jsIdFilter = null;
     let useDynamicSql = false;
 
+    if (status) {
+      conditions.push("status = ?");
+      params.push(status);
+    } else if (!deletedOnly) conditions.push("status <> 'canceled'");
+    if (query.group_id) {
+      conditions.push("group_uid = ?");
+      params.push(query.group_id);
+    }
+    if (archived !== null) {
+      conditions.push(archived ? "(archived_at IS NOT NULL OR group_archived_at IS NOT NULL)"
+        : "(archived_at IS NULL AND group_archived_at IS NULL)");
+    }
+    if (actionable !== null) conditions.push("deleted_at IS NULL");
     if (qVal !== null) {
       conditions.push("quadrant = ?");
       params.push(qVal);
@@ -678,15 +726,13 @@ export class AgentTaskDb {
       orderClause = "ORDER BY COALESCE(completed_at, 0) DESC, id DESC";
     }
 
-    let sql = `SELECT id, title, description, quadrant, priority,
-                      importance_score, urgency_score, done,
-                      created_at, completed_at, due_at, recurrence
+    let sql = `SELECT ${TASK_COLUMNS}
                FROM tasks
                WHERE ${conditions.join(" AND ")}
                ${orderClause}`;
 
     const parentId = parseIntOpt(query.parent_id);
-    const usePlan = blocked !== null || parentId !== null;
+    const usePlan = blocked !== null || parentId !== null || actionable !== null;
     const pushLimitToSql = !usePlan && limitInt !== null && !kw && !jsIdFilter && !tagFilter;
     if (pushLimitToSql) {
       sql += " LIMIT ? OFFSET ?";
@@ -715,6 +761,7 @@ export class AgentTaskDb {
     attachPlans(this, out);
     if (!usePlan) return out;
     const matches = out.filter((task) =>
+      (actionable === null || isActionable(task) === actionable) &&
       (parentId === null || task.plan?.parent_id === parentId) &&
       (blocked === null || (!task.done && Boolean(task.plan?.blocked_by_ids.length) === blocked)));
     return matches.slice(offset, limitInt === null ? undefined : offset + limitInt);
@@ -722,9 +769,7 @@ export class AgentTaskDb {
 
   getTask(id) {
     const row = this.stmt(
-      `SELECT id, title, description, quadrant, priority,
-              importance_score, urgency_score, done,
-              created_at, completed_at, due_at, recurrence
+      `SELECT ${TASK_COLUMNS}
        FROM tasks WHERE id = ? AND deleted_at IS NULL`,
     ).get(Number(id));
     return row ? attachPlans(this, [rowToTask(row)])[0] : null;
@@ -749,9 +794,7 @@ export class AgentTaskDb {
       const placeholders = slice.map(() => "?").join(", ");
       const rows = this.conn
         .prepare(
-          `SELECT id, title, description, quadrant, priority,
-                  importance_score, urgency_score, done,
-                  created_at, completed_at, due_at, recurrence
+          `SELECT ${TASK_COLUMNS}
            FROM tasks
            WHERE deleted_at IS NULL AND id IN (${placeholders})`,
         )
@@ -812,6 +855,7 @@ export class AgentTaskDb {
         created.push({
           id, plan: null,
           ...input,
+          ...initFields(this, id, raw, now, device),
           done: false,
           created_at: now,
           completed_at: null,
@@ -882,96 +926,7 @@ export class AgentTaskDb {
   }
 
   setDoneWithNext(id, done) {
-    const targetDone = Boolean(done);
-    const numId = Number(id);
-    const device = this.deviceId();
-
-    this.conn.exec("BEGIN");
-    try {
-      const row = this.stmt(
-        `SELECT id, uid, title, description, quadrant, priority,
-                importance_score, urgency_score, done, created_at,
-                completed_at, due_at, recurrence
-         FROM tasks WHERE id = ? AND deleted_at IS NULL`,
-      ).get(numId);
-      if (!row) throw new Error("任务不存在或已被删除");
-      const wasDone = Number(row.done) !== 0;
-      if (wasDone === targetDone) {
-        this.conn.exec("COMMIT");
-        return { task: this.getTask(numId), next_task: null };
-      }
-
-      const now = this.nextStamp();
-      const completedAt = targetDone ? now : null;
-      this.stmt(
-        `UPDATE tasks
-         SET done = ?, completed_at = ?, updated_at = ?, updated_by = ?
-         WHERE id = ? AND deleted_at IS NULL`,
-      ).run(targetDone ? 1 : 0, completedAt, now, device, numId);
-
-      if (wasDone && !targetDone) {
-        this.recordTaskEvent(numId, "reopened", "1", "0", now);
-      }
-
-      let nextTask = null;
-      if (targetDone && row.recurrence) {
-        let normRec = null;
-        try {
-          normRec = normalizeRecurrence(row.recurrence);
-        } catch {
-          normRec = null;
-        }
-        if (normRec) {
-          const nextDue = nextRecurrenceDueAt(row.due_at, normRec, now);
-          if (nextDue !== null) {
-            const childUid = deterministicRecurrenceUid(row.uid, nextDue);
-            const exists = this.stmt("SELECT 1 AS hit FROM tasks WHERE uid = ? LIMIT 1").get(childUid);
-            if (!exists) {
-              const nextNow = this.nextStamp();
-              const info = this.stmt(
-                `INSERT INTO tasks
-                   (title, description, quadrant, priority, importance_score, urgency_score,
-                    done, created_at, uid, updated_at, updated_by, due_at, recurrence)
-                 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
-              ).run(
-                row.title,
-                row.description ?? "",
-                Number(row.quadrant),
-                Number(row.priority),
-                Number(row.importance_score),
-                Number(row.urgency_score),
-                nextNow,
-                childUid,
-                nextNow,
-                device,
-                nextDue,
-                normRec,
-              );
-              nextTask = {
-                id: Number(info.lastInsertRowid), plan: null,
-                title: String(row.title),
-                description: String(row.description ?? ""),
-                quadrant: Number(row.quadrant),
-                priority: Number(row.priority),
-                importance_score: Number(row.importance_score),
-                urgency_score: Number(row.urgency_score),
-                done: false,
-                created_at: nextNow,
-                completed_at: null,
-                due_at: nextDue,
-                recurrence: normRec,
-              };
-            }
-          }
-        }
-      }
-
-      this.conn.exec("COMMIT");
-      return { task: this.getTask(numId), next_task: nextTask };
-    } catch (err) {
-      this.conn.exec("ROLLBACK");
-      throw err;
-    }
+    return this.patchTaskWithNext(id, { done: Boolean(done) });
   }
 
   setDone(id, done) {
@@ -1055,13 +1010,17 @@ export class AgentTaskDb {
     });
   }
 
-  applyProposals(proposals) {
-    if (!proposals.length) return [];
+  commitProposals(proposals, options) {
     const ops = this.proposalOps(proposals);
-    const result = this.executeBatchOps(ops);
+    const result = this.executeBatchOps(ops, false, options);
     let created = 0;
-    return this.getTasksByIds(ops.filter((op) => op.action !== "delete").map((op) =>
-      op.action === "create" ? result.created_ids[created++] : op.id));
+    const tasks = this.getTasksByIds(ops.filter((op) => op.action !== "delete").map((op) =>
+      op.action === "create" ? result.created_ids[created++] : op.id).filter(Number.isSafeInteger));
+    return { tasks, result };
+  }
+
+  applyProposals(proposals) {
+    return proposals.length ? this.commitProposals(proposals).tasks : [];
   }
 
   applyProposal(proposal) {
@@ -1088,7 +1047,7 @@ export class AgentTaskDb {
               COUNT(*) AS total,
               SUM(CASE WHEN done = 1 THEN 1 ELSE 0 END) AS done
        FROM tasks
-       WHERE deleted_at IS NULL OR done = 1
+       WHERE (deleted_at IS NULL OR done = 1) AND status <> 'canceled'
        GROUP BY quadrant`,
     ).all();
     for (const r of quadRows) {
@@ -1106,7 +1065,7 @@ export class AgentTaskDb {
     const overdueRow = this.stmt(
       `SELECT COUNT(*) AS cnt
        FROM tasks
-       WHERE done = 0 AND deleted_at IS NULL AND due_at IS NOT NULL AND due_at < ?`,
+       WHERE done = 0 AND deleted_at IS NULL AND status <> 'canceled' AND due_at IS NOT NULL AND due_at < ?`,
     ).get(now);
     const overdue = Number(overdueRow?.cnt ?? 0);
 
@@ -1285,9 +1244,7 @@ export class AgentTaskDb {
     };
 
     const rows = this.stmt(
-      `SELECT id, title, description, quadrant, priority,
-              importance_score, urgency_score, done,
-              created_at, completed_at, due_at, recurrence, deleted_at
+      `SELECT ${TASK_COLUMNS}, deleted_at
        FROM tasks`,
     ).all();
 
@@ -1295,7 +1252,7 @@ export class AgentTaskDb {
       const isDeleted = row.deleted_at !== null && row.deleted_at !== undefined;
       if (isDeleted) deletedCount++;
       const isDone = Number(row.done) !== 0;
-      if (isDeleted && !isDone) continue;
+      if (row.status === "canceled" || (isDeleted && !isDone)) continue;
 
       const task = rowToTask(row);
       const qBucket = byQuad[task.quadrant];
@@ -1594,7 +1551,7 @@ export class AgentTaskDb {
     };
   }
 
-  executeBatchOps(ops, preview = false) {
+  executeBatchOps(ops, preview = false, options = {}) {
     if (!Array.isArray(ops) || ops.length === 0) throw new Error("ops 不能为空");
     if (ops.length > 100) throw new Error("单次批量操作不能超过 100 条");
 
@@ -1605,11 +1562,34 @@ export class AgentTaskDb {
     const deletedIds = [];
     const restoredIds = [];
     const spawnedTasks = [];
+    const createdGroupIds = [];
     const refs = new Map();
+    // Only a create-only history plan may need forward dependency refs.
+    // Write parents immediately so duplicate checks still see sibling steps.
+    const createOnly = ops.every(op => ["create", "create_group"].includes(op?.action));
+    const deferredDeps = [];
 
     this.conn.exec("BEGIN IMMEDIATE");
     try {
+      const key = preview ? null : options.idempotency_key;
+      const request = preview || key != null || options.preconditions != null ? fingerprint(ops) : null;
+      if (key != null) {
+        const cached = lookupReceipt(this, key, request);
+        if (cached) {
+          this.conn.exec("ROLLBACK");
+          return cached;
+        }
+      }
+      const versions = preview || options.preconditions != null ? preconditions(this, ops, request) : null;
+      if (!preview && options.preconditions != null) verify(options.preconditions, versions);
+      this.lastStamp = Math.max(this.lastStamp, this.stmt(WATERMARK).get().wm);
       const before = preview ? this.getTasks() : null;
+      for (const op of ops) {
+        if (op.expected_updated_at != null && this.stmt("SELECT updated_at FROM tasks WHERE id=? AND deleted_at IS NULL")
+          .get(op.id ?? op.task_id ?? null)?.updated_at !== op.expected_updated_at) {
+          throw new Error("任务已变化，请刷新后重新预演");
+        }
+      }
       for (let idx = 0; idx < ops.length; idx++) {
         const op = ops[idx] || {};
         const action = String(op.action ?? "").trim().toLowerCase();
@@ -1619,7 +1599,18 @@ export class AgentTaskDb {
           throw new Error("删除或恢复时不能同时设置任务关系，请单独使用 update");
         }
 
-        if (action === "create") {
+        if (op.origin_id != null && action !== "create") throw new Error("仅创建任务时可指定来源");
+        if (op.note != null && action !== "add_note") throw new Error("请用 add_note 添加备注");
+        if (action === "create_group") {
+          if (createdGroupIds.length) throw new Error("每批最多新建一个任务组");
+          createdGroupIds.push(createGroup(this, op, this.nextStamp(), device));
+        } else if (action === "archive_group") {
+          archiveGroup(this, op, this.nextStamp(), device);
+        } else if (action === "add_note") {
+          if (!targetId) throw new Error("缺少任务 id");
+          addAgentNote(this, targetId, op.note, this.nextStamp(), device);
+          updatedIds.push(targetId);
+        } else if (action === "create") {
           const input = normalizeCreateInput(op);
           const now = this.nextStamp();
           const uid = crypto.randomUUID();
@@ -1643,15 +1634,24 @@ export class AgentTaskDb {
             input.recurrence,
           );
           const id = Number(info.lastInsertRowid);
-          writeLinks(this, id, op, refs, now, device);
+          if (createOnly && op.origin_id != null && Array.isArray(op.depends_on_ids) &&
+              op.depends_on_ids.some(dep => typeof dep === "string" && dep.startsWith("@") && !refs.has(dep.slice(1)))) {
+            deferredDeps.push({ id, now, depends_on_ids: op.depends_on_ids });
+            writeLinks(this, id, { ...op, depends_on_ids: undefined }, refs, now, device);
+          } else {
+            writeLinks(this, id, op, refs, now, device);
+          }
           registerRef(refs, op.ref, id);
+          initFields(this, id, op, now, device, createdGroupIds[0]);
           createdIds.push(id);
-        } else if (action === "update" || action === "move" || action === "complete") {
+        } else if (["update", "move", "complete", "set_status", "move_to_group"].includes(action)) {
+          if (action === "set_status" && op.status == null) throw new Error("缺少 status");
+          if (action === "move_to_group" && op.group_id === undefined) throw new Error("缺少 group_id");
           if (!Number.isFinite(targetId)) throw new Error(`第 ${idx + 1} 项 ${action} 缺少 id`);
           const row = this.stmt(
             `SELECT id, uid, title, description, quadrant, priority,
                     importance_score, urgency_score, done, created_at,
-                    completed_at, due_at, recurrence
+                    completed_at, due_at, recurrence, status
              FROM tasks WHERE id = ? AND deleted_at IS NULL`,
           ).get(targetId);
           if (!row) throw new Error(`第 ${idx + 1} 项任务 #${targetId} 不存在或已被删除`);
@@ -1705,21 +1705,15 @@ export class AgentTaskDb {
           }
 
           writeLinks(this, targetId, op, refs, now, device);
-          const targetDone =
-            action === "complete"
-              ? op.done !== undefined
-                ? Boolean(op.done)
-                : true
-              : typeof op.done === "boolean"
-                ? op.done
-                : null;
-          if (targetDone !== null && targetDone !== existing.done) {
+          const status = nextStatus(existing.status, op.status, action === "complete" ? op.done ?? true : op.done);
+          const changed = existing.status !== status;
+          applyFields(this, targetId, changed ? { ...op, status } : op, status, createdGroupIds[0], now, device);
+          if (changed) {
+            const targetDone = status === "done";
             const doneStamp = this.nextStamp();
-            const completedAt = targetDone ? doneStamp : null;
-            this.stmt(
-              `UPDATE tasks SET done = ?, completed_at = ?, updated_at = ?, updated_by = ?
-               WHERE id = ? AND deleted_at IS NULL`,
-            ).run(targetDone ? 1 : 0, completedAt, doneStamp, device, targetId);
+            this.stmt("UPDATE tasks SET done=?, completed_at=?, updated_at=?, updated_by=?, status=? WHERE id=?")
+              .run(Number(targetDone), targetDone ? doneStamp : null, doneStamp, device, status, targetId);
+            this.recordTaskEvent(targetId, "status_changed", existing.status, status, doneStamp);
             if (existing.done && !targetDone) {
               this.recordTaskEvent(targetId, "reopened", "1", "0", doneStamp);
             } else if (!existing.done && targetDone && newRec) {
@@ -1750,6 +1744,7 @@ export class AgentTaskDb {
                   );
                   spawnedTasks.push({
                     id: Number(info.lastInsertRowid), plan: null,
+                    ...initFields(this, Number(info.lastInsertRowid), {}, nextNow, device),
                     title: newTitle,
                     description: newDesc,
                     quadrant: newQ,
@@ -1793,15 +1788,17 @@ export class AgentTaskDb {
           throw new Error(`第 ${idx + 1} 项不支持的操作类型: ${action}`);
         }
       }
+      for (const { id, now, depends_on_ids } of deferredDeps) {
+        writeLinks(this, id, { depends_on_ids }, refs, now, device);
+      }
       if (ops.some(hasLinks)) buildPlans(this, true, refs);
       if (preview) {
         const result = previewChanges(before, this.getTasks(), [...createdIds, ...spawnedTasks.map((t) => t.id)],
           [...createdIds, ...updatedIds, ...deletedIds, ...restoredIds]);
         this.conn.exec("ROLLBACK");
-        return result;
+        return { ...result, preconditions: versions };
       }
-      this.conn.exec("COMMIT");
-      return {
+      const result = {
         ok: true,
         applied: ops.length,
         created_ids: createdIds,
@@ -1809,7 +1806,14 @@ export class AgentTaskDb {
         deleted_ids: deletedIds,
         restored_ids: restoredIds,
         spawned_tasks: spawnedTasks,
+        ...(createdGroupIds.length ? { created_group_ids: createdGroupIds } : {}),
       };
+      if (key != null) {
+        this.stmt("INSERT INTO batch_receipts(request_key,fingerprint,result,created_at) VALUES(?,?,?,?)")
+          .run(key, request, JSON.stringify(result), Date.now());
+      }
+      this.conn.exec("COMMIT");
+      return result;
     } catch (err) {
       this.conn.exec("ROLLBACK");
       throw err;

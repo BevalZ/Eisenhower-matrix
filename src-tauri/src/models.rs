@@ -42,6 +42,8 @@ pub struct TaskPlan {
     pub child_ids: Vec<i64>,
     pub dependent_ids: Vec<i64>,
     pub blocked_by_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canceled_dependency_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +66,14 @@ pub struct Task {
     pub recurrence: Option<String>,
     #[serde(default)]
     pub plan: Option<TaskPlan>,
+    pub status: String,
+    pub note_count: i64,
+    pub group_id: Option<String>,
+    pub archived_at: Option<i64>,
+    pub group_archived_at: Option<i64>,
+    pub updated_at: i64,
+    pub origin_id: Option<i64>,
+    pub has_origin: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +90,8 @@ pub struct TaskInput {
     pub recurrence: Option<String>,
     #[serde(flatten)]
     pub links: TaskLinkPatch,
+    #[serde(flatten)]
+    pub workspace: WorkspacePatch,
 }
 
 /// Fields editable after creation.
@@ -96,6 +108,8 @@ pub struct TaskUpdate {
     pub recurrence: Option<String>,
     #[serde(flatten)]
     pub links: TaskLinkPatch,
+    #[serde(flatten)]
+    pub workspace: WorkspacePatch,
 }
 
 /// One row of a drag-and-drop reorder: the task's new quadrant and priority.
@@ -427,6 +441,8 @@ pub struct BackupTask {
     pub recurrence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<StoredLinks>,
+    #[serde(flatten)]
+    pub workspace: StoredWorkspace,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -434,6 +450,8 @@ pub struct BackupData {
     pub version: u32,
     pub exported_at: i64,
     pub tasks: Vec<BackupTask>,
+    #[serde(default)]
+    pub workspace: WorkspaceData,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -459,10 +477,12 @@ pub struct SyncTask {
     pub recurrence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<StoredLinks>,
+    #[serde(flatten)]
+    pub workspace: StoredWorkspace,
 }
 
-/// Sync payload schema. 0 = before due dates, 1 = has `due_at`, 2 = has `recurrence`, 3 = UID-based links.
-pub const SYNC_SCHEMA: u32 = 3;
+/// Sync payload schema. 0 = before due dates, 1 = has `due_at`, 2 = has `recurrence`, 3 = UID-based links, 4 = stages, comments, groups and origins.
+pub const SYNC_SCHEMA: u32 = 4;
 
 /// AI 配置随同步一起走，这样换设备不必重新填一遍 Key。
 /// `api_key` 只在用户允许「同步 AI 密钥」时才有值，且是**明文**，会落在 WebDAV 文件里。
@@ -487,6 +507,8 @@ pub struct SyncAiSettings {
 pub struct SyncEnvelope {
     pub device_id: String,
     pub tasks: Vec<SyncTask>,
+    #[serde(default)]
+    pub workspace: WorkspaceData,
     /// Old peers don't send this, so it defaults to 0.
     #[serde(default)]
     pub schema: u32,
@@ -670,6 +692,8 @@ pub struct AgentTaskCreate {
     pub tags: Option<Vec<String>>,
     #[serde(flatten)]
     pub links: TaskLinkPatch,
+    #[serde(flatten)]
+    pub workspace: WorkspacePatch,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -694,9 +718,11 @@ pub struct AgentTaskPatch {
     pub tags: Option<Vec<String>>,
     #[serde(flatten)]
     pub links: TaskLinkPatch,
+    #[serde(flatten)]
+    pub workspace: WorkspacePatch,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentBatchOp {
     /// "create" | "update" | "move" | "complete" | "delete" | "restore"
     pub action: String,
@@ -726,9 +752,11 @@ pub struct AgentBatchOp {
     pub tags: Option<Vec<String>>,
     #[serde(flatten)]
     pub links: TaskLinkPatch,
+    #[serde(flatten)]
+    pub workspace: WorkspacePatch,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentBatchResult {
     pub ok: bool,
     pub applied: usize,
@@ -737,6 +765,8 @@ pub struct AgentBatchResult {
     pub deleted_ids: Vec<i64>,
     pub restored_ids: Vec<i64>,
     pub spawned_tasks: Vec<Task>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_group_ids: Vec<String>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -780,6 +810,8 @@ pub struct AgentProposal {
     pub reason: String,
     #[serde(flatten)]
     pub links: TaskLinkPatch,
+    #[serde(flatten)]
+    pub workspace: WorkspacePatch,
 }
 
 fn default_proposal_action() -> String {
@@ -843,6 +875,8 @@ impl Default for AgentPopupPayload {
 /// Submitted from the `agent-popup` frontend back to Rust & waiting Agent callers.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentPopupSubmitInput {
+    pub preconditions: Option<crate::batch_guard::Preconditions>,
+    pub idempotency_key: Option<String>,
     #[serde(default)]
     pub session_id: String,
     /// "submitted" | "cancelled" | "message"
@@ -873,6 +907,12 @@ pub struct AgentPopupSubmission {
     pub selected_task_ids: Vec<i64>,
     pub selected_tasks: Vec<Task>,
     pub applied_tasks: Vec<Task>,
+    #[serde(default)]
+    pub applied_count: usize,
+    #[serde(default)]
+    pub created_group_ids: Vec<String>,
+    #[serde(default)]
+    pub deleted_ids: Vec<i64>,
     pub rejected_count: usize,
     pub errors: Vec<String>,
     pub submitted_at: i64,
@@ -1046,4 +1086,84 @@ mod tests {
         assert_eq!(label_for(-1.0, &IMPORTANCE_LABELS), IMPORTANCE_LABELS[0]);
         assert_eq!(label_for(9.0, &URGENCY_LABELS), URGENCY_LABELS[4]);
     }
+}
+
+impl Task {
+    pub fn actionable(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "in_progress")
+            && self.archived_at.is_none() && self.group_archived_at.is_none()
+            && self.plan.as_ref().is_none_or(|p| p.blocked_by_ids.is_empty())
+    }
+}
+
+/// A missing field preserves the current value. Explicit null removes membership.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspacePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option", skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<NoteInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredWorkspace {
+    pub status: Option<String>,
+    pub group_uid: Option<String>,
+    pub archived_at: Option<i64>,
+    pub origin_uid: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteInput {
+    pub body: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub reusable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskComment {
+    pub uid: String,
+    pub task_uid: String,
+    pub body: String,
+    pub kind: String,
+    pub author: String,
+    pub reusable: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub updated_by: String,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskGroup {
+    pub uid: String,
+    pub name: String,
+    pub goal: String,
+    pub archived_at: Option<i64>,
+    pub updated_at: i64,
+    pub updated_by: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceData {
+    pub comments: Vec<TaskComment>,
+    pub groups: Vec<TaskGroup>,
 }

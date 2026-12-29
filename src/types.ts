@@ -10,9 +10,20 @@ export interface TaskPlan extends Required<TaskLinks> {
   child_ids: number[];
   dependent_ids: number[];
   blocked_by_ids: number[];
+  canceled_dependency_ids?: number[];
 }
 
+export type TaskStatus = "pending" | "in_progress" | "waiting" | "in_review" | "done" | "canceled";
+
 export interface Task {
+  status?: TaskStatus;
+  note_count?: number;
+  group_id?: string | null;
+  archived_at?: number | null;
+  group_archived_at?: number | null;
+  updated_at?: number;
+  origin_id?: number | null;
+  has_origin?: boolean;
   plan?: TaskPlan | null;
   id: number;
   title: string;
@@ -29,6 +40,8 @@ export interface Task {
 }
 
 export interface TaskInput extends TaskLinks {
+  group_id?: string | null;
+  status?: TaskStatus;
   title: string;
   description: string;
   quadrant: Quadrant;
@@ -40,6 +53,10 @@ export interface TaskInput extends TaskLinks {
 }
 
 export interface TaskUpdate extends TaskLinks {
+  status?: TaskStatus;
+  group_id?: string | null;
+  expected_updated_at?: number;
+  archived?: boolean;
   id: number;
   title: string;
   description: string;
@@ -190,7 +207,7 @@ export interface LearningStats {
 
 export type AgentPopupMode = "board" | "focus" | "review" | "pick";
 
-export type AgentProposalAction = "create" | "update" | "complete" | "delete" | "move";
+export type AgentProposalAction = "create" | "update" | "complete" | "delete" | "move" | "set_status" | "add_note" | "move_to_group" | "create_group" | "archive_group";
 
 export interface AgentBridgeStatus {
   running: boolean;
@@ -203,6 +220,15 @@ export interface AgentBridgeStatus {
 }
 
 export interface AgentProposal extends TaskLinks<number | string> {
+  status?: TaskStatus;
+  group_id?: string | null;
+  archived?: boolean;
+  note?: { body: string; kind?: string; reusable?: boolean };
+  expected_updated_at?: number;
+  origin_id?: number;
+  origin_updated_at?: number;
+  target_id?: number;
+  target_updated_at?: number;
   ref?: string;
   id: string;
   action: AgentProposalAction;
@@ -234,7 +260,33 @@ export interface AgentPopupPayload {
   created_at: number;
 }
 
+export interface BatchPreconditions {
+  request: string;
+  versions: Record<string, string>;
+}
+
+export interface PreviewState {
+  actionable: boolean;
+  state: "ready" | "blocked" | "done" | "canceled";
+  status: TaskStatus;
+  note_count: number;
+  quadrant: Quadrant;
+  priority: number;
+  archived: boolean;
+  due_at: number | null;
+  plan: TaskPlan | null;
+}
+
+export interface PreviewResult {
+  preconditions: BatchPreconditions;
+  provisional_ids: number[];
+  affected_count: number;
+  changes: { id: number; title: string; before: PreviewState | null; after: PreviewState | null }[];
+}
+
 export interface AgentPopupSubmitInput {
+  preconditions?: BatchPreconditions;
+  idempotency_key?: string;
   session_id: string;
   action: "submitted" | "cancelled" | "message";
   note: string;
@@ -251,6 +303,9 @@ export interface AgentPopupSubmission {
   selected_task_ids: number[];
   selected_tasks: Task[];
   applied_tasks: Task[];
+  applied_count?: number;
+  created_group_ids?: string[];
+  deleted_ids?: number[];
   rejected_count: number;
   errors: string[];
   submitted_at: number;

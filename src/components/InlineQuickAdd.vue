@@ -2,22 +2,20 @@
 import { nextTick, onMounted, ref } from "vue";
 import { parseQuickCapture } from "../quickCapture";
 import { useTaskMutations } from "../composables/useTaskMutations";
-import type { Quadrant } from "../types";
+import { useToast } from "../composables/useToast";
+import type { TaskGroup } from "../taskWorkspace";
+import { UNSCORED, type Quadrant } from "../types";
 
-const props = defineProps<{ quadrant: Quadrant }>();
+const props = defineProps<{ quadrant: Quadrant; group?: TaskGroup }>();
 const emit = defineEmits<{ close: []; "open-wizard": [] }>();
 
 const { createTask } = useTaskMutations();
+const { showError } = useToast();
 const text = ref("");
 const saving = ref(false);
 const inputEl = ref<HTMLInputElement | null>(null);
 
-const DEFAULT_SCORES: Record<Quadrant, [number, number, number]> = {
-  1: [85, 4.5, 4.5],
-  2: [65, 4.5, 2.0],
-  3: [45, 2.0, 4.5],
-  4: [25, 2.0, 2.0],
-};
+const INLINE_PRIORITY: Record<Quadrant, number> = { 1: 85, 2: 65, 3: 45, 4: 25 };
 
 async function focusInput() {
   await nextTick();
@@ -37,21 +35,23 @@ async function submit() {
   try {
     const parsed = parseQuickCapture(raw);
     const targetQ: Quadrant = parsed.quadrant ?? props.quadrant;
-    const [priority, imp, urg] = DEFAULT_SCORES[targetQ];
     await createTask({
+      group_id: props.group?.uid,
       title: parsed.title || raw,
       description: "",
       quadrant: targetQ,
-      priority,
-      importance_score: imp,
-      urgency_score: urg,
+      priority: INLINE_PRIORITY[targetQ],
+      importance_score: UNSCORED,
+      urgency_score: UNSCORED,
       due_at: parsed.dueAt,
       recurrence: parsed.recurrence,
     });
     text.value = "";
-    await focusInput();
+  } catch (err) {
+    showError("添加任务失败", err);
   } finally {
     saving.value = false;
+    await focusInput();
   }
 }
 
@@ -66,7 +66,7 @@ defineExpose({ focusInput });
       class="inline-input"
       type="text"
       :disabled="saving"
-      placeholder="写下任务，回车添加（可带 明天 18:00、每周）…"
+      :placeholder="group ? '添加到「' + group.name + '」' : '写下任务，回车添加（可带 明天 18:00、每周）…'"
       @keydown.esc.stop.prevent="emit('close')"
       @blur="onBlur"
     />

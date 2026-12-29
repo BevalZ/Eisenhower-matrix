@@ -11,6 +11,7 @@ import {
   type AgentPopupSubmitInput,
   type AgentProposal,
   type AgentProposalAction,
+  type PreviewResult,
   type Quadrant,
   type Task,
 } from "./types";
@@ -31,6 +32,7 @@ export interface AgentPopupTransport {
   toggleTaskDone(id: number): Promise<void>;
   moveTaskQuadrant(task: Task, quadrant: Quadrant): Promise<void>;
   deleteTask(id: number): Promise<void>;
+  previewPopup(proposals: AgentProposal[]): Promise<PreviewResult>;
   submitPopup(input: AgentPopupSubmitInput): Promise<AgentPopupSubmission>;
   closePopup(): Promise<void>;
   expandToMain(): Promise<void>;
@@ -52,7 +54,7 @@ export function clampQuadrant(q: unknown, fallback: Quadrant = 2): Quadrant {
   return fallback;
 }
 
-const VALID_ACTIONS = new Set<AgentProposalAction>(["create", "update", "complete", "delete", "move"]);
+const VALID_ACTIONS = new Set<AgentProposalAction>(["create", "update", "complete", "delete", "move", "add_note", "set_status", "move_to_group", "create_group", "archive_group"]);
 
 export function normalizeProposal(raw: Partial<AgentProposal>, index: number): AgentProposal {
   const action: AgentProposalAction =
@@ -70,6 +72,15 @@ export function normalizeProposal(raw: Partial<AgentProposal>, index: number): A
     description: raw.description ?? (action === "create" ? "" : null),
     quadrant: action === "create" || raw.quadrant != null ? quadrant : null,
     priority: raw.priority ?? (action === "create" ? priority : null),
+    status: raw.status,
+    group_id: raw.group_id,
+    archived: raw.archived,
+    note: raw.note,
+    expected_updated_at: raw.expected_updated_at,
+    origin_id: raw.origin_id,
+    origin_updated_at: raw.origin_updated_at,
+    target_id: raw.target_id,
+    target_updated_at: raw.target_updated_at,
     ref: raw.ref,
     parent_id: raw.parent_id,
     depends_on_ids: raw.depends_on_ids,
@@ -86,8 +97,19 @@ export function normalizeProposal(raw: Partial<AgentProposal>, index: number): A
 /** Deselecting a new task must not leave an accepted proposal pointing to it. */
 export function missingProposalRef(accepted: AgentProposal[]): string | null {
   const created = new Set<string>();
+  const future = new Set(accepted.every(p => p.action === "create" || p.action === "create_group")
+    ? accepted.filter(p => p.action === "create" && p.ref).map(p => "@" + p.ref)
+    : []);
+  let newGroup = false;
   for (const p of accepted) {
-    for (const target of [p.parent_id, ...(p.depends_on_ids ?? []), ...(p.related_ids ?? [])]) {
+    if (p.action === "create_group") newGroup = true;
+    if (p.group_id === "@new" && !newGroup) return "@new";
+    if (typeof p.parent_id === "string" && !created.has(p.parent_id)) return p.parent_id;
+    for (const target of p.depends_on_ids ?? []) {
+      if (typeof target === "string" && !created.has(target) &&
+          !(p.origin_id != null && p.action === "create" && future.has(target))) return target;
+    }
+    for (const target of p.related_ids ?? []) {
       if (typeof target === "string" && !created.has(target)) return target;
     }
     if (p.action === "create" && p.ref) created.add(`@${p.ref}`);
@@ -134,6 +156,7 @@ export function filterPopupTasks(tasks: Task[], options: PopupFilterOptions): Ta
 
   return tasks.filter((task) => {
     if (idSet && !idSet.has(task.id)) return false;
+    if (task.status === "canceled") return false;
     if (!options.includeDone && task.done) return false;
     if (options.quadrant === "overdue") {
       if (task.done || task.due_at === null || task.due_at >= now) return false;
@@ -257,6 +280,12 @@ export function createHttpTransport(baseUrl: string, token: string): AgentPopupT
     async deleteTask(id) {
       await request(`/v1/tasks/${id}`, { method: "DELETE" });
     },
+    async previewPopup(proposals) {
+      return request<PreviewResult>("/v1/popup/preview", {
+        method: "POST",
+        body: JSON.stringify({ accepted_proposals: proposals }),
+      });
+    },
     async submitPopup(input) {
       return await request<AgentPopupSubmission>("/v1/popup/submit", {
         method: "POST",
@@ -363,6 +392,9 @@ export function createTauriTransport(): AgentPopupTransport {
     },
     async deleteTask(id) {
       await invoke("delete_task", { id });
+    },
+    async previewPopup(proposals) {
+      return invoke<PreviewResult>("preview_agent_popup_result", { proposals });
     },
     async submitPopup(input) {
       return await invoke<AgentPopupSubmission>("submit_agent_popup_result", { input });

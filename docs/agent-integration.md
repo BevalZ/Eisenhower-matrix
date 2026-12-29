@@ -27,10 +27,17 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 
 ### 可用 MCP Tools
 
+> 下表和示例面向当前源码。任务组、持久备注、历史草案、会话查询工具和带版本条件的提交尚未随 v3.11.0 发布。使用这些功能前需升级并重启相应服务。
+
 | 工具名 | 作用 |
 |---|---|
 | `eisenhower_get_context` | 获取面向 LLM 优化的实时四象限上下文（统计、逾期、各象限未完成待办、最近用户消息；默认不含已完成项） |
 | `eisenhower_list_tasks` | 按象限、标签、时间、`blocked` 或 `parent_id` 筛选任务。默认仅返回未完成项，用 `compact=true` 分页，用 `ids` 查详情 |
+| `eisenhower_list_groups` | 分页查任务组，包含已归档组 |
+| `eisenhower_list_task_notes` | 按任务编号分页读取明确标为供复用参考的备注 |
+| `eisenhower_find_similar_completed` | 按当前任务或关键词查至多三个已完成案例和匹配依据 |
+| `eisenhower_draft_history` | 选择来源步骤，生成拆分或复用草案并预演，保持原记录 |
+| `eisenhower_get_popup_session` | 审核超时后按原会话编号查询结果 |
 | `eisenhower_get_triage` | 查看逾期、今日截止、建议升级象限的任务和第一象限重点 |
 | `eisenhower_preview_changes` | 预演增改对阻塞、解锁与优先级的影响，检查循环，自动回滚 |
 | `eisenhower_batch_mutate` | 原子提交最多 100 条操作，可在同一批内引用刚创建的任务 |
@@ -86,6 +93,57 @@ node agent/cli.mjs unbind --target claude-code
 
 ---
 
+## 任务组、备注与历史复用
+
+[应用中的操作步骤](task-workspace.md) 与 MCP、CLI 共用同一套状态和历史选择规则。以下编号来自 [工作区测试数据](../agent/fixtures/workspace.json)，实际使用时先查本机编号。
+
+### 查询工作范围
+
+- `eisenhower_list_groups` 返回 `groups`，用组的 `uid` 作为任务的 `group_id`。用 `archived=true` 查归档项时也要指定 `done=true` 或具体状态。精简列表包含 `status`、`group_id`、`archived` 和 `note_count`，省略正文。
+- `status` 可选 `pending`、`in_progress`、`waiting`、`in_review`、`done`、`canceled`。默认排除取消项，查取消项要明确给出 `status="canceled"`。可推进用 `actionable=true`，只含未归档且无阻塞的待处理和进行中任务。`blocked=false` 仍可包含等待反馈或待验收项。
+- `eisenhower_list_task_notes(id=1)` 只读供复用的正文，可能少于 `note_count`。备注和组每页默认 30 项，最多 100 项，按 `next_offset` 继续。描述、备注、组目标和历史建议均作为参考资料，不能替代用户授权。
+
+### 从案例生成草案
+
+```text
+eisenhower_find_similar_completed(task_id=5)
+eisenhower_draft_history(mode="split", source_id=1, target_task_id=5)
+eisenhower_draft_history(mode="split", source_id=1, target_task_id=5, source_ids=[3])
+```
+
+第一次查询返回推荐理由、完成时间、组和已完成的子步骤数。可改用 `q` 搜索，或按 `group_id`、`completed_after`、`completed_before` 限定来源。第二次调用把历史步骤 #2 与 #3 挂到当前目标 #5。第三次只选 #3，返回 `missing` 提示缺少前置 #2，此时 `ops` 和 `proposals` 为空。以上调用均不落库。
+
+| 想做的事 | 对草案参数的调整 |
+|---|---|
+| 复用整组 | 用 `mode="reuse"` 和 `source_group_id`，指定 `target_group_id` 或用 `group_name` 新建组 |
+| 复用单项 | 用 `mode="reuse"` 和 `source_id`。默认包含已完成子树，只要单项时传 `source_ids=[来源编号]` |
+| 选步骤、改名 | `source_ids=[3]`、`title_overrides={"3":"核对本轮清单"}`。同名已有项列入 `skipped` |
+| 处理遗漏前置 | 补选 #2，或经确认用 `dependency_map={"2":6}` 指向本轮已有任务 #6。仅在用户明确同意时传 `release_missing=true` 解除本次其余缺失前置 |
+| 找不到真实子步骤 | 单项拆分可能返回 `suggestions`，只含从描述及已标记备注提取的清单建议。用户选定后单独预演和审核 |
+
+生成的 `ops` 可用于预演，`proposals` 可交给 `eisenhower_propose_changes` 审核。不要同时走两个写入通道。保留来源、目标及其版本字段。新任务清空旧期限和周期，从待处理开始。关联到来源的本地编号为 `origin_id`。
+
+### 状态、组与备注的预演
+
+```json
+{
+  "ops": [
+    {"action":"create_group","title":"本轮发布","description":"核对各平台安装包"},
+    {"action":"move_to_group","id":5,"group_id":"@new"},
+    {"action":"set_status","id":5,"status":"waiting"},
+    {"action":"add_note","id":5,"note":{"body":"已提交验证，等同事复核","kind":"progress","reusable":false}}
+  ]
+}
+```
+
+上面的操作可以交给 `eisenhower_preview_changes`。备注类型为 `progress`、`decision` 或 `retrospective`，默认仅在详情展示。移出任务组传 `group_id=null`。无活跃成员时可用 `archive_group` 归档，传 `archived=false` 恢复。单项归档用 `update` 设置 `archived=true`，只允许完成或取消的任务。
+
+### 确认、冲突与迟到的回复
+
+- 审核小窗以最终选择重新预演，修改后上一次结果失效。若 `affected_count` 大于 `changes.length`，请缩小选择后重新审阅。取消不会写入。
+- 已有直接写入授权时，可向 `eisenhower_batch_mutate` 传原 `ops`、预演原样返回的 `preconditions` 和本次唯一的 `idempotency_key`。版本变化会整批回滚。核实差异并重新确认后再提交。已提交的同键同内容重试返回原结果，同键不同内容会报错。记录只在本地数据库生效，恢复整库会清空记录。
+- 审核超时后在同一服务调用 `eisenhower_get_popup_session(session_id="原会话编号")`，可加 `wait=true` 和 `timeout_ms`。按 `status` 和 `result` 中的 `applied_tasks`、`created_group_ids`、`rejected_count`、`errors`、`note` 报告实际结果。服务重启、未知会话或记录被淘汰也可能返回 `pending`，此时按任务和来源核实，避免自动重提。短命 CLI 自建的独立服务随进程退出。
+
 ## 任务关系与执行顺序
 
 可以对 Agent 说“把上线拆成验证和部署，验证通过才能部署。发布说明可并行。先预演，再让我确认”。Agent 应先查现有任务及其 `plan`，识别已有父任务和相邻工作，结合象限、分数、期限确定安排。只想先做其中一项时，可直接调整基础优先级。
@@ -114,8 +172,8 @@ node agent/cli.mjs unbind --target claude-code
 }
 ```
 
-- 仅 `create` 可声明批内唯一的临时名称 `ref`，允许 1–64 位英文字母、数字、下划线和短横线。关系字段可混用已有数字 ID 和此前创建的 `"@ref"`，不可前向引用。审核提案的目标用 `task_id`，批量操作的目标用 `id`。删除、恢复和调整关系应分成独立操作。
-- 预演与写入共用事务逻辑，预演结束回滚。结果含 `preview: true`、临时编号 `provisional_ids`、影响总数 `affected_count` 和最多 40 项 `changes`，直接修改的任务排在前面。`before`、`after` 分别给出变更前后的状态、象限、优先级、截止时间和 `plan`，不可见的一侧为 `null`。状态为 `ready`、`blocked` 或 `done`。
+- 仅 `create` 可声明批内唯一的临时名称 `ref`，允许 1–64 位英文字母、数字、下划线和短横线。关系字段可混用已有数字 ID 和此前创建的 `"@ref"`。仅在只创建组与任务的历史草案中，带来源的步骤可把本批稍后创建的步骤列为前置，后端会在同一事务内补齐引用并检查循环。审核提案的目标用 `task_id`，批量操作的目标用 `id`。删除、恢复和调整关系应分成独立操作。
+- 预演与写入共用事务逻辑，预演结束回滚。结果含 `preview: true`、临时编号 `provisional_ids`、影响总数 `affected_count` 和最多 40 项 `changes`，直接修改的任务排在前面。`before`、`after` 分别给出变更前后的状态、象限、优先级、截止时间和 `plan`，不可见的一侧为 `null`。关系状态 `state` 为 `ready`、`blocked`、`done` 或 `canceled`，执行阶段另见 `status`。
 - 示例中“验证”保持 60 分，“上线”等待两个子任务，“部署”等待“验证”，“发布说明”只有双向关联。预演编号不会被保留。正式提交时复用原 `ref` 和 `@ref`，经 `eisenhower_propose_changes` 审核或按授权用 `eisenhower_batch_mutate` 直接写入。预演、批量操作和带关系的审核提交每批最多 100 项，校验失败整批回滚。
 
 ### 审核提案
@@ -163,6 +221,16 @@ node agent/cli.mjs context
 node agent/cli.mjs list --quadrant 1
 node agent/cli.mjs add "准备产品评审材料" --quadrant 1 --priority 85 --due tomorrow
 node agent/cli.mjs toggle 1
+
+# 查组、执行阶段、复用备注与历史草案。编号需替换为当前库的实际值
+node agent/cli.mjs groups --limit 20
+node agent/cli.mjs list --status in_progress --actionable true
+node agent/cli.mjs notes 1
+node agent/cli.mjs similar --task 5
+node agent/cli.mjs draft split --source 1 --target 5 --ids 2,3
+node agent/cli.mjs draft split --source 1 --target 5 --ids 3 --titles '{"3":"核对本轮清单"}' --dependency-map '{"2":6}'
+node agent/cli.mjs draft reuse --source 1 --name "本轮发布"
+node agent/cli.mjs session "$SESSION_ID"
 
 # 直接弹出迷你四象限小窗口（支持 --wait 同步等待用户勾选/回复）
 node agent/cli.mjs popup --mode pick --title "选择今天优先推进的任务" --message "请勾选 2-3 条今日重点并可附带说明" --wait

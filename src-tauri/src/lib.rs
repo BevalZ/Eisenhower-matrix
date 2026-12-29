@@ -1,4 +1,6 @@
+mod batch_guard;
 mod models;
+mod workspace;
 mod planning;
 mod db;
 mod http;
@@ -57,6 +59,32 @@ async fn get_tasks_delta(
     state: tauri::State<'_, AppState>,
 ) -> Result<TaskDelta, String> {
     run_db(state, move |db| db.get_tasks_delta(generation, watermark)).await
+}
+
+#[tauri::command]
+async fn task_workspace(id: Option<i64>, references: Option<bool>, state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    run_db(state, move |db| {
+        let groups = db.groups()?;
+        let (notes,events) = if let Some(id) = id {
+            (db.notes(id,false,-1,0)?,db.get_task_events(id,200)?)
+        } else { (Vec::new(),Vec::new()) };
+        let references = if references.unwrap_or(false) { db.reference_notes(-1,0)? } else { Vec::new() };
+        Ok(serde_json::json!({ "groups":groups, "notes":notes, "events":events, "references":references }))
+    }).await
+}
+
+#[tauri::command]
+async fn save_task_note(id:i64,edit:Option<(String,i64,String)>,note:Option<NoteInput>,state:tauri::State<'_,AppState>) -> Result<(),String> {
+    run_db(state, move |db|db.save_note(id,edit,note)).await
+}
+
+#[tauri::command]
+async fn workspace_batch(ops: Vec<AgentBatchOp>, preview: bool, preconditions: Option<batch_guard::Preconditions>,
+    idempotency_key: Option<String>, state:tauri::State<'_,AppState>) -> Result<serde_json::Value,String> {
+    run_db(state, move |db| {
+        if preview { serde_json::to_value(db.preview_batch_ops(&ops)?) }
+        else { serde_json::to_value(db.commit_batch(&ops, preconditions.as_ref(), idempotency_key.as_deref())?) }.map_err(|e|e.to_string())
+    }).await
 }
 
 #[tauri::command]
@@ -772,6 +800,14 @@ fn get_agent_popup_state(state: tauri::State<AppState>) -> AgentPopupPayload {
 }
 
 #[tauri::command]
+async fn preview_agent_popup_result(
+    proposals: Vec<AgentProposal>,
+    state: tauri::State<'_, AppState>,
+) -> Result<planning::Preview, String> {
+    run_db(state, move |db| agent::preview_proposals(db, &proposals)).await
+}
+
+#[tauri::command]
 async fn submit_agent_popup_result(
     input: AgentPopupSubmitInput,
     state: tauri::State<'_, AppState>,
@@ -1047,8 +1083,8 @@ async fn sync_to_webdav(state: tauri::State<'_, AppState>) -> Result<SyncResult,
             webdav::WebdavDownload::Found { body, etag } => (Some(body), etag),
         };
 
-        let (incoming, schema, remote_ai) = db::parse_webdav_payload(remote_body.as_deref())?;
-        let applied = state.db.merge_remote(&incoming, schema)?;
+        let (incoming, schema, remote_ai,workspace) = db::parse_webdav_payload(remote_body.as_deref())?;
+        let applied = state.db.merge_workspace(&incoming, schema,&workspace)?;
         // AI 配置（含可选密钥）也一起合并：对端更晚保存的配置会覆盖本机。
         let ai_changed = match remote_ai.as_ref() {
             Some(ai) => secrets::apply_remote_ai(&state.db, ai)?,
@@ -1089,6 +1125,7 @@ async fn sync_to_webdav(state: tauri::State<'_, AppState>) -> Result<SyncResult,
         let tasks = state.db.sync_snapshot()?;
         let uploaded = tasks.iter().filter(|t| t.deleted_at.is_none()).count();
         let envelope = SyncEnvelope {
+            workspace: state.db.sync_workspace(0)?,
             device_id: state.db.device_id()?,
             tasks,
             schema: SYNC_SCHEMA,
@@ -1391,6 +1428,9 @@ pub fn run() {
             get_tasks_delta,
             create_task,
             toggle_task_done,
+            task_workspace,
+            save_task_note,
+            workspace_batch,
             delete_task,
             delete_tasks_batch,
             update_task,
@@ -1429,6 +1469,7 @@ pub fn run() {
             expand_from_agent_popup,
             get_agent_popup_state,
             submit_agent_popup_result,
+            preview_agent_popup_result,
             set_agent_popup_always_on_top,
             get_pending_update,
             get_update_status,
@@ -1716,6 +1757,7 @@ mod tests {
     fn auto_backup_writes_daily_snapshot_and_prunes_to_seven() {
         let db = Db::open_in_memory().unwrap();
         db.create_task(&TaskInput {
+            workspace: Default::default(),
             links: Default::default(),
             title: "backup-check".into(),
             description: String::new(),

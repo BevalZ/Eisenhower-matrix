@@ -83,6 +83,7 @@ pub fn normalize_create_input(raw: &AgentTaskCreate) -> TaskInput {
         urgency_score: urgency,
         due_at: raw.due_at,
         recurrence: raw.recurrence.clone(),
+        workspace: raw.workspace.clone(),
         links: raw.links.clone(),
     }
 }
@@ -117,7 +118,7 @@ impl PopupCoordinator {
         if self.current.session_id == id {
             self.current.waiting = false;
             if submission.action == "cancelled"
-                || (submission.action == "submitted" && submission.errors.is_empty())
+                || (submission.action == "submitted" && (submission.errors.is_empty() || submission.applied_count > 0))
             {
                 self.current.proposals.clear();
                 if self.current.mode == "review" {
@@ -149,6 +150,7 @@ pub struct AgentControl {
     running: Mutex<Option<RunningBridge>>,
     last_error: Arc<Mutex<String>>,
     popup: Mutex<PopupCoordinator>,
+    submit_lock: Mutex<()>,
     events: Mutex<VecDeque<AgentEvent>>,
     event_seq: AtomicU64,
 }
@@ -160,6 +162,7 @@ impl AgentControl {
             running: Mutex::new(None),
             last_error: Arc::new(Mutex::new(String::new())),
             popup: Mutex::new(PopupCoordinator::new()),
+            submit_lock: Mutex::new(()),
             events: Mutex::new(VecDeque::new()),
             event_seq: AtomicU64::new(0),
         }
@@ -317,6 +320,7 @@ impl AgentControl {
 
     /// Cancels the active waiting popup session if the user closes the window directly.
     pub fn cancel_active_if_waiting(&self) {
+        let _writer = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let active = {
             let guard = match self.popup.lock() {
                 Ok(g) => g,
@@ -339,6 +343,9 @@ impl AgentControl {
                 selected_task_ids: Vec::new(),
                 selected_tasks: Vec::new(),
                 applied_tasks: Vec::new(),
+                applied_count: 0,
+                created_group_ids: Vec::new(),
+                deleted_ids: Vec::new(),
                 rejected_count: 0,
                 errors: Vec::new(),
                 submitted_at: Utc::now().timestamp_millis(),
@@ -356,19 +363,38 @@ impl AgentControl {
     /// Apply accepted proposals (if any), collect selected tasks, record an Agent event,
     /// and wake any Agent caller waiting on this popup session.
     pub fn submit_popup(&self, db: &Db, input: AgentPopupSubmitInput) -> Result<AgentPopupSubmission, String> {
+        let _writer = self.submit_lock.lock().map_err(|e|e.to_string())?;
+        let session_id = if input.session_id.trim().is_empty() {
+            self.current_popup().session_id
+        } else {
+            input.session_id.trim().to_owned()
+        };
+        if !session_id.is_empty() {
+            if let Some(old) = self.get_submission(&session_id) {
+                if old.action == "cancelled" || (old.action=="submitted" && (old.errors.is_empty() || old.applied_count > 0)) {
+                    return Ok(old);
+                }
+            }
+        }
         let mut applied_tasks = Vec::new();
+        let mut applied_count = 0;
+        let mut created_group_ids = Vec::new();
+        let mut deleted_ids = Vec::new();
         let mut errors = Vec::new();
-        let mut mutated = false;
 
-        if input.action != "cancelled" && !input.accepted_proposals.is_empty() {
+        if (input.action.is_empty() || input.action=="submitted") && !input.accepted_proposals.is_empty() {
             // Linked proposals form a unit. A deselected @ref must not leave
             // orphaned tasks or partially modify the existing board.
-            let linked = input.accepted_proposals.iter().any(|p| p.links.changed() || p.links.alias.is_some());
+            let linked = input.preconditions.is_some() || input.idempotency_key.is_some()
+                || input.accepted_proposals.iter().any(|p| p.links.changed() || p.links.alias.is_some()
+                || p.workspace.group_id.is_some() || p.workspace.origin_id.is_some() || p.action=="create_group");
             let size = if linked { input.accepted_proposals.len() } else { 1 };
             for group in input.accepted_proposals.chunks(size) {
-                match apply_proposals(db, group) {
-                    Ok(tasks) => {
-                        mutated = true;
+                match apply_proposals(db, group, input.preconditions.as_ref(), input.idempotency_key.as_deref()) {
+                    Ok((tasks, result)) => {
+                        applied_count += result.applied;
+                        created_group_ids.extend(result.created_group_ids);
+                        deleted_ids.extend(result.deleted_ids);
                         applied_tasks.extend(tasks);
                     }
                     Err(err) => errors.push(err),
@@ -376,17 +402,11 @@ impl AgentControl {
             }
         }
 
-        if mutated {
+        if applied_count > 0 {
             notify_tasks_changed();
         }
 
         let selected_tasks = db.get_tasks_by_ids(&input.selected_task_ids)?;
-
-        let session_id = if input.session_id.trim().is_empty() {
-            self.current_popup().session_id
-        } else {
-            input.session_id.clone()
-        };
 
         let submission = AgentPopupSubmission {
             session_id: session_id.clone(),
@@ -399,6 +419,9 @@ impl AgentControl {
             selected_task_ids: input.selected_task_ids.clone(),
             selected_tasks,
             applied_tasks,
+            applied_count,
+            created_group_ids,
+            deleted_ids,
             rejected_count: input.rejected_count,
             errors,
             submitted_at: Utc::now().timestamp_millis(),
@@ -431,7 +454,8 @@ impl AgentControl {
         include_done: bool,
         max_per_quadrant: usize,
     ) -> Result<AgentContextSnapshot, String> {
-        let all_tasks = db.get_tasks()?;
+        let mut all_tasks = db.get_tasks()?;
+        all_tasks.retain(|t|t.status != "canceled");
         let stats = db.get_stats()?;
         let now = Utc::now().timestamp_millis();
 
@@ -652,6 +676,7 @@ fn proposal_ops(proposals: &[AgentProposal]) -> Vec<AgentBatchOp> {
         due_at: p.due_at,
         recurrence: p.recurrence.clone(),
         done: p.done,
+        workspace: p.workspace.clone(),
         links: p.links.clone(),
         ..Default::default()
     }).collect()
@@ -661,17 +686,18 @@ pub fn preview_proposals(db: &Db, proposals: &[AgentProposal]) -> Result<crate::
     db.preview_batch_ops(&proposal_ops(proposals))
 }
 
-fn apply_proposals(db: &Db, proposals: &[AgentProposal]) -> Result<Vec<Task>, String> {
+fn apply_proposals(db: &Db, proposals: &[AgentProposal], expected: Option<&crate::batch_guard::Preconditions>,
+    key: Option<&str>) -> Result<(Vec<Task>, AgentBatchResult), String> {
     let ops = proposal_ops(proposals);
-    let result = db.execute_batch_ops(&ops)?;
-    let mut created = result.created_ids.into_iter();
+    let result = db.commit_batch(&ops, expected, key)?;
+    let mut created = result.created_ids.iter().copied();
     let mut seen = HashSet::new();
     let ids: Vec<_> = ops.iter().filter_map(|op| match op.action.as_str() {
         "create" => created.next(),
         "delete" => None,
         _ => op.task_id,
     }).filter(|id| seen.insert(*id)).collect();
-    db.get_tasks_by_ids(&ids)
+    Ok((db.get_tasks_by_ids(&ids)?, result))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -823,6 +849,8 @@ struct RestoreApiInput {
 #[derive(Debug, Deserialize)]
 struct BatchOpsApiInput {
     ops: Vec<AgentBatchOp>,
+    preconditions: Option<crate::batch_guard::Preconditions>,
+    idempotency_key: Option<String>,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -924,6 +952,8 @@ async fn dispatch_bridge(
                 "mode": "tauri",
                 "task_planning": true,
                 "compact_tasks": true,
+                "task_workspace": true,
+                "guarded_batches": true,
                 "popup_visible": popup_visible,
             }))
         }
@@ -1032,7 +1062,23 @@ async fn dispatch_bridge(
             serde_json::to_value(res).map_err(err_500)
         }
 
+        ("GET", "/v1/history/notes") => {
+            let (limit,offset)=workspace_page(&req.query).map_err(err_400)?;
+            let mut notes=db.reference_notes(limit as i64+1,offset as i64).map_err(err_500)?;
+            let next=(notes.len()>limit).then_some(offset+limit);
+            notes.truncate(limit);
+            Ok(json!({"notes":notes,"count":notes.len(),"next_offset":next}))
+        }
+        ("GET", "/v1/groups") => {
+            let (limit,offset) = workspace_page(&req.query).map_err(err_400)?;
+            let rows=db.groups().map_err(err_500)?;
+            let groups: Vec<_> = rows.iter().skip(offset).take(limit).collect();
+            Ok(json!({"count":groups.len(),"groups":groups,"next_offset":(rows.len()>offset+limit).then_some(offset+limit)}))
+        }
         ("GET", "/v1/tasks") => {
+            if req.query.get("status").is_some_and(|s| !crate::workspace::STATUSES.contains(&s.as_str())) {
+                return Err(err_400("无效的任务状态"));
+            }
             if req.query.get("sort").is_some_and(|s| s == "execution") {
                 return Err(err_400("请由 Agent 决定顺序，用 task_ids 在小窗呈现"));
             }
@@ -1043,7 +1089,7 @@ async fn dispatch_bridge(
             let deleted_only = parse_bool_query(&req.query, "deleted_only").unwrap_or(false);
             let include_deleted = parse_bool_query(&req.query, "include_deleted").unwrap_or(false);
             // A hidden task is neither actionable nor waiting.
-            let readiness = parse_bool_query(&req.query, "blocked").is_some();
+            let readiness = parse_bool_query(&req.query, "blocked").is_some() || parse_bool_query(&req.query, "actionable").is_some();
             let raw_tasks = if readiness && deleted_only {
                 Vec::new()
             } else if deleted_only {
@@ -1059,7 +1105,7 @@ async fn dispatch_bridge(
                 found.sort_by(|a, b| a.done.cmp(&b.done)
                     .then_with(|| b.priority.total_cmp(&a.priority)).then_with(|| a.id.cmp(&b.id)));
                 found
-            } else if effective_done_filter(&req.query) == Some(false) {
+            } else if effective_done_filter(&req.query) == Some(false) && !req.query.contains_key("status") {
                 db.get_pending_tasks().map_err(err_500)?
             } else {
                 db.get_tasks().map_err(err_500)?
@@ -1078,7 +1124,8 @@ async fn dispatch_bridge(
                 let next = (rows.len() > offset + limit).then_some(offset + limit);
                 let tasks: Vec<_> = rows.iter().skip(offset).take(limit).map(|t| json!({
                     "id": t.id, "title": t.title, "quadrant": t.quadrant, "priority": t.priority,
-                    "done": t.done, "due_at": t.due_at,
+                    "done": t.done, "due_at": t.due_at, "status":t.status, "group_id":t.group_id,
+                    "note_count":t.note_count, "archived":t.archived_at.is_some() || t.group_archived_at.is_some(),
                     "tags": crate::db::extract_tags(&t.title, &t.description), "plan": t.plan,
                 })).collect();
                 return Ok(json!({ "count": tasks.len(), "tasks": tasks, "next_offset": next }));
@@ -1140,7 +1187,7 @@ async fn dispatch_bridge(
         ("POST", "/v1/tasks/batch") => {
             let body: BatchOpsApiInput =
                 serde_json::from_slice(&req.body).map_err(|e| err_400(format!("JSON 解析失败: {e}")))?;
-            let res = db.execute_batch_ops(&body.ops).map_err(err_400)?;
+            let res = db.commit_batch(&body.ops, body.preconditions.as_ref(), body.idempotency_key.as_deref()).map_err(err_400)?;
             notify_tasks_changed();
             serde_json::to_value(res).map_err(err_500)
         }
@@ -1312,6 +1359,16 @@ async fn dispatch_dynamic_route(
     }
 
     if let Some(rest) = path.strip_prefix("/v1/tasks/") {
+        if let Some(id_str) = rest.strip_suffix("/notes") {
+            if req.method == "GET" {
+                let id = id_str.parse::<i64>().map_err(|_| err_400("任务编号无效"))?;
+                let (limit,offset)=workspace_page(&req.query).map_err(err_400)?;
+                let mut notes = db.notes(id,true,limit as i64+1,offset as i64).map_err(err_500)?;
+                let next = (notes.len()>limit).then_some(offset+limit);
+                notes.truncate(limit);
+                return Ok(json!({"task_id":id,"count":notes.len(),"notes":notes,"next_offset":next}));
+            }
+        }
         if let Some(id_str) = rest.strip_suffix("/events") {
             if method == "GET" {
                 let id = id_str.parse::<i64>().map_err(|_| err_400("无效的任务 id"))?;
@@ -1359,6 +1416,7 @@ async fn dispatch_dynamic_route(
                         recurrence: patch.recurrence,
                         done: patch.done,
                         tags: patch.tags,
+                        workspace: patch.workspace,
                         links: patch.links,
                         ..Default::default()
                     }]).map_err(err_400)?;
@@ -1380,6 +1438,16 @@ async fn dispatch_dynamic_route(
     Err(("404 Not Found", format!("未知接口: {method} {path}")))
 }
 
+fn workspace_page(query:&HashMap<String,String>)->Result<(usize,usize),String>{
+    let parse = |k:&str, default:usize| query.get(k).map_or(Some(default),|s| {
+        if !s.bytes().all(|b|b.is_ascii_digit()){return None;}
+        s.parse::<usize>().ok()
+    });
+    let limit=parse("limit",30).filter(|n|(1..=100).contains(n)).ok_or("limit 应为 1–100")?;
+    let offset=parse("offset",0).filter(|&n|n as u64<=9_007_199_254_740_991).ok_or("offset 应为非负整数")?;
+    Ok((limit,offset))
+}
+
 fn effective_done_filter(query: &HashMap<String, String>) -> Option<bool> {
     let done_raw = query
         .get("done")
@@ -1394,7 +1462,7 @@ fn effective_done_filter(query: &HashMap<String, String>) -> Option<bool> {
     // 默认仅返回未完成项目；若按完成时间区间查询且未显式指定 done，则默认查已完成项。
     match done {
         Some(d) => Some(d),
-        None if has_completed_range => Some(true),
+        None if has_completed_range || (done_raw.is_none() && query.get("status").is_some_and(|v|v=="done")) => Some(true),
         None if include_done => None,
         None => Some(false),
     }
@@ -1407,6 +1475,11 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
     let has_due = parse_bool_query(query, "has_due");
     let recurring = parse_bool_query(query, "recurring");
     let blocked = parse_bool_query(query, "blocked");
+    let status = query.get("status");
+    let group = query.get("group_id");
+    let archived = parse_bool_query(query,"archived");
+    let actionable = parse_bool_query(query,"actionable");
+    let trash = parse_bool_query(query,"deleted_only")==Some(true);
     let parent_id = query.get("parent_id").and_then(|v| v.parse::<i64>().ok());
     let due_after = query.get("due_after").and_then(|v| v.parse::<i64>().ok());
     let due_before = query.get("due_before").and_then(|v| v.parse::<i64>().ok());
@@ -1460,6 +1533,10 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
                     return false;
                 }
             }
+            if status.map_or(!trash && t.status=="canceled",|s|s!=&t.status)
+                || group.is_some_and(|g|t.group_id.as_ref()!=Some(g))
+                || archived.is_some_and(|a|a!=(t.archived_at.is_some() || t.group_archived_at.is_some()))
+                || actionable.is_some_and(|a|a!=t.actionable()) { return false; }
             if blocked.is_some_and(|wanted| t.done || crate::planning::blocked(t) != wanted) {
                 return false;
             }
@@ -1801,6 +1878,7 @@ mod tests {
         assert_eq!(second["next_offset"], Value::Null);
         assert_eq!(second["tasks"][0], json!({
             "id": 2, "title": "构建", "quadrant": 4, "priority": 12.0, "due_at": null,
+            "status":"pending","archived":false,"group_id":null,"note_count":0,
             "done": false, "tags": ["流水线"], "plan": tasks[1]["plan"]
         }));
         let detail = call("GET", "/v1/tasks?ids=2,2,404", Value::Null).await.unwrap();
@@ -1981,6 +2059,8 @@ mod tests {
         assert_eq!(tasks[1].plan.as_ref().unwrap().parent_id, Some(tasks[0].id));
         let mut after = tasks[2].clone();
         assert_eq!(after.plan.take().unwrap().depends_on_ids, vec![tasks[1].id]);
+        assert!(after.updated_at > before.updated_at);
+        after.updated_at = before.updated_at;
         assert_eq!(serde_json::to_value(before).unwrap(), serde_json::to_value(after).unwrap());
     }
 
@@ -2028,6 +2108,7 @@ mod tests {
     #[test]
     fn normalize_create_computes_quadrant_from_scores() {
         let input = normalize_create_input(&AgentTaskCreate {
+            workspace: Default::default(),
             links: Default::default(),
             title: "上线热修".into(),
             description: String::new(),
@@ -2065,11 +2146,14 @@ mod tests {
             .submit_popup(
                 &db,
                 AgentPopupSubmitInput {
+                    preconditions: None,
+                    idempotency_key: None,
                     session_id: payload.session_id.clone(),
                     action: "submitted".into(),
                     note: "已确认".into(),
                     selected_task_ids: Vec::new(),
                     accepted_proposals: vec![AgentProposal {
+                        workspace: Default::default(),
                         links: Default::default(),
                         id: "p-1".into(),
                         action: "create".into(),
@@ -2103,6 +2187,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let past = Utc::now().timestamp_millis() - 60_000;
         db.create_task(&TaskInput {
+            workspace: Default::default(),
             links: Default::default(),
             title: "逾期任务".into(),
             description: String::new(),
@@ -2125,6 +2210,8 @@ mod tests {
     fn filter_tasks_defaults_to_pending_unless_done_or_include_done_hinted() {
         let tasks = vec![
             Task {
+                status: "pending".into(), group_id: None, note_count: 0, archived_at: None, group_archived_at: None,
+                updated_at: 1, origin_id: None, has_origin: false,
                 plan: None,
                 id: 1,
                 title: "未完成项目".into(),
@@ -2140,6 +2227,8 @@ mod tests {
                 recurrence: None,
             },
             Task {
+                status: "pending".into(), group_id: None, note_count: 0, archived_at: None, group_archived_at: None,
+                updated_at: 1, origin_id: None, has_origin: false,
                 plan: None,
                 id: 2,
                 title: "已完成项目".into(),

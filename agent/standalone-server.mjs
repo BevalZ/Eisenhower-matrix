@@ -180,6 +180,7 @@ function fallbackPopupHtml() {
   <h1 id="title">四象限 · Agent 迷你窗</h1>
   <div id="banner" class="banner" style="display:none"></div>
   <div id="list">加载中...</div>
+  <div id="preview" class="banner" role="status" hidden></div>
   <textarea id="note" rows="2" placeholder="输入给 Agent 的补充说明..."></textarea>
   <div class="row">
     <button id="cancel">取消</button>
@@ -193,6 +194,16 @@ let state = { session_id: "", proposals: [], mode: "board" };
 let tasks = [];
 const selected = new Set();
 const confirmButton = document.getElementById("submit");
+const summary = document.getElementById("preview");
+let preview = null;
+let commitKey = "";
+function resetPreview() {
+  preview = null;
+  commitKey = "";
+  summary.hidden = true;
+  confirmButton.disabled = false;
+  confirmButton.textContent = acceptedProposals().length ? "预演变更" : "全部跳过并回复";
+}
 let submitting = false;
 
 async function api(path, opts) {
@@ -216,13 +227,23 @@ function render() {
       div.className = "card";
       div.innerHTML = '<input type="checkbox" checked data-p="' + i + '"><span></span>';
       const parts = [p.action, p.task_id && "#" + p.task_id, p.title, p.ref && "@" + p.ref,
-        p.quadrant && "Q" + p.quadrant, p.priority != null && "优先级 " + p.priority,
+        p.description, p.quadrant && "Q" + p.quadrant, p.priority != null && "优先级 " + p.priority,
+        p.due_at !== undefined && (p.due_at == null ? "清除截止时间" : "截止 " + new Date(p.due_at).toLocaleString()),
+        p.recurrence !== undefined && (p.recurrence || "清除周期"),
+        p.done != null && (p.done ? "完成" : "重开"),
+        p.status && "状态 " + p.status,
+        p.group_id !== undefined && "任务组 " + (p.group_id ?? "移出"),
+        p.origin_id && "历史来源 #" + p.origin_id,
+        p.note && "备注 " + p.note.body + (p.note.reusable ? "（供复用参考）" : ""),
+        p.archived != null && (p.archived ? "归档" : "取消归档"),
         p.parent_id !== undefined && "父任务 " + (p.parent_id ?? "清除"),
         p.depends_on_ids && "前置 " + (p.depends_on_ids.join(", ") || "清除"),
         p.related_ids && "关联 " + (p.related_ids.join(", ") || "清除"), p.reason];
       div.querySelector("span").textContent = parts.filter(Boolean).join(" · ");
+      div.querySelector("input").addEventListener("change", resetPreview);
       list.appendChild(div);
     });
+    resetPreview();
   } else {
     tasks.forEach((t) => {
       const div = document.createElement("div");
@@ -269,6 +290,24 @@ async function send(action) {
   const banner = document.getElementById("banner");
   banner.style.display = "block";
   try {
+    document.querySelectorAll("input[data-p]").forEach(el => el.disabled = true);
+    if (accepted.length && !preview) {
+      const result = await api("/v1/popup/preview", {
+        method: "POST", body: JSON.stringify({ accepted_proposals: accepted })
+      });
+      if (!result.preconditions) throw new Error("请升级并重启 Bridge 后再审核");
+      commitKey ||= crypto.randomUUID();
+      preview = result;
+      summary.hidden = false;
+      summary.textContent = "影响 " + result.affected_count + " 个任务" + result.changes.map(c =>
+        "\\n" + c.title + " · " + (!c.after ? "移入回收站" : c.after.state === "blocked" ? "有阻塞" : c.after.actionable ? "可推进" : c.after.status)
+      ).join("");
+      confirmButton.disabled = result.affected_count > result.changes.length;
+      confirmButton.textContent = confirmButton.disabled ? "请缩小范围后再预演" : "确认应用并回复";
+      banner.textContent = state.message || "请核对预演结果";
+      summary.scrollIntoView({ block: "nearest" });
+      return;
+    }
     const result = await api("/v1/popup/submit", {
       method: "POST",
       body: JSON.stringify({
@@ -277,18 +316,23 @@ async function send(action) {
         note: document.getElementById("note").value.trim(),
         selected_task_ids: action === "cancelled" ? [] : tasks.filter(t => selected.has(t.id)).map(t => t.id),
         accepted_proposals: accepted,
+        ...(accepted.length ? { preconditions: preview.preconditions, idempotency_key: commitKey } : {}),
         rejected_count: Math.max(0, (state.proposals?.length || 0) - accepted.length),
         close_after: false
       })
     });
     banner.textContent = result.errors?.join(" · ") || "已回传给 Agent。";
-    if (state.proposals.length && !result.errors?.length) {
+    if (state.proposals.length && (!result.errors?.length || result.applied_count)) {
       document.getElementById("list").replaceChildren();
       confirmButton.disabled = true;
+      summary.hidden = true;
+    } else if (result.errors?.length) {
+      resetPreview();
     }
   } catch (error) {
     banner.textContent = error.message;
   } finally {
+    document.querySelectorAll("input[data-p]").forEach(el => el.disabled = false);
     submitting = false;
   }
 }
@@ -352,7 +396,7 @@ export class StandaloneAgentServer {
     const id = submission.session_id;
     if (this.currentPopup.session_id === id) {
       this.currentPopup.waiting = false;
-      if (submission.action === "cancelled" || (submission.action === "submitted" && !submission.errors.length)) {
+      if (submission.action === "cancelled" || (submission.action === "submitted" && (!submission.errors.length || submission.applied_count))) {
         this.currentPopup.proposals = [];
         if (this.currentPopup.mode === "review") this.currentPopup.mode = "board";
       }
@@ -566,6 +610,8 @@ export class StandaloneAgentServer {
         mode: "standalone",
         task_planning: true,
         compact_tasks: true,
+        task_workspace: true,
+        guarded_batches: true,
         url: this.url,
       };
     }
@@ -640,6 +686,27 @@ export class StandaloneAgentServer {
       return await classifyWithDb(this.db, description);
     }
 
+    if (method === "GET" && (pathname === "/v1/history/notes" || pathname === "/v1/groups" || /^\/v1\/tasks\/\d+\/notes$/.test(pathname))) {
+      const offset = Number(query.offset ?? 0);
+      const limit = Number(query.limit ?? 30);
+      if (!/^\d+$/.test(query.offset ?? "0") || !Number.isSafeInteger(offset)) throw new Error("offset 应为非负整数");
+      if (!/^\d+$/.test(query.limit ?? "30") || limit < 1 || limit > 100) throw new Error("limit 应为 1–100");
+      if (pathname === "/v1/history/notes") {
+        const rows = this.db.referenceNotes(limit + 1, offset);
+        const notes = rows.slice(0, limit);
+        return { notes, count: notes.length, next_offset: rows.length > limit ? offset + limit : null };
+      }
+      if (pathname === "/v1/groups") {
+        const rows = this.db.groups();
+        const groups = rows.slice(offset, offset + limit);
+        return { count: groups.length, groups, next_offset: rows.length > offset + limit ? offset + limit : null };
+      }
+      const task_id = Number(pathname.split("/")[3]);
+      const rows = this.db.notes(task_id, true, limit + 1, offset);
+      const notes = rows.slice(0, limit);
+      return { task_id, count: notes.length, notes, next_offset: rows.length > limit ? offset + limit : null };
+    }
+
     if (method === "GET" && pathname === "/v1/tasks") {
       if (query.sort === "execution") throw new Error("请由 Agent 决定顺序，用 task_ids 在小窗呈现");
       if (["true", "1", "yes"].includes(query.compact?.trim().toLowerCase())) {
@@ -650,7 +717,8 @@ export class StandaloneAgentServer {
           throw new Error("精简查询需要非负整数 offset 和 1–100 的 limit");
         }
         const rows = this.db.filterTasks({ ...query, limit: limit + 1 }, offset);
-        const tasks = rows.slice(0, limit).map(({ id, title, description, quadrant, priority, done, due_at, plan }) => ({
+        const tasks = rows.slice(0, limit).map(({ id, title, description, quadrant, priority, done, due_at, plan, status, group_id, note_count, archived_at, group_archived_at }) => ({
+          status, group_id, note_count, archived: archived_at != null || group_archived_at != null,
           id, title, quadrant, priority, done, due_at, tags: extractTags(title, description), plan,
         }));
         return { count: tasks.length, tasks, next_offset: rows.length > limit ? offset + limit : null };
@@ -688,7 +756,7 @@ export class StandaloneAgentServer {
 
     if (method === "POST" && ["/v1/tasks/batch", "/v1/tasks/preview"].includes(pathname)) {
       const body = await readJsonBody(req);
-      return this.db.executeBatchOps(body.ops, pathname === "/v1/tasks/preview");
+      return this.db.executeBatchOps(body.ops, pathname === "/v1/tasks/preview", body);
     }
 
     if (method === "GET" && pathname === "/v1/popup/state") {
@@ -720,6 +788,15 @@ export class StandaloneAgentServer {
             urgency_score: p.urgency_score ?? null,
             due_at: p.due_at,
             recurrence: p.recurrence,
+            status: p.status,
+            group_id: p.group_id,
+            archived: p.archived,
+            note: p.note,
+            origin_id: p.origin_id,
+            origin_updated_at: p.origin_updated_at,
+            target_id: p.target_id,
+            target_updated_at: p.target_updated_at,
+            expected_updated_at: p.expected_updated_at,
             ref: p.ref,
             parent_id: p.parent_id,
             depends_on_ids: p.depends_on_ids,
@@ -789,15 +866,26 @@ export class StandaloneAgentServer {
     if (method === "POST" && pathname === "/v1/popup/submit") {
       const body = await readJsonBody(req);
       const appliedTasks = [];
+      const createdGroups = [];
+      const deletedIds = [];
+      let appliedCount = 0;
       const errors = [];
       const action = body.action || "submitted";
 
-      if (action !== "cancelled" && Array.isArray(body.accepted_proposals)) {
+      const sessionId = body.session_id?.trim() || this.currentPopup.session_id || "";
+      const old = this.submissions.get(sessionId);
+      if (old && (old.action === "cancelled" || (old.action === "submitted" && (!old.errors.length || old.applied_count)))) return old;
+      if (action === "submitted" && Array.isArray(body.accepted_proposals) && body.accepted_proposals.length) {
         const accepted = body.accepted_proposals;
-        const linked = accepted.some((p) => hasLinks(p) || p.ref != null);
+        const linked = body.preconditions != null || body.idempotency_key != null ||
+          accepted.some((p) => hasLinks(p) || p.ref != null || p.group_id !== undefined || p.origin_id != null || p.action === "create_group");
         for (const group of linked ? [accepted] : accepted.map((p) => [p])) {
           try {
-            appliedTasks.push(...this.db.applyProposals(group));
+            const { tasks, result } = this.db.commitProposals(group, body);
+            appliedTasks.push(...tasks);
+            appliedCount += result.applied;
+            createdGroups.push(...(result.created_group_ids ?? []));
+            deletedIds.push(...result.deleted_ids);
           } catch (err) {
             errors.push(err.message);
           }
@@ -809,7 +897,6 @@ export class StandaloneAgentServer {
         : [];
       const selectedTasks = this.db.getTasksByIds(selectedIds);
 
-      const sessionId = body.session_id?.trim() || this.currentPopup.session_id || "";
       const submission = {
         session_id: sessionId,
         action,
@@ -817,6 +904,9 @@ export class StandaloneAgentServer {
         selected_task_ids: selectedIds,
         selected_tasks: selectedTasks,
         applied_tasks: appliedTasks,
+        applied_count: appliedCount,
+        created_group_ids: createdGroups,
+        deleted_ids: deletedIds,
         rejected_count: Number(body.rejected_count ?? 0),
         errors,
         submitted_at: Date.now(),
@@ -843,6 +933,9 @@ export class StandaloneAgentServer {
           selected_task_ids: [],
           selected_tasks: [],
           applied_tasks: [],
+          applied_count: 0,
+          created_group_ids: [],
+          deleted_ids: [],
           rejected_count: 0,
           errors: [],
           submitted_at: Date.now(),

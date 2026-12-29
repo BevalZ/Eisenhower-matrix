@@ -364,6 +364,7 @@ async fn exchange_with_probe(
     });
 
     let envelope = SyncEnvelope {
+        workspace: db.sync_workspace(if send_delta { cursor.as_ref().unwrap().last_local_watermark } else { 0 })?,
         device_id: local_device,
         tasks,
         schema: SYNC_SCHEMA,
@@ -404,7 +405,7 @@ async fn exchange_with_probe(
         .json()
         .await
         .map_err(|e| format!("无法解析对方数据: {e}"))?;
-    let applied = db.merge_remote(&remote.tasks, remote.schema)?;
+    let applied = db.merge_workspace(&remote.tasks, remote.schema,&remote.workspace)?;
     if let Some(ai) = remote.ai.as_ref() {
         crate::secrets::apply_remote_ai(db, ai)?;
     }
@@ -736,7 +737,7 @@ async fn dispatch(db: &Db, request: &HttpRequest) -> Result<String, String> {
         .map_err(|e| format!("JSON 解析失败: {e}"))?;
     let pre_wm = db.sync_watermark()?;
     let tombstone_bound = db.tombstone_pruned_before()?;
-    let applied = db.merge_remote(&envelope.tasks, envelope.schema)?;
+    let applied = db.merge_workspace(&envelope.tasks, envelope.schema,&envelope.workspace)?;
     if let Some(ai) = envelope.ai.as_ref() {
         crate::secrets::apply_remote_ai(db, ai)?;
     }
@@ -764,6 +765,7 @@ async fn dispatch(db: &Db, request: &HttpRequest) -> Result<String, String> {
     };
 
     let response = SyncEnvelope {
+        workspace: db.sync_workspace(if full { 0 } else { envelope.since.unwrap() })?,
         device_id: db.device_id()?,
         tasks,
         schema: SYNC_SCHEMA,
@@ -883,6 +885,7 @@ mod tests {
 
     fn sample_input(title: &str) -> TaskInput {
         TaskInput {
+            workspace: Default::default(),
             links: Default::default(),
             title: title.into(),
             description: String::new(),
@@ -919,6 +922,7 @@ mod tests {
 
         // 2) Delta POST /v1/sync with `since = wm1` returns only t2 (`full = false`).
         let delta_body = serde_json::to_vec(&SyncEnvelope {
+            workspace: Default::default(),
             device_id: "peer-remote".into(),
             tasks: Vec::new(),
             schema: SYNC_SCHEMA,

@@ -2,13 +2,26 @@
 import { ref } from "vue";
 import type { Task } from "../types";
 import { useTasks } from "../composables/useTasks";
-import { useTaskMutations } from "../composables/useTaskMutations";
+import { useWorkspace } from "../composables/useWorkspace";
+import { useToast } from "../composables/useToast";
 
-defineProps<{ rows: Task[]; forceOpen?: boolean }>();
+const props = defineProps<{ rows: Task[]; forceOpen?: boolean }>();
 const emit = defineEmits<{ edit: [task: Task] }>();
 
 const { toggleTaskDone, deleteTask } = useTasks();
-const { clearDone } = useTaskMutations();
+const { applyBatch } = useWorkspace();
+const toast = useToast();
+const busy = ref(false);
+async function archiveDone() {
+  if (busy.value) return;
+  const rows = props.rows.slice(0, 100);
+  busy.value = true;
+  try {
+    await applyBatch(rows.map(t => ({ action: "update", id: t.id, archived: true, expected_updated_at: t.updated_at })));
+    toast.show(`已归档 ${rows.length} 项，可在「任务组 → 已完成历史」中查阅`);
+  } catch (err) { toast.showError("归档失败", err); }
+  finally { busy.value = false; }
+}
 const expanded = ref(false);
 </script>
 
@@ -23,13 +36,14 @@ const expanded = ref(false);
         <span class="done-arrow" :class="{ open: expanded || !!forceOpen }">▸</span>
         已完成 {{ rows.length }}
       </button>
-      <button class="done-clear" title="清除全部已完成（可撤销）" @click="clearDone">清除</button>
+      <button class="done-clear" title="归档当前列表的已完成任务" :disabled="busy" @click="archiveDone">归档{{ rows.length > 100 ? "前 100 项" : "" }}</button>
     </div>
     <div v-if="expanded || forceOpen" class="done-list">
       <div v-for="t in rows" :key="t.id" class="done-item">
         <button class="done-check" title="恢复为未完成" @click="toggleTaskDone(t.id)">✓</button>
-        <span class="done-title" :title="t.title" @dblclick="emit('edit', t)">{{ t.title }}</span>
-        <button class="done-del" title="删除" @click="deleteTask(t.id)">×</button>
+        <button class="done-title" :title="t.title" @click="emit('edit', t)">{{ t.title }}</button>
+        <span v-if="t.note_count">备注 {{ t.note_count }}</span>
+        <button class="done-del" title="移入回收站" @click="deleteTask(t.id)">×</button>
       </div>
     </div>
   </div>
@@ -68,6 +82,10 @@ const expanded = ref(false);
 .done-drawer:hover .done-clear,
 .done-drawer:focus-within .done-clear { opacity: 1; }
 .done-clear:hover { color: var(--danger); }
+@media (max-width: 720px) {
+  .done-bar { padding: 4px; flex-wrap: wrap; }
+  .done-clear { opacity: 1; }
+}
 .done-list {
   max-height: 120px;
   overflow-y: auto;
@@ -102,6 +120,7 @@ const expanded = ref(false);
 }
 .done-check:hover { opacity: 1; }
 .done-title {
+  text-align: left; color: inherit;
   flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;

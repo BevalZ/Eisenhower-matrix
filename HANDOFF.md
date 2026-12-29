@@ -9,13 +9,20 @@
 
 ---
 
-## 0. 当前状态（一句话）
+## 0. 当前状态
 
-项目已归档至 **`v3.10.0`**，完整功能清单、全部代码文件索引、接口矩阵与复现/打包指南统一收录在 **[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md)**。桌面端（Windows/macOS/Linux）与 Android 端功能齐备，代码在 `main`，所有正式安装包由 GitHub Actions 远程构建。
+**2026-12-29 已正式发布 [v3.11.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.11.0)**。远程附注标签指向 `main` 上的 [`5263872`](https://github.com/BevalZ/Eisenhower-matrix/commit/5263872988ae206e0d2b163735dd6c85b855ba75)，发布后已确认 GitHub 将其标为 Latest。桌面端发布完成，无需重推标签。当前工作区另有一轮任务工作区改动，待本轮提交并由 GitHub Actions 远程编译验证，尚未发布新版本。
 
-- **当前版本 & 最新正式发布**：`3.10.0` · [Release v3.10.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.10.0)（全平台 7 项产物含 `SHA256SUMS.txt` 已发布）
-- **归档说明**：见根目录 [PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md)（本文件保留作为早期历史交接与 Android 签名排障记录）
-- Android 签名：密钥库备份在 `D:\Github_repos\Hydens\android-signing\`（PKCS12 + 口令说明 + 生成脚本），证书 SHA-256 `A3:58:FA:49:…:62:A9`；**这份备份需要你自己再存一份**，丢了无法用同一签名更新已分发的应用
+| 核对项 | 结果 |
+|---|---|
+| [CI 52465718016](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52465718016) | 前端 108 项、Agent 34 项、凭据扫描器 9 项测试通过。Rust 78 项通过，1 项手动性能基准按设计跳过。类型检查、生产构建、首屏预算和 `cargo check` 均通过。 |
+| [Release 52469921469](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52469921469) | 07:06:37–07:25:44 UTC，耗时 19 分 7 秒。Windows x64 安装版和便携版、macOS arm64 和 x64 两个 DMG、Linux amd64 的 AppImage 和 deb 均已上传。 |
+| [SHA256SUMS.txt](https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.11.0/SHA256SUMS.txt) | 已逐个下载 6 个安装包，本地 SHA-256、清单和 GitHub 资产摘要三方一致。两个 DMG 的应用版本和架构也已核对。 |
+| 验证范围 | 本轮未在各平台安装运行，未触发单独的 Android 工作流，发布页共 6 个桌面包和 1 份校验清单。 |
+
+**任务工作区待远程验证** · 已加入备注、六态、任务组、归档、历史拆分与复用、批量预演、冲突检查和幂等重试。Node/Vitest 本地测试已通过，Rust 编译与测试按约定只交给 GitHub Actions。不要在本地运行 `cargo check`、`cargo test` 或生产构建。
+
+**接手入口** · 先读 [Agent 开发手册与下一步建议](AGENT_HANDOFF.md)，查接口示例看 [Agent 接入指南](docs/agent-integration.md)，查测量方法看 [性能报告](docs/performance.md)。[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 保留 v3.10.0 历史快照，接口和构建流程以当前代码为准。
 
 ---
 
@@ -28,27 +35,17 @@
 | 平台 | Windows / macOS / Linux / **Android**（同一套代码） | — |
 | 同步 | WebDAV（跨平台）+ Tailscale 直连（**仅桌面**） | `webdav.rs` / `sync.rs` |
 | AI | TypeSafe AI（JevAI）或任意 OpenAI 兼容接口 | `jevai.rs` / `openai.rs` |
+| Agent | MCP、CLI、本地 HTTP Bridge、审核小窗 | `agent/`、`src-tauri/src/agent.rs`、`src/components/AgentPopup.vue` |
 
-数据流：前端只通过 `invoke(...)` 调 Rust 命令（命令集中在 `lib.rs` 注册），状态集中在 `useTasks` 一个模块级单例里；**没有**任何前端直连数据库/网络的路径。
+主看板通过 `invoke(...)` 调 Rust 命令，`useTasks` 管理任务状态。小窗通过 `src/agentBridge.ts` 使用 Tauri IPC 或本机 HTTP Bridge。桌面 Bridge 由 Rust 提供，独立模式由 Node 提供，默认共用同一份 `tasks.db`。
 
 ---
 
-## 2. 开发环境：本机的坑（重要，每次新会话先读这段）
+## 2. 开发环境
 
-这个项目的约定是**不在本机打包**（用户本机没有 Android/Java 环境，Rust 工具链也偏旧），所有正式构建放 GitHub Actions。
+正式安装包由 GitHub Actions 构建。本轮 Linux 工作区可用 Node 22.23.5、npm 10.9.9、Cargo 1.101.0 和 `gh`。换机器先查 `node --version`、`cargo --version` 和 `gh --version`。CI 使用 Node 22 和 Rust stable。`package-lock.json` 与 `src-tauri/Cargo.lock` 均已入库。
 
-本机（用户这台 Windows 机器）现状：
-
-| 项 | 现状 / 应对 |
-|---|---|
-| Node | **不在 PATH**。用自带：`C:\Users\zhaoh\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe` |
-| Rust | `rustc 1.88`，但项目锁定的 `tauri 2.12` / `tauri-build 2.7` 要求 **1.90** → 直接 `cargo build/test` 会报 `rustc 1.88.0 is not supported`。本地验证加 `--ignore-rust-version`；**正式构建交给 CI**（CI 用 stable，已是 1.9x） |
-| 本轮环境复核 | Node 26.1.0 已在 PATH；MSVC `link.exe` 缺失，`--ignore-rust-version` 仍无法运行 Rust 测试。源码及测试的 metadata 类型检查通过，完整执行需补工具链或 CI，不能沿用旧轮次的本机通过结论。 |
-| Java / Android SDK / NDK | **没有**。`keytool`、`sdkmanager`、`adb` 都不可用 → 不能在本地生成 keystore 或打 APK |
-| `gh` CLI | **未安装** → 用 `scripts/ci.py`（见第 4 节） |
-| GitHub 凭据 | 存在 Git Credential Manager：`git credential fill` 可取（用户 `BevalZ`）。该凭据可读写 repo，也**能读写 Actions Secrets** |
-| 网络 | 命令行访问 GitHub 必须走代理 `http://127.0.0.1:7890`，且 `git` 要用 OpenSSL 后端（schannel 被拦）。本 checkout 的 `.git/config` 已设好：`http.proxy` + `http.sslBackend=openssl`；**换 clone 或新机器要重设**：<br>`git config http.proxy http://127.0.0.1:7890 && git config http.sslBackend openssl` |
-| 沙箱 | 历史上 `workspace-write` 模式会导致：命令无法通过管道读子进程输出（`cargo`/`vitest` 报 EPERM）、无法写 `.git`（`commit`/`push` 报 Permission denied）。需要commit/push 或跑测试时把会话切到**完全访问**；本会话后段已是完全访问 |
+早期 Windows 环境遇到过 Rust 1.88 低于依赖要求、缺少 MSVC `link.exe`、Node 未加入 PATH 和缺少 Android SDK 等问题。按实际报错处理，勿把早期机器的代理、绝对路径或跳过版本检查的参数当作通用配置。
 
 ---
 
@@ -58,10 +55,10 @@
 
 | 工作流 | 触发 | 产物 | 备注 |
 |---|---|---|---|
-| `ci.yml` | push/PR 到 `main` | 无（跑检查） | 前端：`npm install`/`vue-tsc`/`npm test`/`npm run build`；Rust：`cargo check` + `cargo test`（ubuntu） |
-| `build.yml` Test Build | push 到**非 main** 分支（忽略 `**.md`） | Windows 安装版+便携版（Artifacts，14 天） | 手动运行时可选 macOS/Linux |
-| `release.yml` Release | push `v*` tag 或手动 | 各平台安装包 → GitHub Release | 用 `tauri-apps/tauri-action`；需要 `TAURI_SIGNING_PRIVATE_KEY` |
-| `android.yml` Android | push `main` / `feat/**` / `ci/**`、`v*` tag、手动 | `app-universal-*.apk` / `.aab` → Artifacts `android-<sha>`；tag 时附加到 Release | 见下 |
+| [CI](.github/workflows/ci.yml) | push 或 PR 到 `main` | 检查结果 | 凭据扫描、`npm ci`、类型检查、前端和 Agent 测试、生产构建与体积预算、Rust 检查和测试 |
+| [Desktop Build](.github/workflows/build.yml) | push 到 `feat/**`、`ci/**` 或手动。只改 Markdown 或 LICENSE 时跳过自动触发 | Windows、Linux 和两种 macOS 架构的测试包，保留 14 天 | 构建前先跑测试 |
+| [Release](.github/workflows/release.yml) | 推送 `v*` 标签，或手动指定 `tag` 与 `target` | 桌面安装包及 `SHA256SUMS.txt` → GitHub Release | `target` 可选 `all`、`linux`、`windows`、`macos-arm64`、`macos-x64` |
+| [Android](.github/workflows/android.yml) | 仅手动 `workflow_dispatch` | `android-<sha>` 下的 arm64 APK，正式签名时另含 AAB | 仅以标签为运行引用时尝试附加到对应 Release |
 
 `android.yml` 要点：
 
@@ -69,14 +66,23 @@
 - NDK 版本**自适应探测**（优先 27.0.12077973，再退到列表里最新可用版本），并写入 `NDK_HOME` / `ANDROID_NDK_HOME`。
 - `gen/android` **不入库**（`.gitignore` 已忽略 `src-tauri/gen`），由 `npx tauri android init --ci --skip-targets-install` 在 CI 里生成。
 - 只构建 **arm64（aarch64）**。要加 armv7/模拟器 x86_64：改 `android.yml` 里 `ABI_TARGET`、rust targets 列表，以及 `--target` 参数。
-- 构建方式二选一（由「Decide the build flavour」步决定）：没有 `ANDROID_KEY_BASE64` → `--debug --apk`（可直接安装）；有 → `--apk --aab` 再用 `apksigner`/`jarsigner` 签名。
-- **签名自检**：推一个名为 `ci/signing-selftest` 的分支，工作流会在 runner 上生成一次性密钥，走完整 release+签名流程（产物是测试签名，仅供验证流程）。验证完删分支即可。
-
-配置正式签名（用户还没做）：在任意有 JDK 的机器上 `keytool -genkey -v -keystore upload-keystore.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload`，导出 base64，然后在仓库 Secrets 里加 `ANDROID_KEY_BASE64` / `ANDROID_KEY_ALIAS` / `ANDROID_STORE_PASSWORD` / `ANDROID_KEY_PASSWORD`（README「Android 端」一节有完整命令）。
+- 输入名 `release` 容易误读。当前 `release=true` 会强制调试 APK。默认 `false` 且已配置签名材料时才打正式 APK 和 AAB。签名历史见第 6 轮，轮换说明见 [README](README.md)。使用 `ci/signing-selftest` 分支自检时也需手动运行，产物仅供测试。
 
 ---
 
-## 4. 远程观察构建：`scripts/ci.py`
+## 4. 远程观察构建
+
+**先区分 CI、标签和发布资产。** 推送 `main` 跑 CI，本地标签还需要单独推送才能触发 Release。以下命令可只读复核本次发布。换版本时先查该标签对应的运行编号，手动补跑还要核对所用的 `tag` 输入。
+
+```bash
+git rev-parse 'v3.11.0^{commit}'
+git ls-remote origin 'refs/tags/v3.11.0*'
+gh run list --workflow release.yml --branch v3.11.0
+gh run view 52469921469 --json status,conclusion,headSha,jobs
+gh release view v3.11.0 --json tagName,isDraft,isPrerelease,assets,url
+```
+
+**发布页会提前可见。** 本轮 Linux 先上传，Apple Silicon 等待运行器约 10 分钟后才开跑。`checksums` 在部分构建失败时也可能成功，且缺少可下载资产时可能直接跳过上传。交接前逐项确认 4 个构建任务、6 个桌面包和校验清单。需要单独补跑时见 [Agent 开发手册](AGENT_HANDOFF.md)。
 
 没有 `gh` CLI，就用这个（只用标准库 + git 已保存凭据 + 代理）：
 
@@ -130,6 +136,8 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 |---|---|
 | `lib.rs` | 所有 `#[tauri::command]`、`setup`（解析数据目录并打开数据库、迁移凭据、恢复监听）、`platform` 命令 |
 | `db.rs` | SQLite 访问、迁移（`ensure_sync_columns` → `prune_tombstones`）、统计、按 uid 合并同步数据、导入导出校验 |
+| `planning.rs` / [`agent/planning.mjs`](agent/planning.mjs) | 关系、等待项、循环校验与预演差异。两端共用 [`task-edges.sql`](agent/task-edges.sql) 和 [关联任务测试数据](agent/fixtures/linked-tasks.json) |
+| `binding.rs` | 把 Node 运行时和 Skill 嵌入桌面应用。新增运行时模块或 SQL 文件时同时更新嵌入清单 |
 | `sync.rs` | Tailscale 状态读取、TCP 同步服务（`POST /v1/sync`，Bearer 密钥）、HTTP 请求解析 |
 | `agent.rs` | 本地回环 Agent Bridge HTTP API（127.0.0.1 + Bearer Token + 发现文件）、弹窗交互会话等待与事件队列 |
 | `webdav.rs` | WebDAV 下载/上传与错误提示 |
@@ -142,53 +150,64 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 - **数据目录**：桌面沿用 `dirs` 的历史路径（老数据不能丢），手机用 `app_data_dir`；改这里等于迁移用户数据，先想清楚。
 - **迁移顺序**：`ensure_sync_columns` 里先补 uid/时间列 → 修重复 uid → 再建唯一索引；索引建失败会让 `Db::open` panic。
 - **同步合并**：`merge_remote` 分 2000 条一个事务；`remote_schema < 1` 表示对端早于「截止时间」字段，**必须保留本地 `due_at`**。
+- **任务关系**。API 使用本地数字 ID，`tasks.links` 和同步协议 v3 使用稳定 UID。旧协议更新普通字段时保留关系。关系或被引用任务变化可触发全量刷新，详见 [性能报告](docs/performance.md)。
+- **预演和审核**。`preview` 回滚且最多返回 40 条 `changes`，影响总数读 `affected_count`。正式提交复用 `ref` 和 `@ref`，不要复用临时 ID。带关系的审核整批提交，普通审核可能逐项成功或失败，检查 `result.errors` 和 `result.applied_tasks`。
+- **连接信息**。普通弹窗结果已移除带令牌的链接。`serve` 的启动输出及 `agent-bridge.json` 含连接凭据，勿粘贴至交接文档或共享日志。
 - 新增平台相关代码请用 `#[cfg(target_os = "android")]` 之类的 cfg 分支，并确认桌面路径仍然编译（本地只能验证桌面）。
 
 ---
 
-## 6. 怎么验证（照抄即可）
+## 6. 怎么验证
+
+从仓库根目录运行。首次检出或锁文件变化时先执行 `npm ci`。只改交接文档时优先核对链接、示例、凭据扫描和 `git diff --check`。改动应用时按相关路径运行以下检查。
 
 ```bash
-# 前端：类型检查 + 单测（Node 不在 PATH，用自带 node）
-node node_modules/vue-tsc/bin/vue-tsc.js --noEmit
-node node_modules/vitest/vitest.mjs run
-
-# Rust：类型检查（本机可以跑）；完整测试本机链接不过，交给 CI
-cd src-tauri && cargo check --offline --ignore-rust-version --all-targets
-
-# 远程：跑完整 CI（本机唯一能验证 Rust 测试与 Android 的方式）
-python scripts/ci.py watch main ci.yml
-
-# 浏览器：生产构建 + IPC 夹具（详见 docs/performance.md「可复跑的检查」）
-node node_modules/vite/bin/vite.js build
-node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 1421
-python scripts/ci.py watch main android.yml
+npm run check:secrets
+npm run test:secrets
+npm test
+npm run test:agent
+npm run perf:bundle
+cargo check --locked --manifest-path src-tauri/Cargo.toml
+cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-改 Android 相关代码时**本地无法编译验证**（没有 Android target/NDK），必须靠 CI：推分支 → `scripts/ci.py watch` → 看失败步骤日志。
+Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)。浏览器和 IPC 夹具见 [性能报告](docs/performance.md)。Android 需要另行手动触发工作流，桌面 CI 不覆盖 Android 构建或真机交互。
 
 ---
 
 ## 7. 待办与已知问题
 
-按优先级（P0 阻塞使用 → P3 优化）：
+**下一轮优先处理备注、状态和任务组。** 用户希望 Agent 查阅以往完成的相似任务，拆解当前目标或选择性复用整组流程。见 [产品与接口设计](docs/task-workspace.md)、[离线交互原型](docs/prototypes/task-workspace.html) 与 [开发顺序和验收用例](AGENT_HANDOFF.md#下一步开发建议)。此轮只交付设计、演示和交接，尚未改变应用行为。
 
-1. **P0 · Android 真机未验证**：没有人装到手机上跑过。重点看：能启动、看板可用、触屏「滑动滚动 / 长按 0.26s 拖动」手感、AI 分类与 WebDAV 在移动网络下是否正常。
-2. **已完成 · Android 正式签名**：上传密钥已生成并写入 4 个 Secrets（见第 6 轮），构建默认产出签名 APK+AAB。**待你做的事**：把 `D:\Github_repos\Hydens\android-signing\`（密钥库 + 口令说明）另存到安全位置；要轮换密钥时按 README「正式签名」一节操作，注意换密钥后已安装用户需卸载重装。
-3. **P2 · 已完成任务的墓碑会长期增长**：`prune_tombstones` 只清理**未完成**任务的墓碑（180 天），已完成墓碑保留是为了统计页的完成历史；同步包上限 16MB（约 7 万条），到顶会给出可操作提示。要彻底解决需要分页同步协议 + 完成历史的独立统计表。
-4. **P2 · `Db::open` 失败仍然是 panic**：重复 uid 这个现实诱因已修（启动时自动重铸）。要做成错误弹窗，得在 `setup` 里弹原生对话框，而 `setup` 跑在事件循环启动前，blocking 对话框有死锁风险，需要单独设计。
-5. **P3 · 锁文件未入库**：`package-lock.json`、`src-tauri/Cargo.lock` 目前未跟踪，CI 每次重新解析依赖（可复现性弱）。要固定版本就把它们提交。
-6. **P3 · Android 只构建 arm64**：模拟器（x86_64）与老设备（armv7）需要时再开。
-7. **P3 · Android 上没有系统凭据库**：API Key / WebDAV 密码明文存在应用私有数据库（设置页有明确提示）；后续可考虑 Android Keystore。
-8. **P3 · 窄屏只调了手机竖屏**：平板/横屏未验证。
-9. **P3 · `restore_from_webdav` 是整库覆盖并重排 id**（设计如此，UI 有二次确认）。
-10. **P3 · `sync_all_peers` 串行同步**：设备多时较慢，但顺序同步避免了 SQLite 锁竞争，暂不改。
-11. **P3 · 同步传输仍是全量快照**：跨设备走的是完整任务表（上限 16MB），分页/增量协议未做；本轮的增量只作用于本机前端 ↔ Rust 之间。
-12. **P3 · 未发布**：工作区的性能改动（第 9、10 轮）已推 `main` 并通过 CI，但没打 tag；要发布按「发布流程」记忆里的步骤走。
+1. **任务详情** · 保留描述，增加可追加、可编辑、带时间和来源的备注。区分待处理、进行中、等待反馈、待验收、已完成、已取消。依赖阻塞继续独立计算。
+2. **任务组与历史** · 组可以跨象限，保留父子和前置关系。当前 `clear_done` 会软删除完成项，需先区分“归档供复用”和“移入回收站”，再做历史推荐。
+3. **Agent 拆分和复用** · 从已完成任务中查证来源，生成可勾选、可改名的草案。检查遗漏依赖、重复与冲突，确认后一次写入。超时后按原 `session_id` 查结果，避免重复创建。
+
+| 领域 | 当前边界及后续验证 |
+|---|---|
+| 实机回归 | 桌面包需按目标平台安装验证。Android 目前仅构建 arm64，本轮未验证冷启动、触屏拖拽、横屏、移动网络下的 AI 和 WebDAV。 |
+| 隐私与备份 | `sync_ai_key` 默认开启时，AI 密钥可随同步写入 WebDAV 明文文件。可在设置里关闭发送。Android 凭据仍存应用私有数据库，后续评估系统密钥库。正式签名备份应单独保管，历史说明见第 6 轮。 |
+| 同步与历史 | 桌面对等同步已有按设备水位增量和全量回退，`sync_all_peers` 仍串行。全量传输要关注 16 MiB 限制与已完成墓碑增长。WebDAV 整库恢复可能重排本地 ID，恢复后重新查询再操作。 |
+| 启动失败 | 桌面启动在创建 WebView 前预注册 `AppState`，首次打开数据库失败会在 `setup` 重试。两次均失败时仍需设计可恢复的错误提示，保留启动顺序以免重现窗口抢跑。 |
+| 发布维护 | 本次构建出现 `actions/checkout@v4` 和 `actions/setup-node@v4` 的 Node 20 弃用提示，运行器已使用 Node 24 执行动作。后续单独验证动作升级，项目自身 CI 的 Node 版本由 `setup-node` 配置。 |
 
 ---
 
 ## 8. 变更日志（新的一轮追加在最上面）
+
+### 第 12 轮 · 2026-12-29 · v3.11.0 桌面发布与 Agent 交接
+
+- **基线** · 在 `v3.10.0`（`2fff999`）和交接手册 `d84baaf` 之后，[`5263872`](https://github.com/BevalZ/Eisenhower-matrix/compare/v3.10.0...v3.11.0) 加入父子、前置和双向关联，支持等待筛选、批内引用、预演与审核，Agent 可精简分页调研并在小窗按任务给出理由。另优化看板、悬浮球和增量读取，增加凭据扫描与同步范围说明。
+- **发布与验证** · `main` CI 通过后推送已有的 `v3.11.0` 附注标签。4 个平台构建和校验任务全部成功。6 个桌面包均已下载并校验，运行记录与校验清单见第 0 节。
+- **交接** · 更新本文件与 [AGENT_HANDOFF.md](AGENT_HANDOFF.md)，记录当前接口、运行时边界和后续验收场景。未执行 Android 发布或各平台安装测试。后续优先验证审核超时后能否取回实际提交结果。
+
+### 第 13 轮 · 2026-12-29 · 任务工作区实现（待 GitHub Actions 验证）
+
+- **工作区数据** · 新增任务状态、任务组、归档时间、来源任务、可复用备注和同步/备份 schema 4。旧 `done` 数据迁移为 `done` 状态，备注和组按 UID 独立合并。
+- **Agent 与审核** · MCP、CLI、独立 Bridge 与 Rust Bridge 对齐任务组、备注、历史拆分/复用、真实预演、版本前置条件和持久幂等回执。创建组、任务、关系及来源在一个事务内提交，冲突会整批回滚。
+- **前端** · 增加任务详情备注时间线、六态选择、任务组面板、历史复用对话框、依赖处理和预演摘要。任务组筛选会传递给看板及新增任务入口，非首屏组件按需加载。
+- **验证** · `npm test` 111 项、`npm run test:agent` 44 项、凭据检查 9 项及 CLI 预演冒烟通过，`git diff --check` 通过。按用户要求不以本地编译结果作为依据，Rust 与生产构建待 GitHub Actions 验证。
+- **遗留** · 未做桌面/Android 真机交互和双设备 schema 4 同步回归。当前版本号仍为 3.11.0，工作区功能不应在 CI 通过前打标签发布。
 
 ### 第 11 轮 · 2026-12-21 · Agent 友好改造（迷你交互小窗 + 本地 Bridge + MCP Server + CLI）
 

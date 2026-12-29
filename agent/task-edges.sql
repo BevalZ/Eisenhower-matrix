@@ -2,11 +2,13 @@
 -- rows, even on boards with a long history. Tombstones participate in
 -- validation, never in the visible list. A direct link is pending only
 -- while both ends are unfinished. Scoring and dates belong to each task.
-SELECT s.id AS source_id, t.id AS target_id, s.done = 0 AND t.done = 0 AS pending,
+SELECT s.id AS source_id, t.id AS target_id, s.done = 0 AND t.done = 0 AND s.status <> 'canceled'
+       AND (e.key <> 'parent_uid' OR t.status <> 'canceled') AS pending,
        CASE WHEN e.key = 'parent_uid' THEN 'parent'
             WHEN e.key = 'depends_on_uids' THEN 'dependency'
             ELSE 'related' END AS kind,
-       s.deleted_at IS NOT NULL OR t.deleted_at IS NOT NULL AS hidden
+       s.deleted_at IS NOT NULL OR t.deleted_at IS NOT NULL AS hidden,
+       t.status = 'canceled' AS canceled
 FROM tasks s INDEXED BY idx_tasks_links
 CROSS JOIN json_each(s.links) e
 CROSS JOIN json_each(CASE WHEN e.type = 'array' THEN e.value ELSE json_array(e.value) END) j

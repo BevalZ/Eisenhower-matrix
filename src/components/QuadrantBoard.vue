@@ -12,7 +12,8 @@ import { useBoardDrag } from "../composables/useBoardDrag";
 import { useDueReminders } from "../composables/useDueReminders";
 import { clampIndex, naturalIndex, planDrop, type TaskMove } from "../ordering";
 
-const props = defineProps<{ filterFn?: ((task: Task) => boolean) | null; selectedIds?: Set<number> }>();
+import type { TaskGroup } from "../taskWorkspace";
+const props = defineProps<{ filterFn?: ((task: Task) => boolean) | null; selectedIds?: Set<number>; group?: TaskGroup }>();
 const emit = defineEmits<{ "new-task": []; "toggle-select": [id: number] }>();
 
 const { tasks, tasksLoaded, settings, toggleTaskDone, deleteTask, reorderTasks, holdRemoteRefresh, tasksByQuadrant } = useTasks();
@@ -203,6 +204,7 @@ function nudge(task: Task, delta: -1 | 1) {
             v-if="inlineQ === q"
             :ref="setInlineRef"
             :quadrant="q"
+            :group="group"
             @close="inlineQ = null"
             @open-wizard="inlineQ = null; emit('new-task')"
           />
@@ -360,6 +362,15 @@ function nudge(task: Task, delta: -1 | 1) {
 }
 .drag-ghost > .task-card {
   height: 100%;
+}
+@media (max-width: 720px) {
+  .board { padding: 6px 7px 8px; }
+  .grid { gap: 7px; padding-left: 0; }
+  .q-header { padding: 5px 6px; gap: 4px; }
+  .q-bar { width: 3px; height: 16px; }
+  .q-title { font-size: 12px; }
+  .q-count { padding: 2px 4px; font-size: 10px; overflow-wrap: anywhere; }
+  .q-add-btn { flex: 0 0 26px; height: 26px; opacity: 1; }
 }
 .drag-ghost.outside {
   opacity: 0.55;

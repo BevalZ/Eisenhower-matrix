@@ -4,6 +4,8 @@ import type { Quadrant, Task } from "../types";
 import { QUADRANT_META } from "../types";
 import { dueLabel, dueState, urgentTarget } from "../due";
 
+import { statusNames, stage } from "../taskWorkspace";
+
 const dateTimeFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
 
 const props = defineProps<{ task: Task; ghost?: boolean; now?: number; enter?: boolean; selected?: boolean }>();
@@ -30,6 +32,7 @@ const recText = computed(() => {
 const relationLabel = computed(() => {
   const plan = props.task.plan;
   if (!plan) return "";
+  if (plan.canceled_dependency_ids?.length) return "前置已取消，需处理";
   if (plan.blocked_by_ids.length) return `等待 ${plan.blocked_by_ids.length} 项`;
   if (plan.parent_id) return `父任务 #${plan.parent_id}`;
   if (plan.child_ids.length) return `${plan.child_ids.length} 个子任务`;
@@ -107,7 +110,9 @@ function onKeyDown(e: KeyboardEvent) {
         <span class="title">{{ task.title }}</span>
       </div>
       <p v-if="task.description" class="desc">{{ task.description }}</p>
-      <div v-if="due || recText || relationLabel" class="meta-row">
+      <div v-if="due || recText || relationLabel || task.note_count || stage(task) !== 'pending'" class="meta-row">
+        <span v-if="stage(task) !== 'pending'" class="stage" :data-status="task.status">{{ statusNames[stage(task)] }}</span>
+        <button v-if="task.note_count" class="link-status" title="查看备注" @click="emit('edit', task)">备注 {{ task.note_count }}</button>
         <span v-if="relationLabel" class="rec">{{ relationLabel }}</span>
         <span v-if="due" class="due" :class="due.state">{{ due.label }}</span>
         <span v-if="recText" class="rec">↻ {{ recText }}</span>
@@ -156,7 +161,9 @@ function onKeyDown(e: KeyboardEvent) {
         </button>
       </div>
       <p v-if="task.description" class="desc">{{ task.description }}</p>
-      <div v-if="due || recText || relationLabel" class="meta-row">
+      <div v-if="due || recText || relationLabel || task.note_count || stage(task) !== 'pending'" class="meta-row">
+        <span v-if="stage(task) !== 'pending'" class="stage" :data-status="task.status">{{ statusNames[stage(task)] }}</span>
+        <button v-if="task.note_count" class="link-status" title="查看备注" @click="emit('edit', task)">备注 {{ task.note_count }}</button>
         <button v-if="relationLabel" class="link-status" :class="{ waiting: task.plan?.blocked_by_ids.length }"
           title="查看或编辑任务关系" @click="emit('edit', task)">{{ relationLabel }}</button>
         <span v-if="due" class="due" :class="due.state" :title="dueTitle">{{ due.label }}</span>
@@ -270,6 +277,9 @@ function onKeyDown(e: KeyboardEvent) {
   margin: 6px 0 0 26px; line-height: 1.5;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
+.stage { font-size: 11px; font-weight: 600; color: var(--primary); }
+.stage[data-status="waiting"] { color: var(--warning); }
+.stage[data-status="in_review"] { color: var(--success); }
 .meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 5px; margin-left: 26px; }
 .due { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
 .link-status { font-size: 11px; color: var(--primary); }
@@ -283,5 +293,32 @@ function onKeyDown(e: KeyboardEvent) {
   border-radius: 8px; color: var(--q1); background: var(--q1-light);
 }
 .due-move:hover { filter: brightness(0.95); }
+
+@media (max-width: 720px) {
+  /* Two narrow columns leave too little room for a title beside three controls. */
+  .card-body { padding: 7px 7px 5px 9px; }
+  .card-top {
+    display: grid;
+    grid-template-columns: minmax(24px, 1fr) 28px 28px;
+    grid-template-rows: auto 28px;
+    gap: 3px;
+  }
+  .title {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+  }
+  .check { width: 22px; height: 22px; }
+  .del { width: 28px; height: 28px; opacity: 1; }
+  .del svg { width: 15px; height: 15px; }
+  .desc, .meta-row { margin: 3px 0 0; overflow-wrap: anywhere; }
+  .meta-row { gap: 4px 6px; }
+  .rec, .due { white-space: normal; }
+}
 
 </style>

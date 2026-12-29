@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted, computed, defineAsyncComponent } from "vue
 import { invoke } from "@tauri-apps/api/core";
 import QuadrantBoard from "./components/QuadrantBoard.vue";
 const TaskWizard = defineAsyncComponent(() => import("./components/TaskWizard.vue"));
+const GroupPanel = defineAsyncComponent(() => import("./components/GroupPanel.vue"));
 const StatsPanel = defineAsyncComponent(() => import("./components/StatsPanel.vue"));
 const SettingsDialog = defineAsyncComponent(() => import("./components/SettingsDialog.vue"));
 const UpdateNoticeModal = defineAsyncComponent(() => import("./components/UpdateNoticeModal.vue"));
@@ -16,6 +17,7 @@ import { useToast } from "./composables/useToast";
 import { usePlatform } from "./composables/usePlatform";
 import { useAppEvent } from "./composables/useAppEvent";
 import type { Quadrant, Task, UpdateInfo } from "./types";
+import type { TaskGroup } from "./taskWorkspace";
 
 const { tasks, loadTasks, loadSettings, loading, applyTheme, settings } = useTasks();
 const { toasts, show, showError } = useToast();
@@ -37,12 +39,14 @@ useAppEvent("open-quick-capture", () => {
 // The floating ball is a desktop window arrangement; phones have no second window.
 const { isMobile } = usePlatform();
 
-const view = ref<"board" | "stats">("board");
+const view = ref<"board" | "stats" | "groups">("board");
 const showWizard = ref(false);
 const showQuickCapture = ref(false);
 const showSettings = ref(false);
 const showTriage = ref(false);
 const showFilter = ref(false);
+const boardGroup = ref<TaskGroup>();
+const creationGroup = computed(() => view.value === "board" && showFilter.value ? boardGroup.value : undefined);
 const filterFn = ref<((task: Task) => boolean) | null>(null);
 const filterBar = ref<{ focusInput: () => void } | null>(null);
 const boardRef = ref<{ openInlineAdd: (q: Quadrant) => void } | null>(null);
@@ -55,7 +59,7 @@ const urgentCount = computed(() => {
   const cutoff = Date.now() + 48 * 3_600_000;
   let n = 0;
   for (const t of tasks.value) {
-    if (!t.done && t.due_at != null && t.due_at <= cutoff) n++;
+    if (!t.done && t.status !== "canceled" && t.due_at != null && t.due_at <= cutoff) n++;
   }
   return n;
 });
@@ -80,12 +84,25 @@ function openSettingsFromWizard() {
   showSettings.value = true;
 }
 
+function showGroupBoard(group: TaskGroup) {
+  clearSelection();
+  boardGroup.value = group;
+  filterFn.value = t => t.group_id === group.uid;
+  showFilter.value = true;
+  view.value = "board";
+}
+
+function closeFilter() {
+  showFilter.value = false;
+  filterFn.value = null;
+  boardGroup.value = undefined;
+}
+
 function toggleFilter() {
-  if (view.value !== "board") view.value = "board";
-  if (showFilter.value) {
-    showFilter.value = false;
-    filterFn.value = null;
+  if (view.value === "board" && showFilter.value) {
+    closeFilter();
   } else {
+    view.value = "board";
     showFilter.value = true;
   }
 }
@@ -209,6 +226,7 @@ onMounted(async () => {
         >
           看板
         </button>
+        <button class="nav-btn" :class="{ active: view === 'groups' }" @click="view = 'groups'">任务组</button>
         <button
           class="nav-btn"
           :class="{ active: view === 'stats' }"
@@ -260,9 +278,10 @@ onMounted(async () => {
     <BoardFilterBar
       v-if="showFilter && view === 'board'"
       ref="filterBar"
+      v-model:group="boardGroup"
       @change="filterFn = $event"
       @select-matched="selectMatched"
-      @close="showFilter = false; filterFn = null"
+      @close="closeFilter"
     />
 
     <!-- Content -->
@@ -281,10 +300,12 @@ onMounted(async () => {
           ref="boardRef"
           key="board"
           :filter-fn="filterFn"
+          :group="creationGroup"
           :selected-ids="selectedIds"
           @new-task="showWizard = true"
           @toggle-select="toggleSelect"
         />
+        <GroupPanel v-else-if="view === 'groups'" key="groups" :initial-group="boardGroup" @board="showGroupBoard" />
         <StatsPanel v-else key="stats" />
       </transition>
     </main>
@@ -293,10 +314,11 @@ onMounted(async () => {
     <BatchActionBar v-if="selectedIds.size > 0 && view === 'board'" :selected-ids="[...selectedIds]" @clear="clearSelection" />
     <QuickCaptureModal
       v-if="showQuickCapture"
+      :group="creationGroup"
       @close="showQuickCapture = false"
       @open-wizard="showQuickCapture = false; showWizard = true"
     />
-    <TaskWizard v-if="showWizard" @close="showWizard = false" @open-settings="openSettingsFromWizard" />
+    <TaskWizard v-if="showWizard" :group="creationGroup" @close="showWizard = false" @open-settings="openSettingsFromWizard" />
     <SettingsDialog v-if="showSettings" @close="showSettings = false" />
     <DailyTriageModal v-if="showTriage" @close="showTriage = false" />
     <UpdateNoticeModal v-if="pendingUpdate" :update="pendingUpdate" @close="pendingUpdate = null" />
@@ -442,5 +464,17 @@ onMounted(async () => {
 }
 .skeleton-col {
   padding: 12px;
+}
+@media (max-width: 830px) {
+  .titlebar { padding: 0 8px; gap: 6px; }
+  .brand-name { display: none; }
+  .nav { margin: 0; }
+  .nav-btn { padding: 5px 9px; white-space: nowrap; }
+}
+@media (max-width: 600px) {
+  .titlebar { flex-wrap: wrap; height: auto; padding: 6px 8px; }
+  .actions { gap: 2px; }
+  .brand { display: none; }
+  .nav-btn { padding: 5px 7px; }
 }
 </style>

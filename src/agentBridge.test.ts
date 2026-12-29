@@ -4,6 +4,7 @@ import {
   createHttpTransport,
   filterPopupTasks,
   formatTasksForAgent,
+  missingProposalRef,
   normalizePopupPayload,
   normalizeProposal,
   orderPopupTasks,
@@ -26,6 +27,19 @@ function makeTask(partial: Partial<Task> & { id: number; title: string }): Task 
 }
 
 describe("agentBridge pure helpers", () => {
+  it("checks the final selection when a historical parent depends on a later child", () => {
+    const group = normalizeProposal({ action: "create_group", title: "本轮" }, 0);
+    const parent = normalizeProposal({ action: "create", title: "交付", ref: "p", group_id: "@new",
+      origin_id: 1, depends_on_ids: ["@c"] }, 1);
+    const child = normalizeProposal({ action: "create", title: "检查", origin_id: 2,
+      ref: "c", parent_id: "@p" }, 2);
+    expect(missingProposalRef([group, parent, child])).toBeNull();
+    expect(missingProposalRef([parent, child])).toBe("@new");
+    expect(missingProposalRef([group, parent])).toBe("@c");
+    expect(missingProposalRef([group, child])).toBe("@p");
+    expect(missingProposalRef([group, { ...parent, origin_id: undefined }, child])).toBe("@c");
+  });
+
   it("normalizes proposals and defaults to review mode when proposals are present", () => {
     const payload = normalizePopupPayload({
       proposals: [
