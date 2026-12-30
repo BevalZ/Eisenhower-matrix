@@ -338,13 +338,18 @@ impl AgentControl {
         Ok(count)
     }
 
-    /// Cancels the active waiting popup session if the user closes the window directly.
-    pub fn cancel_active_if_waiting(&self,db:&Db) -> Result<(), String> {
-        let current=self.current_popup();
-        if current.waiting && !current.session_id.is_empty() {
-            let input=serde_json::from_value(json!({"session_id":current.session_id,"action":"cancelled"}))
-                .map_err(|e|e.to_string())?;
-            self.submit_popup(db,input)?;
+    /// A review can still be pending when its caller did not wait for a reply.
+    pub fn cancel_active_if_waiting(&self, db: &Db) -> Result<(), String> {
+        let current = self.current_popup();
+        if !current.session_id.is_empty()
+            && (current.waiting || !current.proposals.is_empty())
+            && reviews::status(self, db, &current.session_id)?["status"] == "pending"
+        {
+            let input = serde_json::from_value(json!({
+                "session_id": current.session_id, "action": "cancelled"
+            }))
+            .map_err(|e| e.to_string())?;
+            self.submit_popup(db, input)?;
         }
         Ok(())
     }

@@ -9,7 +9,7 @@ import { applyAiConfigPatch, classifyWithDb, readAiConfig } from "./ai.mjs";
 import { findHistory, historyScope } from "./history-reads.mjs";
 import { resumeHandoff, saveHandoff } from "./handoffs.mjs";
 import { changes } from "./changes.mjs";
-import { duplicateTitles, brief, readCollection, snapshot } from "./reads.mjs";
+import { duplicateTitles, reviewDuplicates, brief, readCollection, snapshot } from "./reads.mjs";
 import { AgentTaskDb } from "./db.mjs";
 import { commitReview, freshSession, sessionStatus } from "./reviews.mjs";
 import { getDbPath } from "./paths.mjs";
@@ -179,6 +179,10 @@ function fallbackPopupHtml() {
   button:disabled { opacity: .55; cursor: default; }
   .card span, .banner { overflow-wrap: anywhere; white-space: pre-wrap; }
   .card small { display: block; color: #3457d5; line-height: 1.5; font-size: 12px; margin-top: 4px; }
+  .proposal { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+  .similar { margin-top: 8px; border-top: 1px solid #e4e7ed; padding-top: 8px; }
+  .similar p { margin: 6px 0; color: #475467; line-height: 1.5; }
+  .similar select { width: 100%; min-height: 34px; border: 1px solid #cfd5e2; border-radius: 6px; padding: 4px; font: inherit; }
 </style>
 </head>
 <body>
@@ -189,8 +193,8 @@ function fallbackPopupHtml() {
   <div id="preview" class="banner" role="status" hidden></div>
   <textarea id="note" rows="2" placeholder="输入给 Agent 的补充说明..."></textarea>
   <div class="row">
-    <button id="cancel">取消</button>
-    <button id="submit" class="primary">确认并回复 Agent</button>
+    <button id="cancel" disabled>取消</button>
+    <button id="submit" class="primary" disabled>确认并回复 Agent</button>
   </div>
 <script>
 const params = new URLSearchParams(location.search);
@@ -201,6 +205,7 @@ let tasks = [];
 const numbers = new Map();
 const label = id => typeof id === "number" ? "#" + (numbers.get(id) || id) : id;
 const selected = new Set();
+const replacements = new Map();
 const confirmButton = document.getElementById("submit");
 const summary = document.getElementById("preview");
 let preview = null;
@@ -221,7 +226,58 @@ async function api(path, opts) {
   return body;
 }
 function acceptedProposals() {
-  return Array.from(document.querySelectorAll("input[data-p]:checked"), el => state.proposals[Number(el.dataset.p)]);
+  return Array.from(document.querySelectorAll("input[data-p]:checked"), el => {
+    const i = Number(el.dataset.p);
+    const p = state.proposals[i];
+    const target = replacements.get(i);
+    return target ? { id:p.id, action:"update", task_id:target.id, title:p.title,
+      reason:p.reason, expected_updated_at:target.updated_at } : p;
+  });
+}
+function showDuplicates(card, p, i) {
+  const hits = state.duplicates?.[i];
+  if (!hits?.length) return;
+  const box = document.createElement("div");
+  box.className = "similar";
+  const heading = document.createElement("strong");
+  heading.textContent = "同组有相似待办";
+  box.appendChild(heading);
+  const choices = document.createElement("select");
+  choices.setAttribute("aria-label", "第 " + (i + 1) + " 条提案的处理方式");
+  choices.add(new Option("仍然新增", "new"));
+  const names = {title:"标题", quadrant:"象限", priority:"优先级", due_at:"截止时间"};
+  hits.forEach(({task, reason, differences}, index) => {
+    const text = document.createElement("p");
+    const number = "#" + task.display_id;
+    text.textContent = [number + " " + task.title, reason, "Q" + task.quadrant,
+      "优先级 " + task.priority, task.due_at == null ? "无截止时间" : new Date(task.due_at).toLocaleString(),
+      task.origin_id && "来源 " + label(task.origin_id),
+      differences.length && "不同字段 " + differences.map(k => names[k]).join("、")].filter(Boolean).join(" · ");
+    box.appendChild(text);
+    if (!p.ref && !p.origin_id && task.title !== p.title && task.updated_at != null) {
+      choices.add(new Option("只更新 " + number + " 的标题", String(index)));
+    }
+  });
+  choices.add(new Option("跳过本条", "skip"));
+  const hint = document.createElement("small");
+  const check = card.querySelector("input");
+  let lastChoice = "new";
+  function choose() {
+    const target = hits[Number(choices.value)]?.task;
+    if (target) replacements.set(i, target);
+    else replacements.delete(i);
+    check.checked = choices.value !== "skip";
+    if (check.checked) lastChoice = choices.value;
+    hint.textContent = target ? "只改标题，保留原任务的其他字段。" : "";
+    resetPreview();
+  }
+  choices.addEventListener("change", choose);
+  check.addEventListener("change", () => {
+    choices.value = check.checked ? lastChoice : "skip";
+    choose();
+  });
+  box.append(choices, hint);
+  card.querySelector(".proposal").appendChild(box);
 }
 function render() {
   document.getElementById("title").textContent = state.title || "四象限 · Agent 迷你窗";
@@ -240,7 +296,7 @@ function render() {
     state.proposals.forEach((p, i) => {
       const div = document.createElement("div");
       div.className = "card";
-      div.innerHTML = '<input type="checkbox" checked data-p="' + i + '"><span></span>';
+      div.innerHTML = '<input type="checkbox" checked data-p="' + i + '"><div class="proposal"><span></span></div>';
       const parts = [p.action, p.task_id && label(p.task_id), p.title, p.ref && "@" + p.ref,
         p.description, p.quadrant && "Q" + p.quadrant, p.priority != null && "优先级 " + p.priority,
         p.due_at !== undefined && (p.due_at == null ? "清除截止时间" : "截止 " + new Date(p.due_at).toLocaleString()),
@@ -255,7 +311,10 @@ function render() {
         p.depends_on_ids && "前置 " + (p.depends_on_ids.map(label).join(", ") || "清除"),
         p.related_ids && "关联 " + (p.related_ids.map(label).join(", ") || "清除"), p.reason];
       div.querySelector("span").textContent = parts.filter(Boolean).join(" · ");
-      div.querySelector("input").addEventListener("change", resetPreview);
+      const check = div.querySelector("input");
+      check.setAttribute("aria-label", "应用第 " + (i + 1) + " 条提案");
+      if (state.duplicates?.[i]?.length) showDuplicates(div, p, i);
+      else check.addEventListener("change", resetPreview);
       list.appendChild(div);
     });
     resetPreview();
@@ -281,7 +340,7 @@ function render() {
   }
 }
 async function init() {
-  state = await api("/v1/popup/state");
+  state = await api("/v1/popup/state?duplicates=true");
   if (!state.proposals?.length) {
     const query = new URLSearchParams({ include_done: String(state.include_done) });
     if (state.quadrant) query.set("quadrant", state.quadrant);
@@ -301,6 +360,7 @@ async function init() {
   for (const t of tasks) numbers.set(t.id, t.display_id);
   const references = (state.proposals || []).flatMap(p =>
     [p.task_id, p.parent_id, p.origin_id, ...(p.depends_on_ids || []), ...(p.related_ids || [])]);
+  for (const hits of state.duplicates || []) for (const hit of hits) references.push(hit.task.origin_id);
   const missing = [...new Set(references.concat(tasks.flatMap(t => t.plan?.blocked_by_ids ?? [])))]
     .filter(id => Number.isSafeInteger(id) && !numbers.has(id));
   for (let i = 0; i < missing.length; i += 100) {
@@ -308,6 +368,7 @@ async function init() {
     for (const t of page.tasks) numbers.set(t.id, t.display_id);
   }
   render();
+  confirmButton.disabled = document.getElementById("cancel").disabled = false;
 }
 async function send(action) {
   if (submitting) return;
@@ -316,7 +377,7 @@ async function send(action) {
   const banner = document.getElementById("banner");
   banner.style.display = "block";
   try {
-    document.querySelectorAll("input[data-p]").forEach(el => el.disabled = true);
+    document.querySelectorAll("input[data-p], .similar select").forEach(el => el.disabled = true);
     if (accepted.length && (!preview || preview.next_cursor)) {
       const result = await api("/v1/popup/preview", {
         method: "POST", body: JSON.stringify({ accepted_proposals: accepted, cursor: preview?.next_cursor })
@@ -361,7 +422,7 @@ async function send(action) {
     banner.textContent = result.errors?.join(" · ") || "已回传给 Agent。";
     if (state.proposals.length && (!result.errors?.length || result.applied_count)) {
       document.getElementById("list").replaceChildren();
-      confirmButton.disabled = true;
+      confirmButton.disabled = document.getElementById("cancel").disabled = true;
       summary.hidden = true;
     } else if (result.errors?.length) {
       resetPreview();
@@ -370,13 +431,13 @@ async function send(action) {
     if (preview?.next_cursor) resetPreview();
     banner.textContent = error.message;
   } finally {
-    document.querySelectorAll("input[data-p]").forEach(el => el.disabled = false);
+    document.querySelectorAll("input[data-p], .similar select").forEach(el => el.disabled = false);
     submitting = false;
   }
 }
 document.getElementById("submit").addEventListener("click", () => send("submitted"));
 document.getElementById("cancel").addEventListener("click", () => send("cancelled"));
-init();
+init().catch(error => { document.getElementById("list").textContent = "加载失败，请重新打开小窗。" + error.message; });
 </script>
 </body>
 </html>`;
@@ -817,7 +878,11 @@ export class StandaloneAgentServer {
 
     if (method === "GET" && pathname === "/v1/popup/state") {
       if (this.currentPopup.session_id) checkSession(access, this.currentPopup.session_id);
-      return { ...this.currentPopup, access: describeAccess(this.db, access) };
+      const state = { ...this.currentPopup, access: describeAccess(this.db, access) };
+      if (query.duplicates === "true" && state.proposals.length) {
+        state.duplicates = readSnapshot(() => reviewDuplicates(this.db, state.proposals));
+      }
+      return state;
     }
 
     if (method === "POST" && pathname === "/v1/popup/preview") {
@@ -945,8 +1010,9 @@ export class StandaloneAgentServer {
     }
 
     if (method === "POST" && pathname === "/v1/popup/close") {
-      if (this.currentPopup.waiting && this.currentPopup.session_id) {
-        const {submission:sub}=commitReview(this,{session_id:this.currentPopup.session_id,action:"cancelled"});
+      const {session_id, waiting, proposals} = this.currentPopup;
+      if (session_id && (waiting || proposals.length) && sessionReply(session_id).status === "pending") {
+        const {submission:sub}=commitReview(this,{session_id,action:"cancelled"});
         this.recordSubmission(sub);
         this.pushEvent("popup_cancelled", sub);
       }

@@ -3304,6 +3304,34 @@ test("review receipts survive eviction and restart, exclude content, distinguish
   }finally{await client.close();fs.rmSync(dir,{recursive:true,force:true});}
 });
 
+test("closing a pending asynchronous review records cancellation without overwriting a submitted outcome", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({dbPath, preferStandalone: true});
+  const post = (route, body = {}) => client.call("/v1/popup" + route, { method: "POST", body });
+  const proposals = [{action: "create", title: "待审核"}];
+  const open = () => post("", {proposals, wait: false, no_browser: true});
+  const status = id => client.call("/v1/popup/session/" + id);
+  try {
+    const first = (await open()).session_id;
+    assert.equal((await status(first)).status, "pending");
+    await post("/close");
+    await post("/close");
+    assert.equal((await status(first)).status, "cancelled");
+    await assert.rejects(post("/submit", {session_id: first, accepted_proposals: proposals}), /REVIEW_CONFLICT/);
+    assert.equal(client.standalone.db.getTasks().length, 0);
+    const second = (await open()).session_id;
+    await post("/submit", {session_id: second, accepted_proposals: proposals});
+    await post("/close");
+    const failed = (await open()).session_id;
+    await post("/submit", {session_id: failed, accepted_proposals: [{action:"delete", task_id:1234}]});
+    await post("/close");
+    await client.close();
+    assert.equal((await status(first)).status, "cancelled");
+    assert.equal((await status(second)).result.outcome, "applied");
+    assert.equal((await status(failed)).result.outcome, "failed");
+  } finally { await client.close(); fs.rmSync(dir, {recursive: true, force: true}); }
+});
+
 test("receipt write failure rolls back tasks, idempotency and revision in the same transaction",async()=>{
   const client=new EisenhowerBridgeClient({dbPath:":memory:",preferStandalone:true});
   try {
@@ -3778,6 +3806,15 @@ test("duplicates use only active same-group titles across pages and never merge"
     assert.deepEqual(result.matches[0].differences,["priority"]);
     assert.deepEqual((await tool("find_duplicates",{...input,task_id:1})).matches.map(t=>t.id),[4,506]);
     assert.deepEqual((await tool("find_duplicates",{title:input.title})).matches.map(t=>t.id),[3]);
+    const proposals = [{action:"create", ...input}, {action:"create", title:input.title},
+      {action:"create", ...input, group_id:"@new"}, {action:"update", ...input, task_id:1}];
+    await c.call("/v1/popup", {method:"POST", body:{proposals, no_browser:true}});
+    assert.equal((await c.call("/v1/popup/state")).duplicates, undefined);
+    const {duplicates} = await c.call("/v1/popup/state?duplicates=true");
+    assert.deepEqual(duplicates.map(hits => hits.map(hit => hit.task.id)), [[1,4,506],[3],[],[]]);
+    assert.deepEqual(duplicates[0][0].differences, ["priority"]);
+    assert.equal(duplicates[0][0].task.updated_at, c.standalone.db.getTask(1).updated_at);
+    assert.ok(!("description" in duplicates[0][0].task));
     const last=await tool("get_context",{view:"brief"});
     assert.equal(first.change_cursor,last.change_cursor);
   } finally{await c.close();}

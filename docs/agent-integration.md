@@ -131,7 +131,7 @@ node agent/cli.mjs list --compact --limit 20 --cursor "$NEXT_CURSOR"
 ## 查阻塞与重复待办
 
 - `eisenhower_explain_blockers(id=4)` 或 `blockers 4` 读取已保存关系。`edges` 从任务指向正在等待的前置或子任务，`nodes` 给出对应状态和可推进性。`related_ids` 仅供参考。取消的前置需要用户决定更换或解除。默认最多 6 层，可设 `max_depth` 或 `--depth` 至 10 层。单次最多 60 个节点和 160 条阻塞边，关联最多列 20 条。`truncated` 或 `missing_ids` 提示仍需核实。
-- `eisenhower_find_duplicates(title="核对安装包", group_id="组 UID")` 或 `duplicates 核对安装包 --group "$GROUP_UID"` 返回同组至多三条相似待办，省略组只查未分组。可传入象限、优先级和截止时间比较不同字段，`task_id` 排除自身。标题匹配只是提醒。桌面审核窗可跳过、仍然新增，或对普通新增提案只更新已有任务的标题。转换时不覆盖现有备注、期限、象限及关系，仍需先预演并确认。历史复用和被批内名称引用的新增步骤保留原操作。
+- `eisenhower_find_duplicates(title="核对安装包", group_id="组 UID")` 或 `duplicates 核对安装包 --group "$GROUP_UID"` 返回同组至多三条相似待办，省略组只查未分组。可传入象限、优先级和截止时间比较不同字段，`task_id` 排除自身。标题匹配只是提醒。桌面审核窗和独立服务的内置浏览器小窗都可跳过、仍然新增，或对普通新增提案只更新已有任务的标题。转换时不覆盖现有备注、期限、象限及关系，仍需先预演并确认。历史复用和被批内名称引用的新增步骤保留原操作。
 - 两项工具都复用一致分页。读取中看板变化时先重新查询。任务详情中的阻塞链反映上次保存后的状态。
 
 ## 接续上一次工作
@@ -218,9 +218,9 @@ eisenhower_draft_history(mode="split", source_id=1, target_task_id=5, source_ids
 
 ### 确认、冲突与迟到的回复
 
-- 审核小窗按最终选择预演，每页最多 40 项。沿「查看下一页」检查所有影响，累计条数等于 `affected_count` 且已到末页后才能确认。修改选择或遇到 `STALE_PREVIEW` 时，从第一页重新预演。取消不会修改任务。
+- 审核小窗按最终选择预演，每页最多 40 项。点「下一页」或「查看下一页」检查所有影响，累计条数等于 `affected_count` 且已到末页后才能确认。修改选择或遇到 `STALE_PREVIEW` 时，从第一页重新预演。取消不会修改任务。
 - 已有直接写入授权时，可向 `eisenhower_batch_mutate` 传原 `ops`、预演原样返回的 `preconditions` 和本次唯一的 `idempotency_key`。版本变化会整批回滚。核实差异并重新确认后再提交。已提交的同键同内容重试返回原结果，同键不同内容会报错。记录只在本地数据库生效，恢复整库会清空记录。
-- 审核超时后用原编号调用 `eisenhower_get_popup_session`。支持 `durable_reviews` 的服务在本机保留 30 天结果。只有当前仍在等待的会话显示 `pending`，取消为 `cancelled`，失效或查无结果为 `expired` 或 `unknown`。旧版服务遇到未知会话也可能返回 `pending`。以上均不能自动重发。
+- 审核超时后用原编号调用 `eisenhower_get_popup_session`。支持 `durable_reviews` 的服务在本机保留 30 天结果。只有当前仍在等待的会话显示 `pending`，取消为 `cancelled`，失效或查无结果为 `expired` 或 `unknown`。旧版服务遇到未知会话也可能返回 `pending`。调用 `eisenhower_close_popup` 关闭仍待确认的提案时，即使送审用 `wait=false`，也会记录取消。直接退出独立浏览器进程可能没有回复，先查原会话，不自动重发。
 - `submitted` 表示收到回复。核对 `result.outcome` 的 `applied`、`partial`、`failed`、`skipped` 和 `feedback`，以及生效数、跳过数、从零开始的 `failed_indices`、删除编号与新建组。回执和任务修改在同一事务提交。服务重启或小窗缓存淘汰后，`recovered=true` 的结果只保留摘要，按 `applied_task_ids` 复查需要的任务。任务正文、消息和附言不进入持久回执。设置中的「清除审核结果」保留防止重放的空记录。整库恢复作废旧结果。
 
 ## 任务关系与执行顺序

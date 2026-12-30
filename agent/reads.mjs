@@ -4,6 +4,7 @@ import { applyScope, policy, deny } from "./access.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { extractTags } from "./db.mjs";
+import { duplicateIndex } from "./insights.mjs";
 const sql = name => readFileSync(new URL(name,import.meta.url), "utf8");
 const briefSql = sql("./brief.sql").replace("/* task-edges.sql */",sql("./task-edges.sql"));
 
@@ -17,6 +18,33 @@ export function duplicateTitles(db, query) {
   const { epoch, rev } = revision(db);
   return { titles: rows.map(t => [t.id, t.title, t.priority]),
     change_cursor: epoch + "." + rev, next_id: more ? rows.at(-1).id : null };
+}
+
+// The standalone popup also works without a built Vue app. Rank only titles
+// in the requested groups and resolve the finalists in the same read snapshot.
+export function reviewDuplicates(db, proposals) {
+  const inputs = proposals.map(p => {
+    if (p.action !== "create" || p.group_id === "@new" || typeof p.title !== "string" || !p.title.trim()) return null;
+    return { title: p.title, group_id: p.group_id ?? null, quadrant: p.quadrant ?? undefined,
+      priority: p.priority ?? undefined, due_at: p.due_at };
+  });
+  const titles = [];
+  for (const group_id of new Set(inputs.filter(Boolean).map(p => p.group_id))) {
+    let after = 0;
+    do {
+      const page = duplicateTitles(db, { group_id, after });
+      for (const [id, title, priority] of page.titles) titles.push({ id, title, priority, group_id });
+      after = page.next_id;
+    } while (after != null);
+  }
+  const rank = duplicateIndex(titles);
+  const ids = inputs.flatMap(p => p ? rank(p).map(hit => hit.task.id) : []);
+  const match = duplicateIndex(db.getTasksByIds(ids));
+  return inputs.map(p => p ? match(p).map(({task, reason, differences}) => ({
+    reason, differences, task: { id: task.id, display_id: task.display_id, title: task.title,
+      quadrant: task.quadrant, priority: task.priority, due_at: task.due_at,
+      origin_id: task.origin_id, updated_at: task.updated_at },
+  })) : []);
 }
 
 export function snapshot(db, read, version) {

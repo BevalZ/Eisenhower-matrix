@@ -288,6 +288,26 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn close_cancels_an_async_review_and_rejects_late_confirmation() {
+        let db = Db::open_in_memory().unwrap();
+        let agent = AgentControl::new(PathBuf::new());
+        let id = new_session_id(&db).unwrap();
+        agent.set_popup_payload(
+            serde_json::from_value(json!({
+                "session_id": id, "waiting": false, "mode": "review",
+                "proposals": [{"action":"create", "title":"待审核"}]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(status(&agent, &db, &id).unwrap()["status"], "pending");
+        agent.cancel_active_if_waiting(&db).unwrap();
+        agent.cancel_active_if_waiting(&db).unwrap();
+        let next = AgentControl::new(PathBuf::new());
+        assert_eq!(status(&next, &db, &id).unwrap()["status"], "cancelled");
+        assert!(next.submit_popup(&db, submit(&id, "待审核")).is_err());
+        assert!(db.get_tasks().unwrap().is_empty());
+    }
+    #[test]
     fn restart_recovers_only_metadata_and_cannot_replay_a_different_selection() {
         let db = Db::open_in_memory().unwrap();
         let agent = AgentControl::new(PathBuf::new());
