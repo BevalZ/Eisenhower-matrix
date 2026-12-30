@@ -646,6 +646,11 @@ export class StandaloneAgentServer {
 
   async dispatch(method, pathname, parsedUrl, req, browser = null) {
     const query = Object.fromEntries(parsedUrl.searchParams.entries());
+    const overview = method === "GET" && ["/v1/context", "/v1/triage"].includes(pathname);
+    if (overview && query.group_id !== undefined) {
+      if (!query.group_id.trim()) throw new Error("请指定有效的任务组 UID");
+      query.view = "brief";
+    }
     const input = ["POST", "PUT", "PATCH"].includes(method) ? await readJsonBody(req) : {};
     const access = policy(this.db);
     if (browser) {
@@ -684,7 +689,7 @@ export class StandaloneAgentServer {
       };
     }
 
-    if (method === "GET" && ["/v1/context","/v1/triage"].includes(pathname) && query.view==="brief") {
+    if (overview && query.view === "brief") {
       return readSnapshot(() => brief(this.db,query));
     }
     if (method === "GET" && pathname === "/v1/context") {

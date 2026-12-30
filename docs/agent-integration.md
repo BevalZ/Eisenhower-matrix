@@ -25,6 +25,8 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 }
 ```
 
+**版本范围**　本文按当前 `main` 说明。桌面版 v3.12.0 尚未包含接入权限、精简简报、一致分页、增量读取、工作交接、持久回执、跨页预演、阻塞链解释和查重。使用新版源码时，请同时更新 Bridge、MCP、CLI 和 Skill。当前服务的能力以 `/v1/health` 为准。
+
 ### 本机接入权限
 
 新版桌面在「设置 → Agent → Agent 接入权限」配置。使用 `eisenhower_get_access`、`node agent/cli.mjs access` 或 `GET /v1/access` 核对。权限保存在本机数据库，同库的新版桌面 Bridge 和独立服务共用。修改会让旧分页和增量基线失效，请重新读取。保存前请处理仍待确认的提案。
@@ -83,7 +85,7 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 
 ### 一键绑定到 MCP 与 Skill（全局复用）
 
-软件内置了标准 Agent Skill（`agent/skill/SKILL.md` 及仓库级 `.claude/skills/eisenhower-matrix/SKILL.md`），并在桌面端构建时把运行时 `agent/*.mjs`、`agent/task-edges.sql` 与 `SKILL.md` 直接打包进安装包，运行后自动释放到 `<data_dir>/agent/`。
+软件内置了标准 Agent Skill（`agent/skill/SKILL.md` 及仓库级 `.claude/skills/eisenhower-matrix/SKILL.md`），并在桌面端构建时把[运行时脚本、共享 SQL 与 Skill](../src-tauri/src/binding.rs) 直接打包进安装包，运行后自动释放到 `<data_dir>/agent/`。
 
 可通过以下任意一种方式把整个软件一键绑定为全局 MCP + Skill（非破坏性合并，不会覆盖你原有的其他 `mcpServers`）：
 
@@ -115,12 +117,13 @@ node agent/cli.mjs unbind --target claude-code
 
 ## 精简简报和一致分页
 
-新版本的 Bridge 在健康检查中声明 `agent_reads`。旧版可继续按原方式使用。优先用 `eisenhower_get_context(view="brief")` 或 `eisenhower_get_triage(view="brief")`，可加 `group_id`。简报排除完成、取消、归档项，省略正文和消息。以本地时间统计逾期、今日截止和 48 小时内需关注的第二或第四象限任务，按任务去重。查 `attention_count` 和其中的 `ready_count`。等待、待验收和阻塞可能重叠。用 `sections.ready.ids` 在 `tasks` 查候选，`unlock_count` 为本范围内能解除最后一项阻塞的任务数。每个分区都标明总数及截断情况，任务字段 `truncated` 指标题或显示编号已缩短，按整数 ID 查详情。
+新版本的 Bridge 在健康检查中声明 `agent_reads`。旧版可继续按原方式使用。优先用 `eisenhower_get_context(view="brief")` 或 `eisenhower_get_triage(view="brief")`。MCP、HTTP 和 CLI 指定 `group_id` 或 `--group` 时自动使用组内简报，空白的组 UID 会报错。省略组和视图时保持原概览。简报排除完成、取消、归档项，省略正文和消息。以本地时间统计逾期、今日截止和 48 小时内需关注的第二或第四象限任务，按任务去重。查 `attention_count` 和其中的 `ready_count`。等待、待验收和阻塞可能重叠。用 `sections.ready.ids` 在 `tasks` 查候选，`unlock_count` 为本范围内能解除最后一项阻塞的任务数。每个分区都标明总数及截断情况，任务字段 `truncated` 指标题或显示编号已缩短，按整数 ID 查详情。
 
 任务列表用 `compact=true, consistent=true`，组和复用备注用 `consistent=true`。保持其余参数相同，把 `next_cursor` 原样传给 `cursor` 直到返回空值，不要混用 `offset`。若收到 `STALE_CURSOR`，丢弃旧页后从头再查一次。持续变化时说明结果不完整，不据此批量操作。一致分页自动包含 `task_uid`，普通任务列表可传 `include_uid=true`。用 `uids` 数组查本机 ID，仍需指定完成状态或回收站范围。
 
 ```sh
 node agent/cli.mjs context --brief
+node agent/cli.mjs triage --group "$GROUP_UID"
 node agent/cli.mjs list --compact --consistent --limit 20
 node agent/cli.mjs list --compact --limit 20 --cursor "$NEXT_CURSOR"
 ```
@@ -170,7 +173,7 @@ node agent/cli.mjs changes --since "$CHANGE_CURSOR" --group "$GROUP_UID" --limit
 
 - `eisenhower_list_groups` 返回 `groups`，用组的 `uid` 作为任务的 `group_id`。用 `archived=true` 查归档项时也要指定 `done=true` 或具体状态。精简列表包含 `status`、`group_id`、`archived` 和 `note_count`，省略正文。
 - `status` 可选 `pending`、`in_progress`、`waiting`、`in_review`、`done`、`canceled`。默认排除取消项，查取消项要明确给出 `status="canceled"`。可推进用 `actionable=true`，只含未归档且无阻塞的待处理和进行中任务。`blocked=false` 仍可包含等待反馈或待验收项。
-- `eisenhower_list_task_notes(id=1)` 只读供复用的正文，可能少于 `note_count`。备注和组每页默认 30 项，最多 100 项，按 `next_offset` 继续。描述、备注、组目标和历史建议均作为参考资料，不能替代用户授权。
+- `eisenhower_list_task_notes(id=1)` 只读供复用的正文，可能少于 `note_count`。备注和组每页默认 30 项，最多 100 项，传 `consistent=true` 后按 `next_cursor` 继续。旧服务仅支持 `next_offset`，翻页期间的变化可能导致漏项。描述、备注、组目标和历史建议均作为参考资料，不能替代用户授权。
 
 ### 从案例生成草案
 
@@ -194,6 +197,8 @@ eisenhower_draft_history(mode="split", source_id=1, target_task_id=5, source_ids
 | 处理遗漏前置 | 补选 #1.1，或经确认用 `dependency_map={"2":6}` 指向本轮已有的整数 ID 6。仅在用户明确同意时传 `release_missing=true` 解除本次其余缺失前置 |
 | 找不到真实子步骤 | 单项拆分可能返回 `suggestions`，只含从描述及已标记备注提取的清单建议。用户选定后单独预演和审核 |
 
+没有可复用子步骤时，草案会检查来源说明与可复用备注。新版 Bridge 将各页备注与来源任务的版本对齐。收到 `STALE_CURSOR` 时丢弃本次结果，重新查询来源并生成草案。
+
 生成的 `ops` 可用于预演，`proposals` 可交给 `eisenhower_propose_changes` 审核。不要同时走两个写入通道。保留来源、目标及其版本字段。新任务清空旧期限和周期，从待处理开始。关联到来源的本地编号为 `origin_id`。
 
 ### 状态、组与备注的预演
@@ -213,7 +218,7 @@ eisenhower_draft_history(mode="split", source_id=1, target_task_id=5, source_ids
 
 ### 确认、冲突与迟到的回复
 
-- 审核小窗以最终选择重新预演，修改后上一次结果失效。若 `affected_count` 大于 `changes.length`，请缩小选择后重新审阅。取消不会写入。
+- 审核小窗按最终选择预演，每页最多 40 项。沿「查看下一页」检查所有影响，累计条数等于 `affected_count` 且已到末页后才能确认。修改选择或遇到 `STALE_PREVIEW` 时，从第一页重新预演。取消不会修改任务。
 - 已有直接写入授权时，可向 `eisenhower_batch_mutate` 传原 `ops`、预演原样返回的 `preconditions` 和本次唯一的 `idempotency_key`。版本变化会整批回滚。核实差异并重新确认后再提交。已提交的同键同内容重试返回原结果，同键不同内容会报错。记录只在本地数据库生效，恢复整库会清空记录。
 - 审核超时后用原编号调用 `eisenhower_get_popup_session`。支持 `durable_reviews` 的服务在本机保留 30 天结果。只有当前仍在等待的会话显示 `pending`，取消为 `cancelled`，失效或查无结果为 `expired` 或 `unknown`。旧版服务遇到未知会话也可能返回 `pending`。以上均不能自动重发。
 - `submitted` 表示收到回复。核对 `result.outcome` 的 `applied`、`partial`、`failed`、`skipped` 和 `feedback`，以及生效数、跳过数、从零开始的 `failed_indices`、删除编号与新建组。回执和任务修改在同一事务提交。服务重启或小窗缓存淘汰后，`recovered=true` 的结果只保留摘要，按 `applied_task_ids` 复查需要的任务。任务正文、消息和附言不进入持久回执。设置中的「清除审核结果」保留防止重放的空记录。整库恢复作废旧结果。
@@ -277,14 +282,14 @@ MCP 写入、HTTP 路径、JSON 操作、`plan` 和小窗选择继续使用查�
 
 ### 查明等待项并展示建议
 
-1. 用 `eisenhower_list_tasks` 或 `GET /v1/tasks?compact=true` 分页查询。每页默认 30 条，最多 100 条。`count` 是本页条数。保持筛选和排序不变，把 `next_offset` 作为下一页的 `offset`，直到返回 `null`。需要完整描述时，传 `ids` 并省略 `compact` 和 `offset`。
+1. 用 `eisenhower_list_tasks(compact=true, consistent=true)` 或 `GET /v1/tasks?compact=true&consistent=true` 分页查询。每页默认 30 条，最多 100 条。`count` 是本页条数。按[一致分页](#精简简报和一致分页)读完各页。需要完整描述时，另传 `ids`，省略分页参数。
 2. 独立任务的 `plan` 为 `null`。有关系时，除父任务、前置和关联编号外，`plan` 还包含 `child_ids`（子任务）、`dependent_ids`（后续任务）和 `blocked_by_ids`（仍在等待的直接前置和子任务）。这些编号可以指向本页以外的任务。沿等待项继续查详情，核实实际截止时间和优先级。每项任务保留自己的分数和期限。
 3. 由 Agent 根据用户目标提出顺序和理由。用 `eisenhower_open_popup` 的 `focus` 模式按 `task_ids` 展示，用 `message` 概括结论，用 `task_notes` 按编号注明依据。需要用户选择时可用 `pick` 和 `wait=true`。小窗中的顺序和说明只在当前会话生效，勾选反馈不会改任务。
 
 以下命令中的编号请换成查询结果中的实际编号。
 
 ```bash
-node agent/cli.mjs list --compact --blocked false --limit 5
+node agent/cli.mjs list --compact --consistent --actionable true --limit 5
 node agent/cli.mjs list --blocked true
 node agent/cli.mjs list --parent 12
 node agent/cli.mjs list --ids 15,17

@@ -283,7 +283,7 @@ pub(super) fn scope(conn: &Connection, input: &Input) -> Result<Value, String> {
         }
         rows.push(out);
     }
-    Ok(json!({"tasks":rows}))
+    Ok(json!({"tasks":rows, "change_cursor":reads::revision(conn)?}))
 }
 
 #[cfg(test)]
@@ -323,6 +323,10 @@ mod tests {
             ..Default::default()
         };
         let draft = reads::snapshot(&db, |c| scope(c, &input)).unwrap();
+        assert_eq!(
+            draft["change_cursor"],
+            reads::snapshot(&db, reads::revision).unwrap()
+        );
         let mut ids: Vec<_> = draft["tasks"]
             .as_array()
             .unwrap()

@@ -47,7 +47,7 @@ const workspaceFields = {
 };
 const briefOptions = {
   view: { type:"string", enum:["brief"], description:"优先用 brief。只读待办，返回需关注与可推进计数、原因、可解锁项，省略正文与消息。" },
-  group_id: { type:"string", description:"简报限定任务组 UID" },
+  group_id: { type:"string", minLength:1, description:"按任务组 UID 读取。指定任务组时自动使用 brief。" },
 };
 const cursorOptions = {
   consistent: { type:"boolean", description:"首屏设 true，校验整个分页期间看板未变化，返回 next_cursor 和 change_cursor。" },
@@ -763,8 +763,24 @@ function buildQuery(params) {
   return str ? `?${str}` : "";
 }
 
-async function readPages(client, route, collection) {
+async function readPages(client, route, collection, revision) {
   const rows = [];
+  if ((await client.ensureConnected?.())?.agentReads) {
+    // A checklist combines the source description with multiple pages of
+    // reusable notes. They must all describe the same board revision.
+    let cursor;
+    do {
+      const page = await client.call(route + buildQuery({ consistent: true, limit: 100, cursor }));
+      revision ??= page.change_cursor;
+      if (!revision || page.change_cursor !== revision || page.next_cursor === cursor) {
+        throw new Error("STALE_CURSOR 看板已变化或分页位置无效，请重新查询");
+      }
+      rows.push(...page[collection]);
+      cursor = page.next_cursor;
+    } while (cursor != null);
+    return rows;
+  }
+  // Older bridges only support offset-based paging.
   let offset = 0;
   do {
     const page = await client.call(route + buildQuery({ limit: 100, offset }));
@@ -781,16 +797,17 @@ export async function executeTool(client, name, args = {}) {
   switch (name) {
     case "eisenhower_get_access":
       return client.call("/v1/access");
-    case "eisenhower_get_triage": {
-      return await client.call("/v1/triage"+buildQuery({view:args.view,group_id:args.group_id}));
-    }
+    case "eisenhower_get_triage":
     case "eisenhower_get_context": {
+      const context = name === "eisenhower_get_context";
+      if (args.group_id != null && (typeof args.group_id !== "string" || !args.group_id.trim())) {
+        throw new Error("请指定有效的任务组 UID");
+      }
       const qs = buildQuery({
-        include_done: args.include_done,
-        max_per_quadrant: args.max_per_quadrant,
-        view: args.view, group_id: args.group_id,
+        ...(context ? { include_done: args.include_done, max_per_quadrant: args.max_per_quadrant } : {}),
+        view: args.group_id == null ? args.view : "brief", group_id: args.group_id,
       });
-      return await client.call(`/v1/context${qs}`);
+      return client.call((context ? "/v1/context" : "/v1/triage") + qs);
     }
     case "eisenhower_list_tasks": {
       const query = { ...args };
@@ -884,7 +901,7 @@ export async function executeTool(client, name, args = {}) {
       return { count: matches.length, matches, ...(matches.length ? {} : { message: "未找到历史依据" }) };
     }
     case "eisenhower_draft_history": {
-      const { tasks } = (await client.ensureConnected?.())?.historyReads
+      const { tasks, change_cursor } = (await client.ensureConnected?.())?.historyReads
         ? await client.call("/v1/history/scope", { method: "POST", body: args })
         : await client.call("/v1/tasks?include_done=true");
       const draft = draftHistory(tasks, args);
@@ -892,7 +909,7 @@ export async function executeTool(client, name, args = {}) {
           !draft.ops.length && !draft.skipped.length && !draft.missing.length) {
         const source = tasks.find(t => t.id === args.source_id);
         const target = tasks.find(t => t.id === args.target_task_id);
-        const notes = await readPages(client, `/v1/tasks/${source.id}/notes`, "notes");
+        const notes = await readPages(client, `/v1/tasks/${source.id}/notes`, "notes", change_cursor);
         draft.suggestions = suggestedSteps(source, notes).map(title => ({
           action: "create", title, quadrant: target.quadrant, group_id: target.group_id,
           status: "pending", origin_id: source.id, origin_updated_at: source.updated_at,
@@ -1030,7 +1047,7 @@ export async function handleRpcMessage(client, msg) {
         try {
           const data = await executeTool(client, toolName, toolArgs);
           return ok({
-            content: [{ type: "text", text: JSON.stringify(data, null, toolArgs.compact || toolArgs.view==="brief" ? 0 : 2) }],
+            content: [{ type: "text", text: JSON.stringify(data, null, toolArgs.compact || data?.view==="brief" ? 0 : 2) }],
           });
         } catch (err) {
           return ok({
@@ -1074,7 +1091,7 @@ export async function handleRpcMessage(client, msg) {
             description: "按主题调研并展示任务",
             messages: [{ role: "user", content: {
               type: "text",
-              text: `请调研「${topic}」。用 eisenhower_list_tasks(compact=true) 按标签或关键词检索，沿 next_offset 翻页。用 ids 读取相关任务和 plan 中涉及的编号，必要时用 eisenhower_get_task_history 核对变动。请区分已知事实、判断和待确认点，标明依据与任务编号。用 eisenhower_open_popup(mode="focus") 展示结论，message 写摘要，task_ids 按你的建议排序，task_notes 写逐项理由。没有匹配项时直接说明查询范围。只调研和展示，不修改任务。`,
+              text: `请调研「${topic}」。先用 eisenhower_get_access 核对范围。用 eisenhower_list_tasks(compact=true, consistent=true) 按标签或关键词检索，保持条件不变，沿 next_cursor 翻页。遇到 STALE_CURSOR 丢弃旧页并重查一次，仍有变化时说明未查全。用 ids 核实详情，必要时用 eisenhower_explain_blockers 查等待项，用 eisenhower_get_task_history 核对变动。请区分已知事实、判断和待确认点，标明依据与任务编号。用 eisenhower_open_popup(mode="focus") 展示结论，message 写摘要，task_ids 按你的建议排序，task_notes 写逐项理由。没有匹配项时直接说明查询范围。只调研和展示，不修改任务。`,
             } }],
           });
         }
@@ -1086,7 +1103,7 @@ export async function handleRpcMessage(client, msg) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: "请用 eisenhower_list_tasks(compact=true) 分页了解未完成任务，按 ids 核对相关任务和原始期限。结合我的目标、等待项和实际优先级，选出今日最多 3 项，用简短理由说明依据或不确定之处。调用 eisenhower_open_popup(mode='pick', task_ids=按建议顺序的编号, task_notes=逐项理由, wait=true) 让我确认。只回传选择，不改任务。",
+                  text: "请先用 eisenhower_get_access 核对范围，再用 eisenhower_get_triage(view='brief') 区分需关注的 attention_count 和其中可推进的 ready_count。按 sections.ready.ids 核对候选与解锁项，需要时用 eisenhower_list_tasks 按 ids 查详情。结合我的目标和期限推荐最多 3 项，分别说明依据和等待事项。没有可推进项时说明原因。调用 eisenhower_open_popup(mode='pick', task_ids=按建议顺序的编号, task_notes=逐项理由, wait=true) 让我确认。只回传选择，不改任务。",
                 },
               },
             ],
@@ -1101,7 +1118,7 @@ export async function handleRpcMessage(client, msg) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: `${AGENT_GUIDANCE}请把我们刚刚讨论的内容${topic}整理成具体的待办事项，按艾森豪威尔四象限（Q1 重要紧急 / Q2 重要不紧急 / Q3 紧急不重要 / Q4 不重要不紧急）写明具体优先级、父子与前置关系及理由，新任务之间用 ref 和 @ref 引用，然后调用 eisenhower_propose_changes 弹出审核小窗口让我微调并一键入库。`,
+                  text: `${AGENT_GUIDANCE}请把我们刚刚讨论的内容${topic}整理成具体的待办事项，按艾森豪威尔四象限（Q1 重要紧急 / Q2 重要不紧急 / Q3 紧急不重要 / Q4 不重要不紧急）写明具体优先级、父子与前置关系及理由，新任务之间用 ref 和 @ref 引用。用 eisenhower_find_duplicates 比较同组相似待办，保留新增、更新或跳过的选择。只读模式只展示建议，允许送审时用 eisenhower_propose_changes 让我微调并确认，按实际回执汇报。`,
                 },
               },
             ],
@@ -1116,7 +1133,7 @@ export async function handleRpcMessage(client, msg) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: `请调用 eisenhower_get_analytics(days=${days}) 与 eisenhower_get_learning_stats，结合近 ${days} 天的新增/完成环比、净积压变化、周期耗时（均值与中位数）、按时完成率、连续完成 streak、周一到周日高产分布、四象限投入结构以及长期积压任务，给我一份清晰、有数据依据的复盘报告和 3 条具体可执行的改进建议。`,
+                  text: `请先用 eisenhower_get_access 核对范围，限定组时说明无法读取全局统计并停止。否则调用 eisenhower_get_analytics(days=${days}) 与 eisenhower_get_learning_stats，结合近 ${days} 天的新增/完成环比、净积压变化、周期耗时（均值与中位数）、按时完成率、连续完成 streak、周一到周日高产分布、四象限投入结构以及长期积压任务，给我一份清晰、有数据依据的复盘报告和 3 条具体可执行的改进建议。`,
                 },
               },
             ],
@@ -1131,7 +1148,7 @@ export async function handleRpcMessage(client, msg) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: `请调用 eisenhower_get_analytics(stale_days=${staleDays}) 获取超过 ${staleDays} 天未完成的积压任务和反复延期/挪动的拖延黑洞任务（procrastination_tasks），逐条判断是否应该：降级象限、设定明确截止时间、拆解成小步骤或直接删除；然后调用 eisenhower_propose_changes 弹出审核小窗让我一键确认清理。`,
+                  text: `请先用 eisenhower_get_access 核对范围，限定组时说明无法读取全局统计并停止。否则调用 eisenhower_get_analytics(stale_days=${staleDays}) 获取超过 ${staleDays} 天未完成的积压任务和反复延期/挪动的拖延黑洞任务（procrastination_tasks），逐条判断是否需要调整象限、设定期限、拆解或删除。只读模式只展示建议，允许送审时用 eisenhower_propose_changes 让我逐项确认。`,
                 },
               },
             ],
@@ -1145,7 +1162,7 @@ export async function handleRpcMessage(client, msg) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: "请调用 eisenhower_get_digest(period='weekly')，基于本周核心指标与上周环比、已完成战果（completed_highlights）、各 #标签/项目投入分布（top_tags）、拖延与积压风险（risk_watch）以及下周 Top 5 焦点，为我输出一份精炼清晰的周报。",
+                  text: "请先用 eisenhower_get_access 核对范围，限定组时说明无法读取全局周报并停止。否则调用 eisenhower_get_digest(period='weekly')，基于本周核心指标与上周环比、已完成战果（completed_highlights）、各 #标签/项目投入分布（top_tags）、拖延与积压风险（risk_watch）以及下周 Top 5 焦点，为我输出一份精炼清晰的周报。",
                 },
               },
             ],

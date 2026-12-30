@@ -431,7 +431,11 @@ test("handleRpcMessage handles prompts/list and prompts/get", async () => {
       params: { name: "research-tasks", arguments: { topic } },
     });
     const body = (await research("支付上线")).result.messages[0].content.text;
-    assert.match(body, /支付上线.*compact=true.*next_offset.*task_notes.*不修改任务/);
+    assert.match(body, /支付上线.*compact=true.*consistent=true.*next_cursor.*STALE_CURSOR.*task_notes.*不修改任务/);
+    const daily = await handleRpcMessage(client, {
+      jsonrpc: "2.0", id: 13, method: "prompts/get", params: { name: "daily-triage" },
+    });
+    assert.match(daily.result.messages[0].content.text, /get_triage.*brief.*attention_count.*ready_count.*pick/);
     assert.equal((await research(" ")).error.code, -32602);
     const prompt = await handleRpcMessage(client, {
       jsonrpc: "2.0",
@@ -440,6 +444,7 @@ test("handleRpcMessage handles prompts/list and prompts/get", async () => {
       params: { name: "capture-from-chat", arguments: { topic: "Q4 规划" } },
     });
     assert.match(prompt.result.messages[0].content.text, /Q4 规划/);
+    assert.match(prompt.result.messages[0].content.text, /find_duplicates.*propose_changes/);
   } finally {
     await client.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -2132,6 +2137,8 @@ test("EisenhowerBridgeClient skips redundant /v1/health probes and auto-reconnec
     }), /不支持任务关系/);
     await assert.rejects(executeTool(client, "eisenhower_list_tasks", { blocked: false }), /不支持任务关系/);
     await assert.rejects(executeTool(client, "eisenhower_list_tasks", { compact: true }), /不支持精简分页/);
+    await assert.rejects(executeTool(client, "eisenhower_get_triage", { group_id: "example" }), /不支持简报/);
+    await assert.rejects(client.call("/v1/context?group_id=example"), /不支持简报/);
     await assert.rejects(executeTool(client, "eisenhower_open_popup", { task_notes: { 1: "注意" } }), /不支持精简分页/);
     assert.equal(srv1.getHealthHits(), 1);
     assert.equal(srv1.getDataHits(), 3);
@@ -3069,6 +3076,41 @@ test("checklist suggestions span note pages, stay optional and exclude ordinary 
   } finally { await client.close(); }
 });
 
+test("checklist drafts reject changes between the source and notes or between note pages", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const options = { mode: "split", source_id: 1, target_task_id: 2 };
+  const note = body => ({ action: "add_note", id: 1, note: { body, reusable: true } });
+  const draft = bridge => executeTool(bridge, "eisenhower_draft_history", options);
+  try {
+    await client.ensureConnected();
+    const db = client.standalone.db;
+    db.executeBatchOps([
+      { action: "create", title: "上次检查" }, { action: "complete", id: 1 },
+      { action: "create", title: "再次检查" }, note("- 核对清单"),
+    ]);
+    db.executeBatchOps(Array.from({length: 100}, () => note("进度")));
+    for (const after of ["/v1/history/scope", "/v1/tasks/1/notes"]) {
+      let changed = false;
+      const interleaved = {
+        ensureConnected: () => client.ensureConnected(),
+        async call(route, request) {
+          const page = await client.call(route, request);
+          if (!changed && route.split("?")[0] === after) {
+            changed = true;
+            db.executeBatchOps([note("- 新增步骤")]);
+          }
+          return page;
+        },
+      };
+      await assert.rejects(draft(interleaved), /STALE_CURSOR/);
+      assert.ok(changed);
+    }
+    const current = await draft(client);
+    assert.deepEqual(current.suggestions.map(s => s.title).sort(), ["新增步骤", "核对清单"]);
+    assert.deepEqual(current, await draft({ call: client.call.bind(client) }));
+  } finally { await client.close(); }
+});
+
 test("CLI workspace queries, draft edits and guarded retries use the same task IDs", async () => {
   const { dir, dbPath } = tempDbPath();
   const { execFileSync } = await import("node:child_process");
@@ -3077,6 +3119,8 @@ test("CLI workspace queries, draft edits and guarded retries use the same task I
   ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
   try {
     const group = run("batch", "--ops", JSON.stringify(workspaceFixture.setup)).created_group_ids[0];
+    assert.equal(run("context", "--group", group).pending_count, 4);
+    assert.equal(run("triage", "--group", group).pending_count, 4);
     run("batch", "--ops", JSON.stringify(workspaceFixture.finish));
     assert.equal(run("groups", "--limit", "1").groups[0].uid, group);
     assert.deepEqual(run("notes", "1").notes.map(n => n.body), ["双架构验收"]);
@@ -3136,6 +3180,11 @@ test("brief differentiates actionable work from attention, bounds details and pr
       assert.equal(view.tasks.find(t=>t.id===3).reason,"waiting");
       assert.equal(view.tasks.length,4);
       assert.equal((await call(name,{view:"brief",group_id:"empty"})).pending_count,0);
+      assert.equal((await call(name,{group_id:"empty"})).pending_count,0);
+      const route = "/v1/" + name.slice(4);
+      assert.equal((await client.call(route + "?group_id=empty")).pending_count, 0);
+      await assert.rejects(client.call(route + "?group_id=%20"), /任务组/);
+      await assert.rejects(call(name,{group_id:""}),/任务组/);
     }
     const more=Array.from({length:40},(_,i)=>({action:"create",title:"很长的标题".repeat(100),
       description:"正文应当省略",quadrant:1+i%4,priority:99,due_at:1680000000000}));

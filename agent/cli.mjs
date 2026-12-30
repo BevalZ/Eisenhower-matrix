@@ -118,7 +118,7 @@ function printHelp() {
   单任务命令支持层级编号，如 update 14.10 --title "复核"。JSON 批量操作使用列表返回的整数 id。
 
 命令:
-  context / triage --brief    精简待办与可推进项，可加 --group UID
+  context / triage --brief    精简待办与可推进项，指定 --group UID 时自动使用简报
   list --compact --consistent 一致分页，继续时加 --cursor 值。groups 和 notes 同样支持。
   list --uids UID,UID         用稳定 UID 读取当前编号，--include-uid 也可给普通列表加 UID
   context                     输出给 Agent 消费的结构化四象限上下文（JSON，含学习画像摘要）
@@ -310,7 +310,7 @@ async function main() {
     switch (cmd) {
       case "triage":
       case "context": {
-        if (flags.brief || flags.view==="brief") {
+        if (flags.brief || flags.view==="brief" || flags.group !== undefined) {
           result=await executeTool(client,"eisenhower_get_"+cmd,{view:"brief",group_id:flags.group,include_done:flags["include-done"]});
           break;
         }

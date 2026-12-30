@@ -109,7 +109,7 @@ impl Policy {
                 | "/v1/duplicates/titles"
                 | "/v1/history/notes"
                 | "/v1/popup/state" => true,
-                "/v1/context" | "/v1/triage" => query.get("view").is_some_and(|v| v == "brief"),
+                "/v1/context" | "/v1/triage" => reads::wants_brief(query),
                 "/v1/changes" => query.get("group_id").is_some_and(|g| self.allows_group(g)),
                 _ => {
                     path.starts_with("/v1/popup/session/")
@@ -389,6 +389,12 @@ mod tests {
         assert_eq!(context["pending_count"], 4);
         assert_eq!(context["ready_count"], 2);
         assert!(!context.to_string().contains("外部"));
+        for path in ["/v1/context?group_id=empty", "/v1/triage?group_id=empty"] {
+            let empty = get(path).await.unwrap();
+            assert_eq!(empty["view"], "brief");
+            assert_eq!(empty["pending_count"], 0);
+        }
+        assert!(get("/v1/context?group_id=%20").await.is_err());
         let history = call("POST", "/v1/history/find", json!({"q":"资料"}))
             .await
             .unwrap();

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { similarCompleted } from "./history.mjs";
+import { revision } from "./reads.mjs";
 
 const sql = name => readFileSync(new URL("./history-" + name + ".sql", import.meta.url), "utf8");
 const candidates = sql("candidates");
@@ -57,5 +58,6 @@ export function historyScope(db, input) {
       depends_on_ids: t.plan.depends_on_ids },
     ...(t.id === input.source_id && input.mode === "split" ? { description: t.description } : {}),
   }));
-  return { tasks };
+  const { epoch, rev } = revision(db);
+  return { tasks, change_cursor: epoch + "." + rev };
 }

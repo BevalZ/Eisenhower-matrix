@@ -33,6 +33,7 @@ function checkBridgeSupport(endpoint, path, body) {
     throw new Error("UNSUPPORTED 当前 Bridge 不支持增量查询，请升级或按原范围重新查询。");
   }
   if (!endpoint.agentReads && (query.get("view") === "brief" ||
+      (["/v1/context", "/v1/triage"].includes(route) && query.has("group_id")) ||
       ["consistent", "cursor", "uids", "include_uid"].some(k=>query.has(k)))) {
     throw new Error("UNSUPPORTED 当前 Bridge 不支持简报、稳定编号或一致分页，请升级并重启。");
   }

@@ -898,7 +898,7 @@ async fn dispatch_bridge(
             }))
         }
 
-        ("GET", "/v1/context" | "/v1/triage") if req.query.get("view").is_some_and(|s|s=="brief") => {
+        ("GET", "/v1/context" | "/v1/triage") if reads::wants_brief(&req.query) => {
             access::read(db,|conn|reads::brief(conn,&req.query)).map_err(err_400)
         }
         ("GET", "/v1/context") => {

@@ -52,6 +52,10 @@ pub(super) fn duplicate_titles(conn: &Connection, q: &Query) -> Result<Value, St
     Ok(json!({"titles":titles,"change_cursor":revision(conn)?,"next_id":next}))
 }
 
+pub(super) fn wants_brief(query: &Query) -> bool {
+    query.get("view").is_some_and(|v| v == "brief") || query.contains_key("group_id")
+}
+
 pub(super) fn brief(conn: &Connection, query: &Query) -> Result<Value, String> {
     if parse_bool_query(query, "include_done") == Some(true) {
         return Err("简报只包含当前待办，请去掉 include_done".into());
@@ -65,7 +69,10 @@ pub(super) fn brief(conn: &Connection, query: &Query) -> Result<Value, String> {
     });
     let now = Local::now();
     let midnight = crate::db::local_midnight_ms(now.date_naive().succ_opt().ok_or("无效日期")?)?;
-    let group = query.get("group_id").filter(|s| !s.is_empty());
+    let group = query.get("group_id");
+    if group.is_some_and(|s| s.trim().is_empty()) {
+        return Err("请指定有效的任务组 UID".into());
+    }
     let body: String = conn
         .prepare_cached(sql)
         .map_err(|e| e.to_string())?
