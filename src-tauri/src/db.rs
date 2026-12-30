@@ -4408,7 +4408,7 @@ mod tests {
         assert_eq!(db.get_tasks().unwrap()[0].due_at, None);
     }
 
-    /// One WebDAV round as `sync_to_webdav` does it, with `file` standing in for the server.
+    /// Database-only round trip. Conditional HTTP and retries are tested in webdav/tests.rs.
     fn webdav_round(db: &Db, file: &mut Option<String>) -> usize {
         let (incoming, schema, _ai,workspace) = parse_webdav_payload(file.as_deref()).unwrap();
         let applied = db.merge_workspace(&incoming, schema,&workspace).unwrap();

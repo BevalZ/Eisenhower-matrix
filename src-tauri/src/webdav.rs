@@ -67,6 +67,14 @@ fn extract_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+// A wildcard or a list would test a different condition than the specific
+// representation we merged. Weak validators cannot protect an If-Match PUT.
+fn strong_etag(tag: &str) -> bool {
+    tag.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .is_some_and(|inner| inner.bytes().all(|b| matches!(b, b'!' | b'#'..=b'~')))
+}
+
 enum WriteCondition<'a> {
     Create,
     Replace(&'a str),
@@ -158,32 +166,30 @@ pub async fn download(url: &str, username: &str, password: &str) -> Result<Optio
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Cursor {
     etag: String,
+    #[serde(flatten)]
+    version: LocalVersion,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct LocalVersion {
     watermark: i64,
     revision: i64,
     ai_saved_at: i64,
 }
 
-impl Cursor {
+impl LocalVersion {
     fn current(&self, db: &Db) -> Result<bool, String> {
         Ok(db.webdav_version()? == (self.watermark, self.revision)
             && db.ai_config_snapshot()?.3 == self.ai_saved_at)
     }
 
-    fn save(
-        db: &Db,
-        etag: Option<String>,
-        watermark: i64,
-        revision: i64,
-        ai_saved_at: i64,
-    ) -> Result<(), String> {
-        let Some(etag) = etag else {
+    fn save(self, db: &Db, etag: Option<String>) -> Result<(), String> {
+        let Some(etag) = etag.filter(|tag| strong_etag(tag)) else {
             return db.delete_setting(CURSOR);
         };
-        let cursor = Self {
+        let cursor = Cursor {
             etag,
-            watermark,
-            revision,
-            ai_saved_at,
+            version: self,
         };
         db.set_setting(
             CURSOR,
@@ -223,7 +229,7 @@ pub async fn sync(
         .get_setting(CURSOR)?
         .and_then(|value| serde_json::from_str::<Cursor>(&value).ok());
     let mut probe = match cursor.as_ref() {
-        Some(c) if c.current(db)? => Some(c),
+        Some(c) if strong_etag(&c.etag) && c.version.current(db)? => Some(c),
         _ => None,
     };
     let mut retried = false;
@@ -244,7 +250,7 @@ pub async fn sync(
             WebdavDownload::NotModified => {
                 // Local edits made while awaiting a 304 still need an upload.
                 if let Some(c) = conditional {
-                    if !c.current(db)? {
+                    if !c.version.current(db)? {
                         continue;
                     }
                 }
@@ -270,7 +276,11 @@ pub async fn sync(
         let ai = secrets::ai_sync_snapshot(db)?;
         let ai_saved_at = ai.saved_at;
         let (snapshot, revision) = db.webdav_snapshot(ai)?;
-        let watermark = snapshot.watermark;
+        let version = LocalVersion {
+            watermark: snapshot.watermark,
+            revision,
+            ai_saved_at,
+        };
         let ai_note = if ai_changed {
             "，并更新了 AI 配置"
         } else {
@@ -281,7 +291,7 @@ pub async fn sync(
             || ai_saved_at > remote_ai.as_ref().map_or(0, |a| a.saved_at)
             || !covers_snapshot(&incoming, &workspace, &snapshot);
         if !needs_upload {
-            Cursor::save(db, remote_etag, watermark, revision, ai_saved_at)?;
+            version.save(db, remote_etag)?;
             return Ok(SyncResult {
                 success: true,
                 message: if applied == 0 && !ai_changed {
@@ -295,13 +305,17 @@ pub async fn sync(
         drop((incoming, workspace));
         let condition = match (missing, remote_etag.as_deref()) {
             (true, _) => WriteCondition::Create,
-            (false, Some(tag)) if tag != "*" && !tag.starts_with("W/") => {
-                WriteCondition::Replace(tag)
-            }
+            (false, Some(tag)) if strong_etag(tag) => WriteCondition::Replace(tag),
             (false, None) if !retried => WriteCondition::Existing,
-            _ => {
+            (false, Some(_)) => {
                 return Err(
-                    "WebDAV 无法确认远端文件版本，已停止上传。请检查其他设备的同步状态后重试"
+                    "WebDAV 返回的版本号无法保护写入，已停止上传。请检查服务器是否支持强 ETag"
+                        .into(),
+                )
+            }
+            (false, None) => {
+                return Err(
+                    "WebDAV 冲突后未返回文件版本，已停止上传。请检查其他设备的同步状态后重试"
                         .into(),
                 )
             }
@@ -319,9 +333,9 @@ pub async fn sync(
                 return Err("WebDAV 文件再次被其他设备修改，本机更改尚未上传，请稍后重试".into());
             }
             WebdavUpload::Uploaded { etag } => {
-                // Never sample the live database here. Writes during PUT belong
-                // to the next round, even if a peer did not advance the watermark.
-                Cursor::save(db, etag, watermark, revision, ai_saved_at)?;
+                // Only the uploaded snapshot can advance the cursor. The live
+                // version is checked separately to warn about pending edits.
+                version.save(db, etag)?;
                 let mut message = if missing {
                     format!("WebDAV 上还没有数据，已上传 {uploaded} 个任务")
                 } else {
@@ -329,6 +343,9 @@ pub async fn sync(
                 };
                 if !missing && remote_etag.is_none() {
                     message.push_str("。服务器未提供版本号，请避免多台设备同时同步");
+                }
+                if !version.current(db)? {
+                    message.push_str("。上传期间本机有新修改，请再次同步");
                 }
                 return Ok(SyncResult {
                     success: true,

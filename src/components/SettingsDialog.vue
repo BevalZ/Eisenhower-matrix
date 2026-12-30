@@ -435,6 +435,7 @@ async function saveWd() {
   }
   if (webdav.password) webdavHasPassword.value = true;
   webdav.password = "";
+  syncMsg.value = "";
   webdavSaved.value = true;
   setTimeout(() => (webdavSaved.value = false), 2000);
 }
@@ -459,7 +460,6 @@ async function doSync() {
     syncMsg.value = `同步失败: ${errorText(e)}`;
   } finally {
     syncing.value = false;
-    setTimeout(() => (syncMsg.value = ""), 4000);
   }
 }
 
@@ -576,7 +576,6 @@ async function doRestore() {
     syncMsg.value = `恢复失败: ${errorText(e)}`;
   } finally {
     syncing.value = false;
-    setTimeout(() => (syncMsg.value = ""), 4000);
   }
 }
 </script>
@@ -815,7 +814,7 @@ async function doRestore() {
             <div class="status" :class="settings.webdav_configured ? 'ok' : 'warn'">
               <span class="dot"></span>{{ settings.webdav_configured ? "WebDAV 已配置" : "未配置 WebDAV" }}
             </div>
-            <button class="btn btn-primary btn-sm" :disabled="!webdav.url.trim() || webdavSaved" @click="saveWd">
+            <button class="btn btn-primary btn-sm" :disabled="syncing || !webdav.url.trim() || webdavSaved" @click="saveWd">
               {{ webdavSaved ? "已保存 ✓" : "保存配置" }}
             </button>
           </div>
@@ -841,7 +840,7 @@ async function doRestore() {
               适用于 WebDAV 和多端同步。开启后，API Key 会以<b>明文</b>写入 WebDAV 文件。
               关闭后仍会同步模型和接口地址，已上传的密钥不会自动删除。
             </p>
-            <p v-if="syncMsg" class="sync-msg">{{ syncMsg }}</p>
+            <p v-if="syncMsg" class="sync-msg" role="status">{{ syncMsg }}</p>
           </div>
         </div>
 

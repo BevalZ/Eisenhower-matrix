@@ -20,6 +20,7 @@ struct Dav {
     version: usize,
     tags: bool,
     omit_put_tag: bool,
+    reject_upload: bool,
     requests: Vec<Request>,
 }
 
@@ -31,6 +32,7 @@ impl Dav {
             version: 0,
             tags: true,
             omit_put_tag: false,
+            reject_upload: false,
             requests: vec![],
         }
     }
@@ -113,6 +115,7 @@ impl Dav {
                     Get(_) if self.body.is_none() => 404,
                     Get(Some(tag)) if *tag == current => 304,
                     Get(_) => 200,
+                    _ if self.reject_upload => 503,
                     Create if self.body.is_some() => 412,
                     Replace(tag) if self.body.is_none() || (tag != "*" && *tag != current) => 412,
                     _ => {
@@ -349,19 +352,21 @@ async fn writes_during_put_remain_pending_for_the_next_round() {
     let mut dav = Dav::new().await;
     let db = Db::open_in_memory().unwrap();
     let root = add(&db, "root", None);
-    dav.interleave(&db, |_, req| {
-        if *req == Create {
-            note(&db, root.id, "during PUT");
-            add(&db, "child", Some(root.id));
-        }
-    })
-    .await
-    .unwrap();
+    let result = dav
+        .interleave(&db, |_, req| {
+            if *req == Create {
+                note(&db, root.id, "during PUT");
+                add(&db, "child", Some(root.id));
+            }
+        })
+        .await
+        .unwrap();
+    assert!(result.message.contains("请再次同步"));
     assert_eq!(dav.titles(), ["root"]);
     assert!(dav.file().workspace.comments.is_empty());
     assert_eq!(dav.file().watermark, root.updated_at);
     assert!(db.sync_watermark().unwrap() > dav.file().watermark);
-    dav.round(&db).await;
+    assert!(!dav.round(&db).await.message.contains("请再次同步"));
     assert_eq!(dav.requests, [Get(None), Replace("\"v1\"".into())]);
     assert_eq!(dav.titles(), ["child", "root"]);
     assert_eq!(dav.file().workspace.comments[0].body, "during PUT");
@@ -379,13 +384,15 @@ async fn older_peer_rows_and_imports_invalidate_the_cache_even_at_equal_watermar
     let newer = add(&db, "newer", None);
     let stamp = newer.updated_at;
     let backup = db.export_all().unwrap();
-    dav.interleave(&db, |_, req| {
-        if *req == Create {
-            assert_eq!(db.merge_remote(&rows, SYNC_SCHEMA).unwrap(), 1);
-        }
-    })
-    .await
-    .unwrap();
+    let result = dav
+        .interleave(&db, |_, req| {
+            if *req == Create {
+                assert_eq!(db.merge_remote(&rows, SYNC_SCHEMA).unwrap(), 1);
+            }
+        })
+        .await
+        .unwrap();
+    assert!(result.message.contains("请再次同步"));
     assert_eq!(db.sync_watermark().unwrap(), stamp);
     dav.round(&db).await;
     assert_eq!(dav.requests, [Get(None), Replace("\"v1\"".into())]);
@@ -481,4 +488,118 @@ async fn missing_tags_never_reuse_an_old_validator_and_target_changes_reset_it()
     save_target(&db, &dav.url(), "another-user").unwrap();
     dav.round(&db).await;
     assert_eq!(dav.requests, [Get(None)]);
+}
+
+#[tokio::test]
+async fn successful_retry_reports_both_merges_and_keeps_all_three_edits() {
+    let mut dav = Dav::new().await;
+    let a = Db::open_in_memory().unwrap();
+    let b = Db::open_in_memory().unwrap();
+    add(&a, "local", None);
+    add(&b, "before", None);
+    dav.replace_from(&b);
+    let result = dav
+        .interleave(&a, |srv, req| {
+            if matches!(req, Replace(_)) && srv.version == 1 {
+                add(&b, "during", None);
+                srv.replace_from(&b);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.task_count, 2);
+    assert_eq!(
+        dav.requests,
+        [
+            Get(None),
+            Replace("\"v1\"".into()),
+            Get(None),
+            Replace("\"v2\"".into())
+        ]
+    );
+    assert_eq!(dav.titles(), ["before", "during", "local"]);
+    dav.round(&a).await;
+    assert_eq!(dav.requests, [Get(Some("\"v3\"".into()))]);
+}
+
+#[tokio::test]
+async fn upgrade_rechecks_a_falsely_clean_legacy_cursor_and_recovers_after_503() {
+    let mut dav = Dav::new().await;
+    let db = Db::open_in_memory().unwrap();
+    add(&db, "already uploaded", None);
+    dav.replace_from(&db);
+    let pending = add(&db, "previously missed", None);
+    // The previous implementation could save the live watermark next to an
+    // ETag for a file that did not contain the local edit.
+    db.set_settings_batch(&[
+        ("webdav_last_etag", "\"v1\""),
+        ("webdav_last_watermark", &pending.updated_at.to_string()),
+        ("webdav_last_ai_saved_at", "0"),
+    ])
+    .unwrap();
+    dav.reject_upload = true;
+    let err = dav.interleave(&db, |_, _| {}).await.unwrap_err();
+    assert!(err.contains("503"));
+    assert_eq!(dav.requests, [Get(None), Replace("\"v1\"".into())]);
+    assert!(db.get_setting(CURSOR).unwrap().is_none());
+    assert_eq!(dav.titles(), ["already uploaded"]);
+    dav.reject_upload = false;
+    dav.round(&db).await;
+    assert_eq!(dav.titles(), ["already uploaded", "previously missed"]);
+    dav.round(&db).await;
+    assert_eq!(dav.requests, [Get(Some("\"v2\"".into()))]);
+}
+
+#[tokio::test]
+async fn group_archive_and_restore_sync_even_when_no_task_version_changes() {
+    let mut dav = Dav::new().await;
+    let a = Db::open_in_memory().unwrap();
+    let b = Db::open_in_memory().unwrap();
+    batch(&a, json!([{"action":"create_group","title":"跨端归档"}]));
+    let group = a.groups().unwrap().remove(0).uid;
+    dav.round(&a).await;
+    dav.round(&b).await;
+    batch(&a, json!([{"action":"archive_group","group_id":group}]));
+    dav.round(&a).await;
+    assert_eq!(dav.round(&b).await.task_count, 1);
+    assert!(b.groups().unwrap()[0].archived_at.is_some());
+    batch(
+        &b,
+        json!([{"action":"archive_group","group_id":group,"archived":false}]),
+    );
+    dav.round(&b).await;
+    assert_eq!(dav.round(&a).await.task_count, 1);
+    assert!(a.groups().unwrap()[0].archived_at.is_none());
+    assert_eq!(dav.version, 3);
+}
+
+#[tokio::test]
+async fn settings_only_edits_during_put_do_not_advance_the_uploaded_version() {
+    let mut dav = Dav::new().await;
+    let db = Db::open_in_memory().unwrap();
+    db.set_settings_batch(&[("ai_saved_at", "1"), ("ai_model", "first")])
+        .unwrap();
+    let result = dav
+        .interleave(&db, |_, req| {
+            if *req == Create {
+                db.set_settings_batch(&[("ai_saved_at", "2"), ("ai_model", "second")])
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    assert!(result.message.contains("请再次同步"));
+    assert_eq!(dav.file().ai.unwrap().model, "first");
+    dav.round(&db).await;
+    assert_eq!(dav.requests, [Get(None), Replace("\"v1\"".into())]);
+    assert_eq!(dav.file().ai.unwrap().model, "second");
+}
+
+#[test]
+fn only_single_strong_validators_can_authorize_replacement() {
+    assert!(strong_etag("\"version,1\""));
+    assert!(strong_etag("\"\""));
+    for tag in ["*", "W/\"v1\"", "v1", "\"v1\", \"v2\"", "\"a b\""] {
+        assert!(!strong_etag(tag));
+    }
 }
