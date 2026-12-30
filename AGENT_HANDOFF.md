@@ -30,11 +30,12 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 ### 下一轮建议
 
 1. 在真实桌面与 Android 窗口检查长标题、中文输入法、软键盘和触屏拖动。重点检查历史步骤跨页选择、冲突后的重查，以及多选移组。
-2. 用两台支持层级编号的设备验证并发备注、归档组恢复及 WebDAV 合并。同一父任务下离线新增两个同号子项，检查双方合并后本机旧号不变，冲突项续号。换设备后按 UID 核实同一任务，再查本机编号。
+2. 用两台支持层级编号的设备和独立 WebDAV 测试文件复核[自动化场景](src-tauri/src/webdav/tests.rs)。先关闭测试设备的 AI 密钥发送开关，再使用虚构任务。离线添加同号子项和不同备注，轮流同步后检查双方旧号不变、冲突项续号、备注齐全。按 UID 核实同一任务，再查本机编号。若提示有待上传修改，请再次同步，避免使用覆盖恢复。
 3. 评估是否需要可恢复的任务变更游标，覆盖删除、关系端点、整库恢复和分页期间排序变化。小窗事件不能代表完整任务变动。
 
 ### 本轮验证记录
 
+- WebDAV 修复 `45ea686`、`d47d1b7` 已通过 [CI 52769714550](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52769714550)。14 项新增 Rust 测试覆盖并发冲突、同步期间本机写入、缓存恢复及双库合并。前端已验证上传失败时刷新已合并的任务并保留错误。真实网盘和两台设备仍待验证，见 [HANDOFF.md](HANDOFF.md) 第 17 轮。
 - 编号提交 `2d090d0` 的 [CI 52560195231](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52560195231) 发现恢复时序号互换。修复提交 `cb142af` 已通过本地 Agent 46 项和内存 SQLite 模拟，并随 `4910435` 推送到 `main`。[CI 52709067983](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52709067983) 已验证前端与 Rust 检查通过。详见 [HANDOFF.md](HANDOFF.md) 第 16 轮和第 15 轮。
 - 发布提交 `0e637cd` 的 [CI 52548200547](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52548200547) 通过前端 111 项、Agent 44 项、凭据扫描器 9 项和 Rust 87 项测试。另有 1 项手动性能基准按设计跳过。
 - CLI `preview --db :memory:` 已确认新建任务和前置关系会返回 `affected_count=2`，第二项为 `blocked`。
@@ -61,6 +62,7 @@ Agent → MCP / CLI → bridge-client.mjs
 | 新增详情或筛选交互 | `src/components/TaskEditDialog.vue`、`TaskCard.vue`、`DoneDrawer.vue`、`BoardFilterBar.vue`，配合 `src/boardFilter.ts`、`src/types.ts` 和 `src/composables/useTaskMutations.ts`。保持按需加载。 |
 | 看板排序、推荐与拖拽 | `src/ordering.ts`、`triage.ts`、`virtualRows.ts`、`taskSnapshot.ts`、`taskDelta.ts` 和对应测试。保留 `TaskCard.vue` 的 `touch-action: none` 与卡片高度重测。 |
 | 任务字段或表 | `src-tauri/src/models.rs`、`db.rs`、`agent.rs`、`agent/db.mjs`、`src/types.ts`。检查迁移、查询列、反序列化、测试构造、备份、WebDAV 和对等同步。 |
+| WebDAV | [同步逻辑](src-tauri/src/webdav.rs)、[数据库快照](src-tauri/src/db.rs) 和 [回环测试](src-tauri/src/webdav/tests.rs)。新增可同步实体时，检查合并、快照、版本比对和缓存失效。 |
 | 关系与预演 | `src-tauri/src/planning.rs`、`agent/planning.mjs`、`agent/task-edges.sql`、`src/components/TaskLinksEditor.vue`。回归 [共享夹具](agent/fixtures/linked-tasks.json) 的等待顺序、循环和回滚。 |
 | Agent 读写和审核 | `src-tauri/src/agent.rs`、`agent/standalone-server.mjs`、`bridge-client.mjs`、`mcp-server.mjs`、`cli.mjs`、`src/agentBridge.ts`、`AgentPopup.vue`。协议变动同步更新测试、接入指南和两份 Skill。 |
 | Tauri IPC | `src-tauri/src/lib.rs` 注册 `tauri::generate_handler!`，前端经 `useTasks.ts`、`useTaskMutations.ts` 或 `useSettingsActions.ts` 调用。 |

@@ -11,7 +11,7 @@
 
 ## 0. 当前状态
 
-**开发进度**　`2d090d0` 为看板和 Agent 增加子任务层级编号，例如 `14.1`、`14.10` 和 `14.1.1`。[CI 52560195231](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52560195231) 的前端检查通过，Rust 测试发现备份恢复时同级序号互换。后续提交 `cb142af` 已修正恢复和同步路径，并随交接提交 `4910435` 推送到 `main`。[CI 52709067983](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52709067983) 的前端和 Rust 检查均已通过。上述改动尚未发布新版本。
+**开发进度**　`main` 已修复 WebDAV 冲突重试覆盖远端文件和下载期间漏传本机修改的问题。见 [使用说明](README.md#webdav-同步) 和第 17 轮。此前加入的子任务层级编号及备份恢复修复已通过 [CI 52709067983](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52709067983)。上述改动尚未发布新版本。
 
 **[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0) 已正式发布**。远端附注标签指向 `0e637cd`。本次新增任务备注、六种执行状态、任务组、归档和历史拆分与复用。Agent 批量审核支持预演、冲突检查和幂等重试。
 
@@ -141,7 +141,7 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 | `binding.rs` | 把 Node 运行时和 Skill 嵌入桌面应用。新增运行时模块或 SQL 文件时同时更新嵌入清单 |
 | `sync.rs` | Tailscale 状态读取、TCP 同步服务（`POST /v1/sync`，Bearer 密钥）、HTTP 请求解析 |
 | `agent.rs` | 本地回环 Agent Bridge HTTP API（127.0.0.1 + Bearer Token + 发现文件）、弹窗交互会话等待与事件队列 |
-| `webdav.rs` | WebDAV 下载/上传与错误提示 |
+| [webdav.rs](src-tauri/src/webdav.rs) | WebDAV 下载、条件写入、冲突重试及进度缓存。见 [HTTP 回归测试](src-tauri/src/webdav/tests.rs) |
 | `jevai.rs` / `openai.rs` | 两家 AI 的分类调用与解析（共用 `classification()` 做偏置校准） |
 | `secrets.rs` | 凭据存储：桌面走系统凭据库，**Android/iOS 走应用数据库并标记为明文** |
 | `http.rs` | 共享 `reqwest::Client`（连接池/TLS 复用），WebDAV 用不跟随跳转的那个 |
@@ -150,7 +150,9 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 坑：
 - **数据目录**：桌面沿用 `dirs` 的历史路径（老数据不能丢），手机用 `app_data_dir`；改这里等于迁移用户数据，先想清楚。
 - **迁移顺序**：`ensure_sync_columns` 里先补 uid/时间列 → 修重复 uid → 再建唯一索引；索引建失败会让 `Db::open` panic。
-- **同步合并**：`merge_remote` 分 2000 条一个事务；`remote_schema < 1` 表示对端早于「截止时间」字段，**必须保留本地 `due_at`**。
+- **同步合并**　`merge_workspace` 对普通任务按每 2000 条一个事务处理。带关系、任务组或备注的载荷在同一事务内合并。`remote_schema < 1` 时保留本地 `due_at`。
+- **WebDAV 并发**　新文件用 `If-None-Match: *`，已有文件用本轮下载的强 ETag 作为 `If-Match`。遇到 412 只重试一次，每次都重新下载并合并。首次读取没有 ETag 的已有文件时，`If-Match: *` 只能检查文件仍存在。冲突后缺少版本号、版本号无效或再次遇到 412 时停止上传。
+- **WebDAV 进度**　`webdav_cursor_v2` 只记录已上传或与远端逐项核对过的快照。任务、删除记录、备注、组和时间戳在同一 SQLite 读事务中获取。导入或合并旧时间戳的记录时，在写事务内更新 `webdav_revision`。上传后读到的新版本只能用于提示用户再次同步。旧版 `webdav_last_*` 记录不再用于跳过下载。
 - **任务关系**。API 使用本地数字 ID，`tasks.links` 和同步协议 v3 使用稳定 UID。旧协议更新普通字段时保留关系。关系或被引用任务变化可触发全量刷新，详见 [性能报告](docs/performance.md)。
 - **子任务编号**　`display_id` 按字符串处理，`14.10` 和 `14.1` 是两个任务。备份查询可能走优先级索引，不能按返回行顺序重新编号。整库恢复时在同一事务中清空 `task_child_slots`、预留备份里的序号，再插入任务。合并时只给版本较新的记录预留空闲号，原有映射优先，缺号或冲突交给 [共享触发器](agent/workspace.sql) 续号。
 - **预演和审核**。`preview` 回滚且最多返回 40 条 `changes`，影响总数读 `affected_count`。正式提交复用 `ref` 和 `@ref`，不要复用临时 ID。带关系的审核整批提交，普通审核可能逐项成功或失败，检查 `result.errors` 和 `result.applied_tasks`。
@@ -177,13 +179,13 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 
 ## 7. 待办与已知问题
 
-**编号修复已由 GitHub CI 验证。** 下一步是验证工作区的真机交互和多设备同步。[工作区使用说明](docs/task-workspace.md) 和 [验收建议](AGENT_HANDOFF.md#下一步开发建议) 覆盖备注、执行状态、任务组及历史复用。
+**下一步验证真实 WebDAV 服务和两台设备的交互。** [工作区使用说明](docs/task-workspace.md) 和 [验收建议](AGENT_HANDOFF.md#下一步开发建议) 覆盖备注、执行状态、任务组及历史复用。
 
 | 领域 | 当前边界及后续验证 |
 |---|---|
 | 层级编号 | 两台设备离线时分别给同一父任务添加子项，恢复连接并双向同步。检查各自原有编号不变、同库内无重号、按编号能找到正确任务。旧备份无法还原未记录的历史序号。 |
 | 实机回归 | 在目标平台安装桌面包，检查中文输入、跨页选取历史步骤、版本冲突后重新预演和多选移组。Android 本轮未构建，仍需检查冷启动、触屏拖拽、横屏、移动网络下的 AI 和 WebDAV。 |
-| 工作区同步 | 两台设备升级到 schema 4 后验证并发追加备注、归档组恢复及 WebDAV 合并。另查旧客户端显示差异。 |
+| 工作区同步 | 用独立测试文件和虚构任务确认服务端返回强 ETag、拒绝过期条件写入。两台设备分别新增子项和备注，检查重试、归档组恢复和删除撤销。没有 ETag 的服务需轮流同步。 |
 | 隐私与备份 | `sync_ai_key` 默认开启时，AI 密钥可随同步写入 WebDAV 明文文件。可在设置里关闭发送。Android 凭据仍存应用私有数据库，后续评估系统密钥库。正式签名备份应单独保管，历史说明见第 6 轮。 |
 | 同步与历史 | 桌面对等同步已有按设备水位增量和全量回退，`sync_all_peers` 仍串行。全量传输要关注 16 MiB 限制与已完成墓碑增长。WebDAV 整库恢复可能重排本地 ID，恢复后重新查询再操作。 |
 | 启动失败 | 桌面启动在创建 WebView 前预注册 `AppState`，首次打开数据库失败会在 `setup` 重试。两次均失败时仍需设计可恢复的错误提示，保留启动顺序以免重现窗口抢跑。 |
@@ -192,6 +194,12 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 ---
 
 ## 8. 变更日志（新的一轮追加在最上面）
+
+### 第 17 轮 · 2026-12-30 · WebDAV 并发写入与同步进度
+
+- `45ea686` 修复首次建文件和冲突重试时可能覆盖其他设备修改的问题。下载时发生的编辑按任务、备注和组的 UID 与版本核对，上传时的新编辑留到下一次同步。上传失败后看板重新读取已合并的本地数据，并保留原始错误。见 [CI 52768554976](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52768554976)。
+- `d47d1b7` 增加待上传修改提示和强 ETag 检查。[CI 52769714550](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52769714550) 通过前端 114 项、Agent 46 项、凭据扫描器 9 项和 Rust 107 项测试，另有 1 项手动性能基准按设计跳过。类型检查、生产构建、首屏预算、凭据扫描与 `cargo check` 通过。
+- 新增 14 项 Rust 测试和 1 项前端测试。回环 HTTP 服务与内存 SQLite 覆盖连续冲突、旧缓存、503 后补传、离线同号子任务、并发备注、任务组归档恢复及删除撤销。未接入真实网盘，未做桌面与 Android 真机验证，未打标签或发布。
 
 ### 第 16 轮 · 2026-12-30 · 推送编号修复并完成 CI 验证
 
