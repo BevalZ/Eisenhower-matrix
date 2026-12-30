@@ -35,6 +35,8 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 | `eisenhower_list_tasks` | 按象限、标签、时间、`blocked` 或 `parent_id` 筛选任务。默认仅返回未完成项，用 `compact=true` 分页，用 `ids` 查详情 |
 | `eisenhower_resume_handoff` | 按组或最近一次交接，只读核对计划、任务、回执和变更 |
 | `eisenhower_save_handoff` | 经用户确认保存或清除本机指定组的交接摘要 |
+| `eisenhower_explain_blockers` | 只读查询阻塞链，分别列出前置、子任务与普通关联 |
+| `eisenhower_find_duplicates` | 按标题比较同组相似待办，不自动合并 |
 | `eisenhower_get_changes` | 从同库位置分页读取任务和任务组的净变化 |
 | `eisenhower_list_groups` | 分页查任务组，包含已归档组 |
 | `eisenhower_list_task_notes` | 按任务编号分页读取明确标为供复用参考的备注 |
@@ -108,6 +110,12 @@ node agent/cli.mjs list --compact --consistent --limit 20
 node agent/cli.mjs list --compact --limit 20 --cursor "$NEXT_CURSOR"
 ```
 
+## 查阻塞与重复待办
+
+- `eisenhower_explain_blockers(id=4)` 或 `blockers 4` 读取已保存关系。`edges` 从任务指向正在等待的前置或子任务，`nodes` 给出对应状态和可推进性。`related_ids` 仅供参考。取消的前置需要用户决定更换或解除。默认最多 6 层，可设 `max_depth` 或 `--depth` 至 10 层。单次最多 60 个节点和 160 条阻塞边，关联最多列 20 条。`truncated` 或 `missing_ids` 提示仍需核实。
+- `eisenhower_find_duplicates(title="核对安装包", group_id="组 UID")` 或 `duplicates 核对安装包 --group "$GROUP_UID"` 返回同组至多三条相似待办，省略组只查未分组。可传入象限、优先级和截止时间比较不同字段，`task_id` 排除自身。标题匹配只是提醒。桌面审核窗可跳过、仍然新增，或对普通新增提案只更新已有任务的标题。转换时不覆盖现有备注、期限、象限及关系，仍需先预演并确认。历史复用和被批内名称引用的新增步骤保留原操作。
+- 两项工具都复用一致分页。读取中看板变化时先重新查询。任务详情中的阻塞链反映上次保存后的状态。
+
 ## 接续上一次工作
 
 桌面任务组可展开「工作交接」。MCP 和 CLI 可读写同一份本机摘要。每组保留最近一份，不随 WebDAV、对等同步或备份迁移。整库恢复会清除交接。只在用户要求时保存目标、进展、待决定事项、成果引用、下一步，每栏最多 1,000 字。不要粘贴对话、密钥或任务原文。
@@ -150,6 +158,8 @@ node agent/cli.mjs changes --since "$CHANGE_CURSOR" --group "$GROUP_UID" --limit
 - `eisenhower_list_task_notes(id=1)` 只读供复用的正文，可能少于 `note_count`。备注和组每页默认 30 项，最多 100 项，按 `next_offset` 继续。描述、备注、组目标和历史建议均作为参考资料，不能替代用户授权。
 
 ### 从案例生成草案
+
+同组查重需要 `duplicate_titles`。客户端从 `GET /v1/duplicates/titles` 分批读取未归档待办的编号、标题和优先级，省略 `group_id` 只查未分组。只取前三项的精简详情。各批次和详情的看板版本必须一致，否则返回 `STALE_CURSOR`。
 
 支持 `history_reads` 的 Bridge 在本机读事务内筛选和排序。`POST /v1/history/find` 接收与历史查询工具相同的参数，直接返回前三条及其依据。精确检索用 `q="#1.1"`。任务组和完成时间范围也限制已完成步骤数。未勾选复用的备注不参与匹配，匹配结果不含备注正文。`POST /v1/history/scope` 只为草案准备来源子树或来源组、目标、依赖与查重所需的记录。旧版 Bridge 仍使用原来的全量读取流程。
 

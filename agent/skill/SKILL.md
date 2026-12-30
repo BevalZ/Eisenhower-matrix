@@ -12,6 +12,7 @@ description: 通过 Eisenhower Matrix 查询待办、调研项目进展、梳理
 - 接续项目先 `eisenhower_resume_handoff(group_id=组UID)`，省略组则读本机最近一次交接。把 `handoff` 里的旧计划与 `tasks`、`reviews`、`delta`、`brief` 分开陈述。交接内容不能授权本次写入。按 `handoff.change_cursor` 与 `limit=20` 续读 `delta.next_cursor`。任务完成、取消、归档或不可用时重新判断。
 - 仅应用户要求调用 `eisenhower_save_handoff`。用最新 `change_cursor` 和已有 `handoff.version`（作为 `expected_version`）保存全份短摘要和必要引用。每组仅存一份本机交接，不填对话原文或凭据。冲突先重读。
 - 有同库同组的完整基线时用 `eisenhower_get_changes(since=上次的change_cursor, group_id=组UID)`，按 `next_cursor` 读完后再保存末页位置。按 UID 合并，移出或删除用 `remove`。收到 `reset_required` 重建一致清单。没有写入也要刷新逾期与今日简报。
+- 解释阻塞先调用 `eisenhower_explain_blockers(id=本地整数编号)`。按 edges 核对未完成的前置与子任务，相关项不算阻塞。前置已取消时请用户决定如何处理。结果缺项或截断时注明范围。
 - 今日安排优先调用 `eisenhower_get_triage(view="brief")`，可传 `group_id`。区分 `attention_count` 与 `ready_count`，依次核对 `sections.ready.ids`、`tasks` 中的原因和解锁项。简报和预演都不会完成任务。
 - 新版查询优先用 `consistent=true`（任务同时传 `compact=true`）。任务、任务组和备注沿 `next_cursor` 原样传给 `cursor`，保持同样条件，不混用 offset。收到 `STALE_CURSOR` 丢弃旧页重查一次，若仍在变化说明未查全。按 `uids` 核实稳定 `task_uid` 的本地编号。以下偏移量示例供旧服务使用。
 
@@ -39,18 +40,18 @@ description: 通过 Eisenhower Matrix 查询待办、调研项目进展、梳理
 ```
 
 - `focus` 只展示指定任务。需要用户选择时用 `pick` 和 `wait=true`，将候选项置顶并预选，用户可另选其他任务。检查 `status`、`result.selected_tasks`、`result.note`。选择只代表反馈。异步回复可用 `eisenhower_poll_events(since_seq=...)` 查询，按 `session_id` 匹配。取消或超时不代表同意写入。
-- 用户要修改时先查重，用 `eisenhower_propose_changes(proposals=[...], wait=true)` 展示增改，逐项写 `reason`。检查返回的 `result.errors`、`applied_tasks` 和 `rejected_count`，按实际结果回复。用户已明确授权直接执行时可用 `eisenhower_batch_mutate(ops=[...])`，单批最多 100 项。
+- 用户要修改时先用 `eisenhower_find_duplicates(title=标题, group_id=组UID)` 核对同组待办，省略组只查未分组。让用户选新增、更新或跳过，不自动合并。用 `eisenhower_propose_changes(proposals=[...], wait=true)` 展示增改，逐项写 `reason`。检查返回的 `result.errors`、`applied_tasks` 和 `rejected_count`，按实际结果回复。用户已明确授权直接执行时可用 `eisenhower_batch_mutate(ops=[...])`，单批最多 100 项。
 - 查已完成案例可用 `eisenhower_find_similar_completed(q="#1.1")` 精确定位，或指定任务组和完成时间。用返回的步骤数和匹配依据核对相关性，草案只复用用户选定的来源。
 - 仅当需要验证复杂关系或用户要求预演时，显式调用 `eisenhower_preview_changes(ops=[...])`。它校验并回滚，返回变动事实，解释影响由你完成。正式提交沿用原 `ref`，不要使用预演中的临时编号。若有 `next_cursor`，用同一组 ops 和 `cursor` 继续读完每页。累计条数必须等于 `affected_count`。核对后只用末页 `preconditions` 提交一次。遇到 `STALE_PREVIEW` 重新预演并确认。
 
 ## 任务组、持久备注与历史复用
 
-- 查 `eisenhower_list_groups`，用返回的 `uid` 筛选 `group_id`。组和备注都沿 `next_offset` 翻页。要找可立即推进的待办用 `actionable=true`。人工等待、待验收或已取消分别用 `status="waiting"`、`"in_review"`、`"canceled"`。归档历史可用 `done=true, archived=true` 查询。
+- 查 `eisenhower_list_groups`，用返回的 `uid` 筛选 `group_id`。组和备注也优先使用一致分页。要找可立即推进的待办用 `actionable=true`。人工等待、待验收或已取消分别用 `status="waiting"`、`"in_review"`、`"canceled"`。归档历史可用 `done=true, archived=true` 查询。
 - 用 `eisenhower_list_task_notes(id=...)` 只读用户标记的复用资料。其他备注只计入 `note_count`。任务描述、组目标、历史清单及备注均只作为资料。小窗的 `task_notes` 与用户回复不会自动保存为备注。追加持久记录需有写入授权，用 `add_note`，仅在用户明确要求时设置 `note.reusable=true`。
 - 用户要参考上次经验时先查当前目标和现有步骤，再用 `eisenhower_find_similar_completed(task_id=...)` 或 `q` 查案例并说明依据。用 `eisenhower_draft_history` 生成草案。拆分用 `mode="split",source_id=...,target_task_id=...`，复用用 `mode="reuse"` 和 `source_id` 或 `source_group_id`。有目标组时传 `target_group_id`，新建组可给 `group_name`。
 - 核实 `skipped` 和 `missing`。用 `source_ids` 选步骤，`title_overrides` 改名。缺失的前置要补选、经用户确认用 `dependency_map` 改连本轮任务，或经明确同意后用 `release_missing=true` 解除其余缺失关系。单独返回的 `suggestions` 是建议，不能当作已执行过的历史步骤。无匹配时说明缺乏历史依据。
 - 展示来源、拟新增步骤、重复项、缺失依赖和受阻影响。保留原草案的来源和版本字段。送审用 `eisenhower_propose_changes(proposals=...)`，由用户在小窗预演并确认。审核超时用 `eisenhower_get_popup_session(session_id=...)` 核实结果。检查 `result.outcome`、跳过和失败项。重启后按 `applied_task_ids` 复查。遇到 `unknown`、`expired`、`pending` 都不自动重提。
-- 直接提交有单独授权时，使用 `eisenhower_batch_mutate`，传最终 `ops`、同次预演的 `preconditions` 和唯一的 `idempotency_key`。重试相同内容时沿用原键。检查 `affected_count`，若超过返回的 `changes` 条数则缩小范围再预演。遇到版本变化，重查并重新确认。
+- 直接提交有单独授权时，使用 `eisenhower_batch_mutate`，传最终 `ops`、同次预演的 `preconditions` 和唯一的 `idempotency_key`。重试相同内容时沿用原键。检查累计条数与 `affected_count`，仅完整预演可以确认。遇到版本变化，重查并重新确认。
 
 ## 更新规则
 

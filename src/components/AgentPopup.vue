@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { duplicateIndex } from "../../agent/insights.mjs";
 import { numberOf, parentNumber, taskNumber } from "../taskNumber";
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import BatchPreview from "./BatchPreview.vue";
@@ -108,13 +109,31 @@ const counts = computed(() => {
 });
 
 const acceptedProposals = computed(() => proposals.value.filter((p) => p.accepted));
-const missingRef = computed(() => missingProposalRef(acceptedProposals.value));
 // A focused list can reference children that are outside the popup. Resolve
 // their numbers without adding these rows to the user's selection or export.
 const references = ref<Task[]>([]);
 const taskIndex = computed(() => new Map([...tasks.value, ...references.value].map((t) => [t.id, t])));
 const number = (id: number) => numberOf(taskIndex.value, id);
-const selectedChanges = computed(() => acceptedProposals.value.map(({ accepted: _keep, ...rest }) => rest));
+const candidates = computed(() => duplicateIndex(tasks.value));
+const matching = computed(() => new Map(proposals.value
+  .filter(p => p.action === "create" && p.group_id !== "@new")
+  .map(p => [p.id, candidates.value(p)] as const)));
+const mergeTargets = reactive(new Map<string, Task>());
+const differenceNames: Record<string, string> = { title: "标题", quadrant: "象限", priority: "优先级", due_at: "截止时间" };
+function chooseExisting(item: EditableProposal, target?: Task) {
+  if (target) mergeTargets.set(item.id, { ...target });
+  else mergeTargets.delete(item.id);
+  item.accepted = true;
+}
+const selectedChanges = computed(() => acceptedProposals.value.map(({ accepted: _keep, ...rest }): AgentProposal => {
+  const target = mergeTargets.get(rest.id);
+  if (!target) return rest;
+  // Converting a suggestion never copies estimates, dates, notes or links
+  // over a live task. Preserve the version the user saw when selecting it.
+  return { id: rest.id, action: "update", task_id: target.id, title: rest.title, reason: rest.reason,
+    expected_updated_at: target.updated_at };
+}));
+const missingRef = computed(() => missingProposalRef(selectedChanges.value));
 const preview = ref<PreviewResult>();
 const truncated = computed(() => !!preview.value && preview.value.affected_count > preview.value.changes.length);
 let commitKey = "";
@@ -154,6 +173,7 @@ function applyPayload(next: AgentPopupPayload) {
     quickAdd.open = false;
     boardLayout.value = "list";
   }
+  mergeTargets.clear();
   payload.value = next;
   alwaysOnTop.value = next.always_on_top ?? true;
   showDone.value = next.include_done;
@@ -601,11 +621,11 @@ onUnmounted(() => {
           <div class="proposal-top">
             <label class="check-wrap">
               <input v-model="item.accepted" type="checkbox" />
-              <span class="action-tag" :class="`act-${item.action}`">{{ ACTION_LABELS[item.action] }}</span>
+              <span class="action-tag" :class="`act-${item.action}`">{{ mergeTargets.has(item.id) ? '仅更新标题' : ACTION_LABELS[item.action] }}</span>
               <span v-if="item.task_id">#{{ number(item.task_id) }}</span>
               <span v-if="item.ref" class="ref-label">@{{ item.ref }}</span>
             </label>
-            <div v-if="['create','update','move'].includes(item.action)" class="q-picker">
+            <div v-if="!mergeTargets.has(item.id) && ['create','update','move'].includes(item.action)" class="q-picker">
               <button
                 v-for="q in QUADRANTS"
                 :key="q"
@@ -626,6 +646,25 @@ onUnmounted(() => {
             :disabled="!item.accepted || item.action === 'delete'"
             :placeholder="taskIndex.get(item.task_id ?? 0)?.title || '任务标题'"
           />
+          <div v-if="mergeTargets.has(item.id)" class="similar">
+            <strong>仅更新 #{{ number(mergeTargets.get(item.id)!.id) }} 的标题</strong>
+            <p>原名 · {{ mergeTargets.get(item.id)?.title }}。保留该任务的其他字段。</p>
+            <button type="button" class="link-btn" @click="chooseExisting(item)">改回新增</button>
+          </div>
+          <details v-else-if="matching.get(item.id)?.length" class="similar" open>
+            <summary>同组有相似待办 · 当前{{ item.accepted ? '仍将新增' : '已跳过' }}</summary>
+            <div v-for="hit in matching.get(item.id)" :key="hit.task.id">
+              <p>#{{ taskNumber(hit.task) }} {{ hit.task.title }} · {{ hit.reason }}</p>
+              <p>Q{{ hit.task.quadrant }} · 优先级 {{ hit.task.priority }} · {{ hit.task.due_at ? new Date(hit.task.due_at).toLocaleString() : '无截止时间' }}
+                <template v-if="hit.task.origin_id"> · 来源 #{{ number(hit.task.origin_id) }}</template>
+              </p>
+              <p v-if="hit.differences.length">不同字段 · {{ hit.differences.map(k => differenceNames[k]).join('、') }}</p>
+              <button v-if="!item.ref && !item.origin_id && hit.task.title !== item.title && hit.task.updated_at != null"
+                type="button" class="link-btn" @click="chooseExisting(item, hit.task)">只更新这条的标题</button>
+            </div>
+            <button type="button" class="link-btn" @click="item.accepted = !item.accepted">{{ item.accepted ? '跳过本条' : '仍然新增' }}</button>
+          </details>
+          <template v-if="!mergeTargets.has(item.id)">
           <p v-if="item.task_id && !item.title" class="proposal-links">{{ taskIndex.get(item.task_id)?.title }}</p>
           <p v-if="item.note" class="proposal-desc">{{ item.note.body }}{{ item.note.reusable ? ' · 供复用参考' : '' }}</p>
           <p v-if="item.status" class="proposal-links">状态 · {{ statusNames[item.status] }}</p>
@@ -646,6 +685,7 @@ onUnmounted(() => {
           </div>
           <p v-for="line in describeLinks(item)" :key="line" class="proposal-links">{{ line }}</p>
           <p v-if="item.description" class="proposal-desc">{{ item.description }}</p>
+          </template>
           <p v-if="item.reason" class="task-note"><strong>Agent</strong> {{ item.reason }}</p>
         </article>
         <BatchPreview v-if="preview" :preview="preview" :tasks="taskIndex" :busy="submitting" @more="sendToAgent('submitted')" />
@@ -873,6 +913,11 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.similar { margin-top:8px; padding:10px; background:var(--surface-2); border-radius:8px; font-size:12px; overflow-wrap:anywhere; }
+.similar summary { color:var(--primary); cursor:pointer; }
+.similar > div { padding:6px 0; border-bottom:1px solid var(--border); }
+.similar p { margin:4px 0; }
+.similar .link-btn { padding:6px 0; }
 fieldset.review-panel { border: 0; min-width: 0; padding: 0; margin: 0; }
 .popup-shell {
   height: 100%;

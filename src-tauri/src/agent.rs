@@ -881,6 +881,7 @@ async fn dispatch_bridge(
                 "history_reads": true,
                 "change_feed": true,
                 "handoffs": true,
+                "duplicate_titles": true,
                 "durable_reviews": true,
                 "popup_visible": popup_visible,
             }))
@@ -903,6 +904,9 @@ async fn dispatch_bridge(
             serde_json::to_value(ctx).map_err(err_500)
         }
 
+        ("GET", "/v1/duplicates/titles") => {
+            reads::snapshot(db, |conn| reads::duplicate_titles(conn, &req.query)).map_err(err_400)
+        }
         ("GET", "/v1/handoff") => {
             handoffs::resume(db, req.query.get("group_id").map(String::as_str)).map_err(err_400)
         }

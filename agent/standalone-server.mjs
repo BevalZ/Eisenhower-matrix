@@ -8,7 +8,7 @@ import { applyAiConfigPatch, classifyWithDb, readAiConfig } from "./ai.mjs";
 import { findHistory, historyScope } from "./history-reads.mjs";
 import { resumeHandoff, saveHandoff } from "./handoffs.mjs";
 import { changes } from "./changes.mjs";
-import { brief, readCollection, snapshot } from "./reads.mjs";
+import { duplicateTitles, brief, readCollection, snapshot } from "./reads.mjs";
 import { AgentTaskDb } from "./db.mjs";
 import { commitReview, freshSession, sessionStatus } from "./reviews.mjs";
 import { getDbPath } from "./paths.mjs";
@@ -644,6 +644,7 @@ export class StandaloneAgentServer {
         history_reads: true,
         change_feed: true,
         handoffs: true,
+        duplicate_titles: true,
         agent_reads: true,
         durable_reviews: true,
         url: this.url,
@@ -667,6 +668,9 @@ export class StandaloneAgentServer {
       const input = await readJsonBody(req);
       const read = pathname.endsWith("/find") ? findHistory : historyScope;
       return snapshot(this.db, () => read(this.db, input));
+    }
+    if (method === "GET" && pathname === "/v1/duplicates/titles") {
+      return snapshot(this.db, () => duplicateTitles(this.db,query));
     }
     if (method === "GET" && pathname === "/v1/handoff") {
       return snapshot(this.db, () => resumeHandoff(this.db, query));

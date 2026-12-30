@@ -86,6 +86,9 @@ pub(super) fn read(conn: &Connection, query: &HashMap<String, String>) -> Result
             if item["kind"] == "task" && item["action"] == "upsert" {
                 let task = cards.next().ok_or("无法读取变更任务")?;
                 let mut card = reads::compact_task(&task);
+                if task.origin_id.is_some() {
+                    card["origin_id"] = json!(task.origin_id);
+                }
                 card["task_uid"] = item["uid"].clone();
                 card["updated_at"] = json!(task.updated_at);
                 item["task"] = card;

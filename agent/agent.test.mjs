@@ -3670,3 +3670,66 @@ test("handoff refreshes time without writes, and resumes large change sets throu
     assert.ok(tail.change_cursor);
   }finally{Date.now=now;await c.close();}
 });
+
+test("blocker evidence distinguishes child, wait, review, cancelled prerequisite and ordinary association", async () => {
+  const c=new EisenhowerBridgeClient({dbPath:":memory:",preferStandalone:true});
+  const tool=(name,args)=>executeTool(c,"eisenhower_"+name,args);
+  try {
+    await tool("batch_mutate",{ops:[
+      {action:"create",title:"普通关联",ref:"r"},
+      {action:"create",title:"已取消",ref:"no",status:"canceled"},
+      {action:"create",title:"等反馈",ref:"w",status:"waiting"},
+      {action:"create",title:"待验收",ref:"accept",status:"in_review",depends_on_ids:["@w","@no"]},
+      {action:"create",title:"主任务",ref:"root",depends_on_ids:["@accept"],related_ids:["@r"]},
+      {action:"create",title:"子任务",parent_id:"@root",depends_on_ids:["@w"]},
+    ]});
+    const evidence=await tool("explain_blockers",{id:5});
+    assert.equal(evidence.truncated,false);
+    assert.equal(evidence.needs_decision,true);
+    assert.deepEqual(evidence.related_ids,[1]);
+    assert.deepEqual(evidence.nodes.map(n=>n.id),[5,4,6,2,3]);
+    assert.equal(evidence.edges.length,5);
+    assert.ok(evidence.edges.some(e=>e.from===5&&e.to===6&&e.kind==="child"));
+    assert.ok(evidence.edges.some(e=>e.from===4&&e.to===2&&e.kind==="canceled_dependency"));
+    assert.ok(evidence.nodes.find(n=>n.id===3).reasons.includes("waiting"));
+    assert.ok(evidence.nodes.find(n=>n.id===4).reasons.includes("in_review"));
+    const firstLevel = await tool("explain_blockers",{id:5,max_depth:1});
+    assert.equal(firstLevel.truncated,true);
+    assert.equal(firstLevel.needs_decision,true);
+    assert.deepEqual((await tool("explain_blockers",{id:1})).edges,[]);
+    await assert.rejects(tool("explain_blockers",{id:999}),/未找到/);
+    await assert.rejects(tool("explain_blockers",{id:1,max_depth:25}),/最大层数/);
+  } finally {await c.close();}
+});
+
+test("duplicates use only active same-group titles across pages and never merge",async()=>{
+  const c=new EisenhowerBridgeClient({dbPath:":memory:",preferStandalone:true});
+  const tool=(name,args)=>executeTool(c,"eisenhower_"+name,args);
+  try {
+    const {created_group_ids:[group_id]}=await tool("batch_mutate",{ops:[
+      {action:"create_group",title:"发布"},
+      {action:"create",title:"核对安装包",priority:1,group_id:"@new"},
+      {action:"create",title:"核对安装包",group_id:"@new",status:"canceled"},
+      {action:"create",title:"核对安装包"},
+      {action:"create",title:"核对安装包及说明",group_id:"@new"},
+      {action:"create",title:"核对安装包",group_id:"@new"},
+    ]});
+    await tool("batch_mutate",{ops:Array.from({length:100},(_,i)=>({action:"create",title:"无关"+i,group_id,priority:99}))});
+    await tool("batch_mutate",{ops:[{action:"complete",id:5}]});
+    for (let i=0; i<4; i++) await tool("batch_mutate",{ops:Array.from({length:100},(_,j)=>({action:"create",title:"其他"+j,group_id}))});
+    await tool("batch_mutate",{ops:[{action:"create",title:"核对安装包支持",group_id}]});
+    const page=await c.call("/v1/duplicates/titles?group_id="+group_id);
+    assert.equal(page.titles.length,500);
+    assert.equal(page.titles[0].length,3);
+    assert.ok(page.next_id);
+    const first=await tool("get_context",{view:"brief"});
+    const input={title:"核对安装包",priority:90,group_id};
+    const result=await tool("find_duplicates",input);
+    assert.deepEqual(result.matches.map(t=>t.id),[1,4,506]);
+    assert.deepEqual(result.matches[0].differences,["priority"]);
+    assert.deepEqual((await tool("find_duplicates",{...input,task_id:1})).matches.map(t=>t.id),[4,506]);
+    assert.deepEqual((await tool("find_duplicates",{title:input.title})).matches.map(t=>t.id),[3]);
+    const last=await tool("get_context",{view:"brief"});
+    assert.equal(first.change_cursor,last.change_cursor);
+  } finally{await c.close();}
+});

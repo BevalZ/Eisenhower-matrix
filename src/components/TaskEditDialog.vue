@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { blockers } from "../../agent/insights.mjs";
 import TaskNotes from "./TaskNotes.vue";
 import { numberOf, taskNumber } from "../taskNumber";
 import { useWorkspace, type Workspace } from "../composables/useWorkspace";
@@ -20,6 +21,8 @@ const props = defineProps<{ task: Task }>();
 const emit = defineEmits<{ close: [] }>();
 const { updateTask } = useTaskMutations();
 const { taskIndex } = useTasks();
+const showChain = ref(false);
+const chain = computed(() => blockers(taskIndex.value, props.task.id));
 const origin = computed(() => props.task.origin_id ? taskIndex.value.get(props.task.origin_id) : undefined);
 const { loadWorkspace } = useWorkspace();
 const data = ref<Workspace>({ groups: [], notes: [], events: [] });
@@ -149,6 +152,23 @@ async function save() {
         {{ task.plan.canceled_dependency_ids?.length ? "前置已取消，需处理" : "受阻" }} ·
         {{ task.plan.blocked_by_ids.map(id => '#' + numberOf(taskIndex, id) + ' ' + (taskIndex.get(id)?.title ?? '')).join('、') }}
       </p>
+      <details v-if="task.plan?.blocked_by_ids.length || task.plan?.related_ids.length || ['waiting','in_review'].includes(originalStatus)"
+        class="source origin" @toggle="showChain = ($event.target as HTMLDetailsElement).open">
+        <summary>查看阻塞链与关联 · 已保存的状态</summary>
+        <template v-if="showChain">
+          <p v-for="n in chain.nodes" :key="n.id">
+            #{{ n.display_id }} {{ n.title }} · {{ statusNames[n.status] }}
+            <template v-if="n.actionable"> · 可推进</template>
+            <template v-if="n.reasons.includes('archived')"> · 已归档</template>
+          </p>
+          <p v-for="e in chain.edges" :key="e.from + '-' + e.to">
+            #{{ numberOf(taskIndex, e.from) }} 等待{{ e.kind === 'child' ? '子任务' : '前置' }} #{{ numberOf(taskIndex, e.to) }}
+            <template v-if="e.kind === 'canceled_dependency'"> · 已取消，请决定是否更换或解除前置</template>
+          </p>
+          <p v-if="chain.related_ids.length">仅关联，不阻塞 · {{ chain.related_ids.map(id => '#' + numberOf(taskIndex, id)).join('、') }}</p>
+          <p v-if="chain.truncated || chain.missing_ids.length">仅展示部分链路，可打开相关任务继续查看。</p>
+        </template>
+      </details>
       <details v-if="origin" class="source origin">
         <summary>查看原任务 · #{{ taskNumber(origin) }} {{ origin.title }}</summary>
         <p>{{ statusNames[stage(origin)] }} · Q{{ origin.quadrant }}

@@ -11,6 +11,7 @@ function capabilities(health) {
     taskPlanning: health.task_planning, compactTasks: health.compact_tasks, taskWorkspace: health.task_workspace,
     agentReads: health.agent_reads, previewPages: health.preview_pages, guardedBatches: health.guarded_batches,
     historyReads: health.history_reads, changeFeed: health.change_feed, handoffs: health.handoffs,
+    duplicateTitles: health.duplicate_titles,
   };
 }
 
@@ -19,6 +20,9 @@ function capabilities(health) {
 function checkBridgeSupport(endpoint, path, body) {
   const [route, search] = path.split("?");
   const query = new URLSearchParams(search);
+  if (!endpoint.duplicateTitles && route === "/v1/duplicates/titles") {
+    throw new Error("UNSUPPORTED 当前 Bridge 不支持同组查重，请升级并重启。");
+  }
   if (!endpoint.handoffs && route === "/v1/handoff") {
     throw new Error("UNSUPPORTED 当前 Bridge 不支持交接，请升级并重启。");
   }
@@ -284,6 +288,7 @@ export class EisenhowerBridgeClient {
       historyReads: true,
       changeFeed: true,
       handoffs: true,
+      duplicateTitles: true,
     };
     this.endpointVerifiedAt = Date.now();
     return this.endpoint;

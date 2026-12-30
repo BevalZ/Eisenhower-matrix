@@ -120,6 +120,11 @@ export function missingProposalRef(accepted: AgentProposal[]): string | null {
 
 export function normalizePopupPayload(raw?: Partial<AgentPopupPayload> | null): AgentPopupPayload {
   const proposals = (raw?.proposals ?? []).map((p, i) => normalizeProposal(p, i));
+  const keys = new Set<string>();
+  for (const proposal of proposals) {
+    while (keys.has(proposal.id)) proposal.id += "-";
+    keys.add(proposal.id);
+  }
   const mode = raw?.mode ?? (proposals.length > 0 ? "review" : "board");
   return {
     session_id: raw?.session_id ?? "",

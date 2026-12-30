@@ -6,6 +6,18 @@ import { extractTags } from "./db.mjs";
 const sql = name => readFileSync(new URL(name,import.meta.url), "utf8");
 const briefSql = sql("./brief.sql").replace("/* task-edges.sql */",sql("./task-edges.sql"));
 
+const titleSql = sql("./duplicate-titles.sql");
+export function duplicateTitles(db, query) {
+  const after = Number(query.after ?? 0);
+  if (!Number.isSafeInteger(after) || after < 0) throw new Error("无效的查重位置");
+  const rows = db.stmt(titleSql).all(query.group_id ?? null, after);
+  const more = rows.length > 500;
+  if (more) rows.pop();
+  const { epoch, rev } = revision(db);
+  return { titles: rows.map(t => [t.id, t.title, t.priority]),
+    change_cursor: epoch + "." + rev, next_id: more ? rows.at(-1).id : null };
+}
+
 export function snapshot(db, read) {
   db.conn.exec("BEGIN");
   try { return read(); } finally { db.conn.exec("ROLLBACK"); }
@@ -95,7 +107,11 @@ export function readCollection(db,path,query) {
     rows=rows.slice(0,limit);
   }
   if (tasks) {
-    if (compact) rows=rows.map(compactTask);
+    if (compact) rows=rows.map(task => {
+      const out = compactTask(task);
+      if (page.stable && task.origin_id != null) out.origin_id = task.origin_id;
+      return out;
+    });
     if (page.stable || enabled(query.include_uid) || query.uids!==undefined) {
       const find=db.stmt("SELECT uid FROM tasks WHERE id=?");
       for (const task of rows) task.task_uid=find.get(task.id).uid;

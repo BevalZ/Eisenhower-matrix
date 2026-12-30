@@ -1,6 +1,6 @@
 // Local-only matching and draft construction shared by the board, MCP and CLI.
 // Never infer permission to copy notes or revive a deadline from a source task.
-function words(value) {
+export function words(value) {
   const terms = new Set();
   for (const part of value.toLowerCase().match(/[a-z]+[a-z0-9]*|[\p{Script=Han}]+/gu) ?? []) {
     if (/^v\d+$/.test(part)) continue;

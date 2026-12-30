@@ -42,6 +42,7 @@ export function changes(db, query) {
       item.direct = Boolean(r.direct);
       item.notes_changed = Boolean(r.note_changed);
       item.task = { ...compactTask(task), task_uid: r.uid, updated_at: task.updated_at };
+      if (task.origin_id != null) item.task.origin_id = task.origin_id;
     }
     return item;
   });

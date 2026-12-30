@@ -125,6 +125,8 @@ function printHelp() {
   triage                      输出「今日聚焦」摘要（逾期、今日截止、建议升级象限与 Q1 Top 5）
   digest                      输出省 Token 的浓缩日报/周报摘要（--period daily|weekly --days N）
   list                        查询任务（默认仅未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --has-due true|false --recurring true|false --tag <标签> --due-within-hours N --due-after/--due-before/--created-after/--created-before/--completed-after/--completed-before <ISO|ms> --deleted --include-deleted --blocked true|false --parent ID --sort priority|due_asc|created_desc|created_asc|completed_desc --q 关键词 --ids ID,ID --limit N）
+  blockers <id>               只读解释阻塞链，--depth 1–10
+  duplicates <标题>           查同组相似待办（--group UID，不传只查未分组）
   resume [--group UID]        只读接续本机最近交接或指定组，核对审核、任务、变化与简报
   handoff --group UID         用 --since 当前版本，--version 已有交接版本保存 --goal / --progress / --pending / --result / --next，可加 --uids 和 --sessions，--clear 清除
   changes --since <位置>      只读增量，支持 --group UID、--limit、--cursor，整轮读完才保存 change_cursor
@@ -330,6 +332,16 @@ async function main() {
       case "session":
         result = await executeTool(client, "eisenhower_get_popup_session", {
           session_id: positionals[1], wait: flags.wait === true, timeout_ms: flags["timeout-ms"],
+        });
+        break;
+      case "blockers":
+        result = await executeTool(client, "eisenhower_explain_blockers", {
+          id: await taskId(positionals[1]), max_depth: flags.depth == null ? undefined : Number(flags.depth),
+        });
+        break;
+      case "duplicates":
+        result = await executeTool(client, "eisenhower_find_duplicates", {
+          title: positionals.slice(1).join(" "), group_id: flags.group,
         });
         break;
       case "resume":
