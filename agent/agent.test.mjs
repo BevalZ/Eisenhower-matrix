@@ -2887,11 +2887,11 @@ test("late review after timeout is idempotent, interleaved cancellation does not
     assert.equal(reply.result.rejected_count, 1);
     assert.equal(reply.result.note, "只要验证");
     assert.equal((await lookup(second.session_id)).status, "cancelled");
-    assert.equal((await lookup("unknown")).status, "pending");
+    assert.equal((await lookup("unknown")).status, "unknown");
     assert.equal((await tool("list_tasks")).count, 1);
     assert.equal((await tool("list_groups")).count, 1);
     await client.close();
-    assert.equal((await lookup(first.session_id)).status, "pending");
+    assert.equal((await lookup(first.session_id)).status, "unknown");
   } finally { await client.close(); }
 });
 
@@ -3099,7 +3099,7 @@ test("CLI workspace queries, draft edits and guarded retries use the same task I
     assert.deepEqual(confirm().created_ids, [7]);
     assert.deepEqual(confirm().created_ids, [7]);
     assert.equal(run("list").count, 3);
-    assert.equal(run("session", "unknown").status, "pending");
+    assert.equal(run("session", "unknown").status, "unknown");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -3205,4 +3205,72 @@ test("consistent reads survive restart and previews, reject stale task, group or
   } finally {
     await a.close();await b.close();fs.rmSync(dir,{recursive:true,force:true});
   }
+});
+
+test("review receipts survive eviction and restart, exclude content, distinguish partial, cancel, skip, feedback and expiry",async()=>{
+  const {dir,dbPath}=tempDbPath();
+  const client=new EisenhowerBridgeClient({dbPath,preferStandalone:true});
+  const post=(path,body)=>client.call("/v1/popup"+path,{method:"POST",body});
+  const open=async(proposals=[])=> (await post("",{proposals,no_browser:true})).session_id;
+  const get=session_id=>executeTool(client,"eisenhower_get_popup_session",{session_id});
+  const submit=(session_id,opts={})=>post("/submit",{session_id,action:"submitted",...opts});
+  try {
+    const accepted_proposals=[{action:"create",title:"只在任务表",description:"隐私描述"}];
+    const first=await open(accepted_proposals);
+    const {preconditions}=await post("/preview",{accepted_proposals});
+    const submitFirst=()=>submit(first,{accepted_proposals,preconditions,idempotency_key:"r1",note:"私密附言",rejected_count:1});
+    assert.equal((await submitFirst()).outcome,"applied");
+    const partial=await open();
+    assert.equal((await submit(partial,{accepted_proposals:[...accepted_proposals,{action:"delete",task_id:12345}]})).outcome,"partial");
+    const cancel=await open(),skip=await open(),feedback=await open();
+    await submit(cancel,{action:"cancelled",accepted_proposals});
+    await submit(skip,{rejected_count:2});
+    await submit(feedback,{selected_task_ids:[1]});
+    for(let i=0;i<65;i++)await submit(await open(),{rejected_count:1});
+    assert.ok(!client.standalone.submissions.has(first));
+    assert.equal((await get(first)).recovered,true);
+    const outstanding=await open();
+    await client.close();
+    assert.equal((await get(outstanding)).status,"unknown");
+    const recovered=await get(first);
+    assert.equal(recovered.status,"submitted");
+    assert.equal(recovered.result.applied_count,1);
+    assert.equal(recovered.result.rejected_count,1);
+    assert.deepEqual(recovered.result.applied_task_ids,[1]);
+    assert.doesNotMatch(JSON.stringify(recovered),/只在任务表|隐私描述|私密附言/);
+    assert.equal((await get(cancel)).status,"cancelled");
+    assert.equal((await get(skip)).result.outcome,"skipped");
+    assert.equal((await get(feedback)).result.outcome,"feedback");
+    assert.deepEqual((await get(partial)).result.failed_indices,[1]);
+    await submitFirst();
+    await assert.rejects(submit(first,{accepted_proposals:[{title:"不同内容"}]}),/REVIEW_CONFLICT/);
+    const db=client.standalone.db;
+    assert.equal(db.getTasks().length,2);
+    db.conn.prepare("UPDATE agent_reviews SET saved_at=1 WHERE session_id=?").run(first);
+    assert.equal((await get(first)).status,"expired");
+    await assert.rejects(submitFirst(),/REVIEW_EXPIRED/);
+    db.conn.exec("UPDATE agent_store SET epoch=lower(hex(randomblob(16))); DELETE FROM agent_reviews;");
+    assert.equal((await get(first)).status,"unknown");
+    await assert.rejects(submitFirst(),/REVIEW_UNKNOWN/);
+  }finally{await client.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test("receipt write failure rolls back tasks, idempotency and revision in the same transaction",async()=>{
+  const client=new EisenhowerBridgeClient({dbPath:":memory:",preferStandalone:true});
+  try {
+    const accepted_proposals=[{action:"create",title:"回滚"}];
+    const post=(path,body)=>client.call("/v1/popup"+path,{method:"POST",body});
+    const {session_id}=await post("",{no_browser:true,proposals:accepted_proposals});
+    const {preconditions}=await post("/preview",{accepted_proposals});
+    const commit=()=>post("/submit",{session_id,accepted_proposals,preconditions,idempotency_key:"roll-back"});
+    const db=client.standalone.db;
+    db.conn.exec("CREATE TRIGGER failed_receipt BEFORE INSERT ON agent_reviews BEGIN SELECT RAISE(ABORT,'receipt failed'); END;");
+    await assert.rejects(commit(),/receipt failed/);
+    assert.equal(db.getTasks().length,0);
+    assert.equal(db.conn.prepare("SELECT count(*) AS n FROM batch_receipts").get().n,0);
+    assert.equal(db.conn.prepare("SELECT rev FROM agent_revision").get().rev,0);
+    db.conn.exec("DROP TRIGGER failed_receipt");
+    await commit();
+    assert.equal(db.getTasks().length,1);
+  } finally {await client.close();}
 });

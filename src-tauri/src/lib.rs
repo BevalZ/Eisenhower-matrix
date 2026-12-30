@@ -737,6 +737,11 @@ fn open_quick_capture_from_ball(app: tauri::AppHandle) -> Result<(), String> {
 // ---- Agent Bridge & Mini Popup ----
 
 #[tauri::command]
+fn clear_agent_review_history(state: tauri::State<AppState>) -> Result<usize,String> {
+    state.agent.clear_reviews(&state.db)
+}
+
+#[tauri::command]
 fn get_agent_bridge_status(state: tauri::State<AppState>) -> Result<AgentBridgeStatus, String> {
     let enabled = state.db.get_setting("agent_bridge_enabled")?.as_deref() != Some("0");
     Ok(state.agent.status(enabled))
@@ -763,7 +768,8 @@ fn open_agent_popup(
     payload: Option<AgentPopupPayload>,
     state: tauri::State<AppState>,
 ) -> Result<AgentPopupPayload, String> {
-    let next = payload.unwrap_or_default();
+    let mut next = payload.unwrap_or_default();
+    if next.session_id.is_empty(){next.session_id=agent::new_session_id(&state.db)?;}
     let stored = state.agent.set_popup_payload(next);
     agent::show_popup_window(stored.always_on_top, None, None)?;
     Ok(stored)
@@ -771,7 +777,7 @@ fn open_agent_popup(
 
 #[tauri::command]
 fn close_agent_popup(state: tauri::State<AppState>) -> Result<(), String> {
-    state.agent.cancel_active_if_waiting();
+    state.agent.cancel_active_if_waiting(&state.db)?;
     agent::hide_popup_window();
     Ok(())
 }
@@ -1342,6 +1348,7 @@ pub fn run() {
             get_ball_summary,
             open_quick_capture_from_ball,
             get_agent_bridge_status,
+            clear_agent_review_history,
             set_agent_bridge_enabled,
             open_agent_popup,
             close_agent_popup,
@@ -1400,7 +1407,8 @@ pub fn run() {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let launch = parse_launch_options();
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if let Some(payload) = launch.popup_payload {
+            if let Some(mut payload) = launch.popup_payload {
+                if payload.session_id.is_empty(){ payload.session_id=agent::new_session_id(&db)?; }
                 agent_ctrl.set_popup_payload(payload);
             }
 
@@ -1478,7 +1486,7 @@ pub fn run() {
                         // cancel any pending blocking session so the Agent never hangs.
                         api.prevent_close();
                         if let Some(state) = app.try_state::<AppState>() {
-                            state.agent.cancel_active_if_waiting();
+                            let _=state.agent.cancel_active_if_waiting(&state.db);
                         }
                         let _ = window.hide();
                     }

@@ -306,6 +306,9 @@ export interface AgentPopupSubmission {
   selected_task_ids: number[];
   selected_tasks: Task[];
   applied_tasks: Task[];
+  applied_task_ids?: number[];
+  outcome?: "applied" | "partial" | "failed" | "skipped" | "feedback" | "cancelled" | "message";
+  failed_indices?: number[];
   applied_count?: number;
   created_group_ids?: string[];
   deleted_ids?: number[];

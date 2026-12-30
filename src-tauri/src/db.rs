@@ -383,7 +383,7 @@ impl Db {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let device = self.device_id_with_conn(&tx)?;
         let now = Utc::now().timestamp_millis();
-        tx.execute_batch("DELETE FROM task_events; DELETE FROM task_comments; DELETE FROM task_groups; DELETE FROM batch_receipts;").map_err(|e|e.to_string())?;
+        tx.execute_batch("DELETE FROM task_events; DELETE FROM task_comments; DELETE FROM task_groups; DELETE FROM batch_receipts; DELETE FROM agent_reviews;").map_err(|e|e.to_string())?;
         workspace::merge(&tx,&backup.workspace)?;
         tx.execute("DELETE FROM tasks", params![]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM sync_peers", params![]).map_err(|e| e.to_string())?;
@@ -477,11 +477,13 @@ impl Db {
 
     /// Fetch non-deleted tasks matching `ids`, preserving the caller's ordering under a single lock.
     pub fn get_tasks_by_ids(&self, ids: &[i64]) -> Result<Vec<Task>, String> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        const CHUNK_SIZE: usize = 500;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Self::tasks_by_ids_in(&conn, ids)
+    }
+
+    pub(crate) fn tasks_by_ids_in(conn:&Connection,ids:&[i64])->Result<Vec<Task>,String>{
+        if ids.is_empty() { return Ok(Vec::new()); }
+        const CHUNK_SIZE: usize = 500;
         let mut by_id = HashMap::with_capacity(ids.len());
         for chunk in ids.chunks(CHUNK_SIZE) {
             let placeholders = std::iter::repeat("?")
@@ -1727,6 +1729,14 @@ impl Db {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
+        let result = self.commit_in(&tx, ops, expected, key)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(result)
+    }
+
+    // Also used by popup decisions, whose local summary must commit with the tasks.
+    pub(crate) fn commit_in(&self, tx:&Connection, ops:&[AgentBatchOp],
+        expected:Option<&Preconditions>, key:Option<&str>) -> Result<AgentBatchResult,String> {
         // Acquire the SQLite write lock before checking for a receipt. A retry
         // must win over stale versions caused by its own earlier commit.
         let receipt = key.map(|k| (k, batch_guard::fingerprint(ops)));
@@ -1742,9 +1752,8 @@ impl Db {
         self.reseed_stamp(&tx)?;
         let result = Self::stage_ops(&tx, device, ops, |now| self.next_stamp(now))?;
         if let Some((key, request)) = receipt {
-            batch_guard::remember(&tx, key, &request, &result)?;
+            batch_guard::remember(tx, key, &request, &result)?;
         }
-        tx.commit().map_err(|e| e.to_string())?;
         Ok(result)
     }
 

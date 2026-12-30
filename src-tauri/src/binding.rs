@@ -17,6 +17,7 @@ mod desktop {
     const BUNDLED_FILES: &[(&str, &str)] = &[
         ("paths.mjs", include_str!("../../agent/paths.mjs")),
         ("brief.sql", include_str!("../../agent/brief.sql")),
+        ("reviews.mjs", include_str!("../../agent/reviews.mjs")),
         ("reads.mjs", include_str!("../../agent/reads.mjs")),
         ("db.mjs", include_str!("../../agent/db.mjs")),
         ("planning.mjs", include_str!("../../agent/planning.mjs")),
@@ -55,7 +56,7 @@ mod desktop {
         let agent_dir = data_dir.join("agent");
         let marker_path = agent_dir.join(BUNDLE_MARKER);
         // The bundled protocol can change between builds of the same app version.
-        let version = concat!(env!("CARGO_PKG_VERSION"), "-agent-7");
+        let version = concat!(env!("CARGO_PKG_VERSION"), "-agent-8");
 
         let mcp_path = agent_dir.join("mcp-server.mjs");
         let skill_path = agent_dir.join("skill").join("SKILL.md");

@@ -214,6 +214,19 @@ async function toggleAgentBridge() {
   }
 }
 
+async function clearReviews() {
+  if (!confirm("清除本机审核结果和当前桌面小窗消息记录？已生效的任务会保留，旧审核不能重提。")) return;
+  agentBusy.value = true;
+  try {
+    const count = await invoke<number>("clear_agent_review_history");
+    flash(agentMsg, `已清除 ${count} 条审核结果`);
+  } catch (err) {
+    agentMsg.value = errorText(err);
+  } finally {
+    agentBusy.value = false;
+  }
+}
+
 async function testAgentPopup() {
   try {
     await invoke("open_agent_popup", {
@@ -927,6 +940,12 @@ async function doRestore() {
             </p>
             <p v-else class="hint">当前未监听（桌面版默认开启，无桌面端时 MCP 也会自动回退到本地 SQLite + 独立弹窗）。</p>
             <p v-if="agentBridge?.last_error" class="hint">{{ agentBridge.last_error }}</p>
+          </div>
+
+          <div class="section">
+            <label class="section-label">审核结果</label>
+            <p class="hint">本机保留最近 30 天的操作结果和编号，方便中断后核对。结果摘要不含任务正文和附言，不参与同步。</p>
+            <button class="btn btn-ghost btn-sm" :disabled="agentBusy" @click="clearReviews">清除审核结果</button>
           </div>
 
           <div class="section">

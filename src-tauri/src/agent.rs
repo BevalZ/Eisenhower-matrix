@@ -21,6 +21,8 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{oneshot, watch};
 
 mod reads;
+mod reviews;
+pub use reviews::new_session_id;
 
 use crate::db::Db;
 use crate::models::*;
@@ -320,114 +322,36 @@ impl AgentControl {
             .and_then(|g| g.submissions.get(session_id).cloned())
     }
 
-    /// Cancels the active waiting popup session if the user closes the window directly.
-    pub fn cancel_active_if_waiting(&self) {
-        let _writer = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let active = {
-            let guard = match self.popup.lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            if guard.current.waiting && !guard.current.session_id.is_empty() {
-                Some(guard.current.session_id.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(session_id) = active {
-            if self.get_submission(&session_id).is_some() {
-                return;
-            }
-            let submission = AgentPopupSubmission {
-                session_id: session_id.clone(),
-                action: "cancelled".into(),
-                note: String::new(),
-                selected_task_ids: Vec::new(),
-                selected_tasks: Vec::new(),
-                applied_tasks: Vec::new(),
-                applied_count: 0,
-                created_group_ids: Vec::new(),
-                deleted_ids: Vec::new(),
-                rejected_count: 0,
-                errors: Vec::new(),
-                submitted_at: Utc::now().timestamp_millis(),
-            };
-            if let Ok(mut guard) = self.popup.lock() {
-                guard.record_submission(submission.clone());
-            }
-            self.push_event(
-                "popup_cancelled",
-                serde_json::to_value(&submission).unwrap_or(Value::Null),
-            );
-        }
+    pub fn clear_reviews(&self, db:&Db)->Result<usize,String>{
+        let _writer=self.submit_lock.lock().map_err(|e|e.to_string())?;
+        let count=db.conn.lock().map_err(|e|e.to_string())?
+            .execute("UPDATE agent_reviews SET fingerprint=NULL,request_key=NULL,summary=NULL WHERE summary IS NOT NULL",[])
+            .map_err(|e|e.to_string())?;
+        let mut popup=self.popup.lock().map_err(|e|e.to_string())?;
+        popup.submissions.clear();
+        popup.session_order.clear();
+        self.events.lock().map_err(|e|e.to_string())?.clear();
+        Ok(count)
     }
 
-    /// Apply accepted proposals (if any), collect selected tasks, record an Agent event,
-    /// and wake any Agent caller waiting on this popup session.
-    pub fn submit_popup(&self, db: &Db, input: AgentPopupSubmitInput) -> Result<AgentPopupSubmission, String> {
+    /// Cancels the active waiting popup session if the user closes the window directly.
+    pub fn cancel_active_if_waiting(&self,db:&Db) -> Result<(), String> {
+        let current=self.current_popup();
+        if current.waiting && !current.session_id.is_empty() {
+            let input=serde_json::from_value(json!({"session_id":current.session_id,"action":"cancelled"}))
+                .map_err(|e|e.to_string())?;
+            self.submit_popup(db,input)?;
+        }
+        Ok(())
+    }
+
+    /// The write and receipt commit before a waiter or event can observe success.
+    pub fn submit_popup(&self, db: &Db, mut input: AgentPopupSubmitInput) -> Result<AgentPopupSubmission, String> {
         let _writer = self.submit_lock.lock().map_err(|e|e.to_string())?;
-        let session_id = if input.session_id.trim().is_empty() {
-            self.current_popup().session_id
-        } else {
-            input.session_id.trim().to_owned()
-        };
-        if !session_id.is_empty() {
-            if let Some(old) = self.get_submission(&session_id) {
-                if old.action == "cancelled" || (old.action=="submitted" && (old.errors.is_empty() || old.applied_count > 0)) {
-                    return Ok(old);
-                }
-            }
-        }
-        let mut applied_tasks = Vec::new();
-        let mut applied_count = 0;
-        let mut created_group_ids = Vec::new();
-        let mut deleted_ids = Vec::new();
-        let mut errors = Vec::new();
-
-        if (input.action.is_empty() || input.action=="submitted") && !input.accepted_proposals.is_empty() {
-            // Linked proposals form a unit. A deselected @ref must not leave
-            // orphaned tasks or partially modify the existing board.
-            let linked = input.preconditions.is_some() || input.idempotency_key.is_some()
-                || input.accepted_proposals.iter().any(|p| p.links.changed() || p.links.alias.is_some()
-                || p.workspace.group_id.is_some() || p.workspace.origin_id.is_some() || p.action=="create_group");
-            let size = if linked { input.accepted_proposals.len() } else { 1 };
-            for group in input.accepted_proposals.chunks(size) {
-                match apply_proposals(db, group, input.preconditions.as_ref(), input.idempotency_key.as_deref()) {
-                    Ok((tasks, result)) => {
-                        applied_count += result.applied;
-                        created_group_ids.extend(result.created_group_ids);
-                        deleted_ids.extend(result.deleted_ids);
-                        applied_tasks.extend(tasks);
-                    }
-                    Err(err) => errors.push(err),
-                }
-            }
-        }
-
-        if applied_count > 0 {
-            notify_tasks_changed();
-        }
-
-        let selected_tasks = db.get_tasks_by_ids(&input.selected_task_ids)?;
-
-        let submission = AgentPopupSubmission {
-            session_id: session_id.clone(),
-            action: if input.action.trim().is_empty() {
-                "submitted".into()
-            } else {
-                input.action.clone()
-            },
-            note: input.note.clone(),
-            selected_task_ids: input.selected_task_ids.clone(),
-            selected_tasks,
-            applied_tasks,
-            applied_count,
-            created_group_ids,
-            deleted_ids,
-            rejected_count: input.rejected_count,
-            errors,
-            submitted_at: Utc::now().timestamp_millis(),
-        };
+        if input.session_id.trim().is_empty(){input.session_id=self.current_popup().session_id;}
+        let (submission,replay)=reviews::commit(self,db,&input)?;
+        if replay {return Ok(submission);}
+        if submission.applied_count>0 {notify_tasks_changed();}
 
         if let Ok(mut guard) = self.popup.lock() {
             guard.record_submission(submission.clone());
@@ -688,20 +612,6 @@ pub fn preview_proposals(db: &Db, proposals: &[AgentProposal]) -> Result<crate::
     db.preview_batch_ops(&proposal_ops(proposals))
 }
 
-fn apply_proposals(db: &Db, proposals: &[AgentProposal], expected: Option<&crate::batch_guard::Preconditions>,
-    key: Option<&str>) -> Result<(Vec<Task>, AgentBatchResult), String> {
-    let ops = proposal_ops(proposals);
-    let result = db.commit_batch(&ops, expected, key)?;
-    let mut created = result.created_ids.iter().copied();
-    let mut seen = HashSet::new();
-    let ids: Vec<_> = ops.iter().filter_map(|op| match op.action.as_str() {
-        "create" => created.next(),
-        "delete" => None,
-        _ => op.task_id,
-    }).filter(|id| seen.insert(*id)).collect();
-    Ok((db.get_tasks_by_ids(&ids)?, result))
-}
-
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn bind_loopback(preferred: u16) -> Result<TcpListener, String> {
     let try_bind = |port: u16| -> Result<TcpListener, String> {
@@ -957,6 +867,7 @@ async fn dispatch_bridge(
                 "task_workspace": true,
                 "guarded_batches": true,
                 "agent_reads": true,
+                "durable_reviews": true,
                 "popup_visible": popup_visible,
             }))
         }
@@ -1156,7 +1067,7 @@ async fn dispatch_bridge(
             };
 
             let payload = agent.set_popup_payload(AgentPopupPayload {
-                session_id: input.session_id,
+                session_id: reviews::open(db, &input.session_id).map_err(err_400)?,
                 mode: input.mode,
                 title: input.title,
                 message: input.message,
@@ -1217,7 +1128,7 @@ async fn dispatch_bridge(
         }
 
         ("POST", "/v1/popup/close") => {
-            agent.cancel_active_if_waiting();
+            agent.cancel_active_if_waiting(db).map_err(err_400)?;
             hide_popup_window();
             Ok(json!({ "ok": true }))
         }
@@ -1250,46 +1161,15 @@ async fn dispatch_dynamic_route(
     if let Some(session_id) = path.strip_prefix("/v1/popup/session/") {
         if method == "GET" && !session_id.is_empty() {
             let wait = parse_bool_query(&req.query, "wait").unwrap_or(false);
-            if !wait {
-                return match agent.get_submission(session_id) {
-                    Some(sub) => Ok(json!({
-                        "session_id": session_id,
-                        "status": sub.action,
-                        "result": sub,
-                    })),
-                    None => Ok(json!({
-                        "session_id": session_id,
-                        "status": "pending",
-                    })),
-                };
+            let result=reviews::status(agent,db,session_id).map_err(err_500)?;
+            if !wait || result["status"]!="pending" {return Ok(result);}
+            let timeout_ms=req.query.get("timeout_ms").and_then(|v|v.parse::<u64>().ok())
+                .unwrap_or(30_000).clamp(1_000,MAX_WAIT_MS);
+            if let Err(rx)=agent.subscribe_session(session_id){
+                let _=tokio::time::timeout(Duration::from_millis(timeout_ms),rx).await;
+                agent.prune_closed_waiters(session_id);
             }
-            let timeout_ms = req
-                .query
-                .get("timeout_ms")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(30_000)
-                .clamp(1_000, MAX_WAIT_MS);
-            return match agent.subscribe_session(session_id) {
-                Ok(sub) => Ok(json!({
-                    "session_id": session_id,
-                    "status": sub.action,
-                    "result": sub,
-                })),
-                Err(rx) => match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-                    Ok(Ok(sub)) => Ok(json!({
-                        "session_id": session_id,
-                        "status": sub.action,
-                        "result": sub,
-                    })),
-                    _ => {
-                        agent.prune_closed_waiters(session_id);
-                        Ok(json!({
-                            "session_id": session_id,
-                            "status": "pending",
-                        }))
-                    }
-                },
-            };
+            return reviews::status(agent,db,session_id).map_err(err_500);
         }
     }
 

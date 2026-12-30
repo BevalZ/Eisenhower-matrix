@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { applyAiConfigPatch, classifyWithDb, readAiConfig } from "./ai.mjs";
 import { brief, readCollection, snapshot } from "./reads.mjs";
 import { AgentTaskDb } from "./db.mjs";
-import { hasLinks } from "./planning.mjs";
+import { commitReview, freshSession, sessionStatus } from "./reviews.mjs";
 import { getDbPath } from "./paths.mjs";
 import { fetchLatestRelease, savePendingUpdateToDb } from "./updater.mjs";
 
@@ -627,6 +627,7 @@ export class StandaloneAgentServer {
         task_workspace: true,
         guarded_batches: true,
         agent_reads: true,
+        durable_reviews: true,
         url: this.url,
       };
     }
@@ -787,7 +788,9 @@ export class StandaloneAgentServer {
           }))
         : [];
       const mode = body.mode || (proposals.length ? "review" : "board");
-      const sessionId = body.session_id?.trim() || crypto.randomUUID();
+      const sessionId = body.session_id?.trim() || freshSession(this.db);
+      if (this.db.stmt("SELECT 1 FROM agent_reviews WHERE session_id=?").get(sessionId))
+        throw new Error("REVIEW_CONFLICT 该审核已有记录，请查询原会话");
       this.currentPopup = {
         session_id: sessionId,
         mode,
@@ -846,53 +849,9 @@ export class StandaloneAgentServer {
 
     if (method === "POST" && pathname === "/v1/popup/submit") {
       const body = await readJsonBody(req);
-      const appliedTasks = [];
-      const createdGroups = [];
-      const deletedIds = [];
-      let appliedCount = 0;
-      const errors = [];
-      const action = body.action || "submitted";
-
-      const sessionId = body.session_id?.trim() || this.currentPopup.session_id || "";
-      const old = this.submissions.get(sessionId);
-      if (old && (old.action === "cancelled" || (old.action === "submitted" && (!old.errors.length || old.applied_count)))) return old;
-      if (action === "submitted" && Array.isArray(body.accepted_proposals) && body.accepted_proposals.length) {
-        const accepted = body.accepted_proposals;
-        const linked = body.preconditions != null || body.idempotency_key != null ||
-          accepted.some((p) => hasLinks(p) || p.ref != null || p.group_id !== undefined || p.origin_id != null || p.action === "create_group");
-        for (const group of linked ? [accepted] : accepted.map((p) => [p])) {
-          try {
-            const { tasks, result } = this.db.commitProposals(group, body);
-            appliedTasks.push(...tasks);
-            appliedCount += result.applied;
-            createdGroups.push(...(result.created_group_ids ?? []));
-            deletedIds.push(...result.deleted_ids);
-          } catch (err) {
-            errors.push(err.message);
-          }
-        }
-      }
-
-      const selectedIds = Array.isArray(body.selected_task_ids)
-        ? body.selected_task_ids.map(Number).filter(Number.isFinite)
-        : [];
-      const selectedTasks = this.db.getTasksByIds(selectedIds);
-
-      const submission = {
-        session_id: sessionId,
-        action,
-        note: String(body.note ?? ""),
-        selected_task_ids: selectedIds,
-        selected_tasks: selectedTasks,
-        applied_tasks: appliedTasks,
-        applied_count: appliedCount,
-        created_group_ids: createdGroups,
-        deleted_ids: deletedIds,
-        rejected_count: Number(body.rejected_count ?? 0),
-        errors,
-        submitted_at: Date.now(),
-      };
-
+      const {submission,replay}=commitReview(this,body);
+      if (replay) return submission;
+      const action=submission.action;
       this.recordSubmission(submission);
 
       const eventKind =
@@ -907,20 +866,7 @@ export class StandaloneAgentServer {
 
     if (method === "POST" && pathname === "/v1/popup/close") {
       if (this.currentPopup.waiting && this.currentPopup.session_id) {
-        const sub = {
-          session_id: this.currentPopup.session_id,
-          action: "cancelled",
-          note: "",
-          selected_task_ids: [],
-          selected_tasks: [],
-          applied_tasks: [],
-          applied_count: 0,
-          created_group_ids: [],
-          deleted_ids: [],
-          rejected_count: 0,
-          errors: [],
-          submitted_at: Date.now(),
-        };
+        const {submission:sub}=commitReview(this,{session_id:this.currentPopup.session_id,action:"cancelled"});
         this.recordSubmission(sub);
         this.pushEvent("popup_cancelled", sub);
       }
@@ -937,18 +883,11 @@ export class StandaloneAgentServer {
     if (method === "GET" && pathname.startsWith("/v1/popup/session/")) {
       const sessionId = pathname.slice("/v1/popup/session/".length);
       const wait = ["1", "true", "yes"].includes(String(query.wait || "").toLowerCase());
-      if (this.submissions.has(sessionId)) {
-        const sub = this.submissions.get(sessionId);
-        return { session_id: sessionId, status: sub.action, result: sub };
-      }
-      if (!wait) {
-        return { session_id: sessionId, status: "pending" };
-      }
+      const result=sessionStatus(this,sessionId);
+      if (result.status!=="pending" || !wait) return result;
       const timeoutMs = Math.max(1_000, Math.min(MAX_WAIT_MS, Number(query.timeout_ms) || 30_000));
-      const sub = await this.waitForSession(sessionId, timeoutMs);
-      return sub
-        ? { session_id: sessionId, status: sub.action, result: sub }
-        : { session_id: sessionId, status: "pending" };
+      await this.waitForSession(sessionId,timeoutMs);
+      return sessionStatus(this,sessionId);
     }
 
     if (pathname.startsWith("/v1/tasks/")) {

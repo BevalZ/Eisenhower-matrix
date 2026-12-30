@@ -354,7 +354,7 @@ const TOOLS = [
   },
   {
     name: "eisenhower_get_popup_session",
-    description: "超时后按 session_id 查询同一服务上的审核结果。pending 也可能是会话已失效，不得自动重发。",
+    description: "按 session_id 核对审核回执。重启后用 applied_task_ids 重查，核对 outcome、跳过和失败项。unknown、expired 或旧服务 pending 均不得自动重发。",
     inputSchema: { type: "object", required: ["session_id"], properties: {
       session_id: { type: "string", minLength: 1 }, wait: { type: "boolean" }, timeout_ms: { type: "integer", minimum: 1000, maximum: 600000 },
     } },

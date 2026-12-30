@@ -154,7 +154,8 @@ eisenhower_draft_history(mode="split", source_id=1, target_task_id=5, source_ids
 
 - 审核小窗以最终选择重新预演，修改后上一次结果失效。若 `affected_count` 大于 `changes.length`，请缩小选择后重新审阅。取消不会写入。
 - 已有直接写入授权时，可向 `eisenhower_batch_mutate` 传原 `ops`、预演原样返回的 `preconditions` 和本次唯一的 `idempotency_key`。版本变化会整批回滚。核实差异并重新确认后再提交。已提交的同键同内容重试返回原结果，同键不同内容会报错。记录只在本地数据库生效，恢复整库会清空记录。
-- 审核超时后在同一服务调用 `eisenhower_get_popup_session(session_id="原会话编号")`，可加 `wait=true` 和 `timeout_ms`。按 `status` 和 `result` 中的 `applied_tasks`、`created_group_ids`、`rejected_count`、`errors`、`note` 报告实际结果。服务重启、未知会话或记录被淘汰也可能返回 `pending`，此时按任务和来源核实，避免自动重提。短命 CLI 自建的独立服务随进程退出。
+- 审核超时后用原编号调用 `eisenhower_get_popup_session`。支持 `durable_reviews` 的服务在本机保留 30 天结果。只有当前仍在等待的会话显示 `pending`，取消为 `cancelled`，失效或查无结果为 `expired` 或 `unknown`。旧版服务遇到未知会话也可能返回 `pending`。以上均不能自动重发。
+- `submitted` 表示收到回复。核对 `result.outcome` 的 `applied`、`partial`、`failed`、`skipped` 和 `feedback`，以及生效数、跳过数、从零开始的 `failed_indices`、删除编号与新建组。回执和任务修改在同一事务提交。服务重启或小窗缓存淘汰后，`recovered=true` 的结果只保留摘要，按 `applied_task_ids` 复查需要的任务。任务正文、消息和附言不进入持久回执。设置中的「清除审核结果」保留防止重放的空记录。整库恢复作废旧结果。
 
 ## 任务关系与执行顺序
 

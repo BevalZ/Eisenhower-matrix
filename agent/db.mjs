@@ -1028,9 +1028,9 @@ export class AgentTaskDb {
     });
   }
 
-  commitProposals(proposals, options) {
+  commitProposals(proposals, options, nested = false) {
     const ops = this.proposalOps(proposals);
-    const result = this.executeBatchOps(ops, false, options);
+    const result = this.executeBatchOps(ops, false, options, nested);
     let created = 0;
     const tasks = this.getTasksByIds(ops.filter((op) => op.action !== "delete").map((op) =>
       op.action === "create" ? result.created_ids[created++] : op.id).filter(Number.isSafeInteger));
@@ -1570,7 +1570,7 @@ export class AgentTaskDb {
     };
   }
 
-  executeBatchOps(ops, preview = false, options = {}) {
+  executeBatchOps(ops, preview = false, options = {}, nested = false) {
     if (!Array.isArray(ops) || ops.length === 0) throw new Error("ops 不能为空");
     if (ops.length > 100) throw new Error("单次批量操作不能超过 100 条");
 
@@ -1588,14 +1588,14 @@ export class AgentTaskDb {
     const createOnly = ops.every(op => ["create", "create_group"].includes(op?.action));
     const deferredDeps = [];
 
-    this.conn.exec("BEGIN IMMEDIATE");
+    if (!nested) this.conn.exec("BEGIN IMMEDIATE");
     try {
       const key = preview ? null : options.idempotency_key;
       const request = preview || key != null || options.preconditions != null ? fingerprint(ops) : null;
       if (key != null) {
         const cached = lookupReceipt(this, key, request);
         if (cached) {
-          this.conn.exec("ROLLBACK");
+          if (!nested) this.conn.exec("ROLLBACK");
           return cached;
         }
       }
@@ -1818,7 +1818,7 @@ export class AgentTaskDb {
       if (preview) {
         const result = previewChanges(before, readAffected(), [...createdIds, ...spawnedTasks.map((t) => t.id)],
           [...createdIds, ...updatedIds, ...deletedIds, ...restoredIds]);
-        this.conn.exec("ROLLBACK");
+        if (!nested) this.conn.exec("ROLLBACK");
         return { ...result, preconditions: versions };
       }
       const result = {
@@ -1835,10 +1835,10 @@ export class AgentTaskDb {
         this.stmt("INSERT INTO batch_receipts(request_key,fingerprint,result,created_at) VALUES(?,?,?,?)")
           .run(key, request, JSON.stringify(result), Date.now());
       }
-      this.conn.exec("COMMIT");
+      if (!nested) this.conn.exec("COMMIT");
       return result;
     } catch (err) {
-      this.conn.exec("ROLLBACK");
+      if (!nested) this.conn.exec("ROLLBACK");
       throw err;
     } finally {
       if (preview) this.lastStamp = previousStamp;

@@ -922,6 +922,12 @@ pub struct AgentPopupSubmission {
     pub selected_tasks: Vec<Task>,
     pub applied_tasks: Vec<Task>,
     #[serde(default)]
+    pub applied_task_ids: Vec<i64>,
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub failed_indices: Vec<usize>,
+    #[serde(default)]
     pub applied_count: usize,
     #[serde(default)]
     pub created_group_ids: Vec<String>,

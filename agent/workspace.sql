@@ -159,3 +159,16 @@ END;
 CREATE VIEW IF NOT EXISTS agent_revision AS SELECT epoch,
   coalesce((SELECT max(seq) FROM agent_changes),0) AS rev,
   coalesce((SELECT min(seq) FROM agent_changes),1)-1 AS oldest FROM agent_store;
+
+-- A terminal review is stored with its effects, never synced. Keep an empty
+-- marker after expiry so delayed delivery cannot silently reapply a decision.
+CREATE TABLE IF NOT EXISTS agent_reviews (
+  session_id TEXT PRIMARY KEY NOT NULL,
+  fingerprint TEXT,
+  request_key TEXT,
+  summary TEXT,
+  saved_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_reviews_active ON agent_reviews(saved_at) WHERE summary IS NOT NULL;
+UPDATE agent_reviews SET summary=NULL,fingerprint=NULL,request_key=NULL
+  WHERE summary IS NOT NULL AND saved_at <= (unixepoch()-2592000)*1000;
