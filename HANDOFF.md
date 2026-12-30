@@ -11,7 +11,9 @@
 
 ## 0. 当前状态
 
-**开发进度**　`main` 已修复 WebDAV 冲突重试覆盖远端文件和下载期间漏传本机修改的问题。见 [使用说明](README.md#webdav-同步) 和第 17 轮。此前加入的子任务层级编号及备份恢复修复已通过 [CI 52709067983](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52709067983)。上述改动尚未发布新版本。
+**开发进度**　`main` 已实现 [Agent 方案](docs/agent-roadmap.md#实施与验收结果)。`741438d` 通过 [CI 52800023003](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52800023003)，覆盖组内简报、一致分页、可恢复回执、增量与交接、阻塞链、查重和接入权限。复测结果见[性能报告](docs/performance.md#agent-万条任务复测)，验证范围见第 18 轮。
+
+此前的 [WebDAV 并发修复](README.md#webdav-同步)见第 17 轮，子任务层级编号及备份恢复见第 15 至 16 轮。这些改动及本轮 Agent 功能均在 v3.12.0 后加入，尚未发布。
 
 **[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0) 已正式发布**。远端附注标签指向 `0e637cd`。本次新增任务备注、六种执行状态、任务组、归档和历史拆分与复用。Agent 批量审核支持预演、冲突检查和幂等重试。
 
@@ -21,7 +23,7 @@
 | [Release 52550325733](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52550325733) | 2026-12-29 15:16:28–15:34:07 UTC，耗时 17 分 39 秒。构建计划、4 个平台构建和校验任务全部成功。 |
 | [SHA256SUMS.txt](https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.12.0/SHA256SUMS.txt) | 已下载 Windows x64 安装版和便携版、macOS arm64 和 x64 的 DMG、Linux amd64 的 AppImage 和 deb。6 个包的 SHA-256 均与清单一致，全部 7 个文件的长度和摘要均与 GitHub 记录一致。 |
 
-**所有编译仅在 GitHub Actions 上运行。** 本次只发布桌面端。安装包已静态核对，真机交互和双设备同步仍待验证。
+**所有编译仅在 GitHub Actions 上运行。** v3.12.0 只发布了桌面端。安装包已静态核对。当前源码的原生窗口交互和双设备同步仍待实测。
 
 **接手入口** · 先读 [Agent 开发手册与下一步建议](AGENT_HANDOFF.md)，查接口示例看 [Agent 接入指南](docs/agent-integration.md)，查测量方法看 [性能报告](docs/performance.md)。[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 保留 v3.10.0 历史快照，接口和构建流程以当前代码为准。
 
@@ -140,7 +142,7 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 | `planning.rs` / [`agent/planning.mjs`](agent/planning.mjs) | 关系、等待项、循环校验与预演差异。两端共用 [`task-edges.sql`](agent/task-edges.sql) 和 [关联任务测试数据](agent/fixtures/linked-tasks.json) |
 | `binding.rs` | 把 Node 运行时和 Skill 嵌入桌面应用。新增运行时模块或 SQL 文件时同时更新嵌入清单 |
 | `sync.rs` | Tailscale 状态读取、TCP 同步服务（`POST /v1/sync`，Bearer 密钥）、HTTP 请求解析 |
-| `agent.rs` | 本地回环 Agent Bridge HTTP API（127.0.0.1 + Bearer Token + 发现文件）、弹窗交互会话等待与事件队列 |
+| `agent.rs`、[agent/](src-tauri/src/agent/) | 本地回环 Agent Bridge、审核小窗与事件队列。子模块分管读取、历史、增量、交接、审核结果和权限，独立服务中的对应模块见 [Agent 交接](AGENT_HANDOFF.md) |
 | [webdav.rs](src-tauri/src/webdav.rs) | WebDAV 下载、条件写入、冲突重试及进度缓存。见 [HTTP 回归测试](src-tauri/src/webdav/tests.rs) |
 | `jevai.rs` / `openai.rs` | 两家 AI 的分类调用与解析（共用 `classification()` 做偏置校准） |
 | `secrets.rs` | 凭据存储：桌面走系统凭据库，**Android/iOS 走应用数据库并标记为明文** |
@@ -155,7 +157,10 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 - **WebDAV 进度**　`webdav_cursor_v2` 只记录已上传或与远端逐项核对过的快照。任务、删除记录、备注、组和时间戳在同一 SQLite 读事务中获取。导入或合并旧时间戳的记录时，在写事务内更新 `webdav_revision`。上传后读到的新版本只能用于提示用户再次同步。旧版 `webdav_last_*` 记录不再用于跳过下载。
 - **任务关系**。API 使用本地数字 ID，`tasks.links` 和同步协议 v3 使用稳定 UID。旧协议更新普通字段时保留关系。关系或被引用任务变化可触发全量刷新，详见 [性能报告](docs/performance.md)。
 - **子任务编号**　`display_id` 按字符串处理，`14.10` 和 `14.1` 是两个任务。备份查询可能走优先级索引，不能按返回行顺序重新编号。整库恢复时在同一事务中清空 `task_child_slots`、预留备份里的序号，再插入任务。合并时只给版本较新的记录预留空闲号，原有映射优先，缺号或冲突交给 [共享触发器](agent/workspace.sql) 续号。
-- **预演和审核**。`preview` 回滚且最多返回 40 条 `changes`，影响总数读 `affected_count`。正式提交复用 `ref` 和 `@ref`，不要复用临时 ID。带关系的审核整批提交，普通审核可能逐项成功或失败，检查 `result.errors` 和 `result.applied_tasks`。
+- **Agent 查询**　看板内部的 `get_tasks_delta` 与 Agent 的 `get_changes` 各有自己的位置。后者由 [SQLite 触发器](agent/workspace.sql)记录本机变更，按稳定 UID 合并。分页期间遇到 `STALE_CURSOR` 丢弃旧页，增量遇到 `reset_required` 重建基线。即使没有写入，跨日也须重新计算到期项。指定任务组的概览自动使用简报。
+- **预演和审核**　单批最多 100 条操作。每页最多 40 项影响，预演回滚。用同一选择沿 `next_cursor` 核对至末页，累计数应等于 `affected_count`，只用末页条件和原 `ref` 提交一次。多页预演 15 分钟过期，修改选择或遇到 `STALE_PREVIEW` 重新预演。任务写入与最小回执一起提交。旧的逐项审批可能部分成功，按 `result.outcome` 和 `failed_indices` 核对。重启后可按原会话编号查 30 天内的摘要。
+- **接入权限**　同库的新版桌面和独立服务共用设置，默认 `direct` 且不限组。限制读取时在同一事务中建立临时视图，结束后回滚。写操作持有写锁后再查权限。组外前置只标记 `blocked_outside_scope`，更新此字段时检查快照合并、筛选和可推进判断。权限变更后重新查询并重开审核。
+- **远程 CI**　Node SQLite 能运行的排序子查询，在桌面 SQLite 上可能报 `no such column: midnight`。在子查询内显式引入参数表，见 [digest.sql](agent/digest.sql)。增加任务关系字段时更新 `taskSnapshot.ts` 的字段清单。Rust 测试给闭包传查询条件时先绑定局部变量，避免借用临时值引发 E0716。
 - **连接信息**。普通弹窗结果已移除带令牌的链接。`serve` 的启动输出及 `agent-bridge.json` 含连接凭据，勿粘贴至交接文档或共享日志。
 - **更新选包**。[桌面端](src-tauri/src/updater.rs) 和 [Agent 更新器](agent/updater.mjs) 按架构匹配 DMG，找不到对应架构时会回退到其他 DMG。复核发布时需检查选中的文件名和架构。严格校验模式下，缺少清单时 Agent 不会保存安装包。
 - 新增平台相关代码请用 `#[cfg(target_os = "android")]` 之类的 cfg 分支，在 GitHub Actions 分别验证对应平台。
@@ -173,16 +178,18 @@ git diff --check
 
 涉及 Agent 时可另跑 `npm run test:agent`。**`npm run test:secrets` 仅在远程运行**，其中的 [WebView 用例](scripts/check-secrets.test.mjs) 会调用 Vite 构建临时页面。前端测试、类型检查、生产构建、首屏预算、`cargo check` 和 `cargo test` 也交给 [GitHub CI](.github/workflows/ci.yml)。用 `gh run list --workflow ci.yml --commit "$(git rev-parse HEAD)"` 查对应提交的运行记录。
 
-Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)。浏览器和 IPC 夹具见 [性能报告](docs/performance.md)。Android 需要另行手动触发工作流，桌面 CI 不覆盖 Android 构建或真机交互。
+Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)。`node scripts/benchmark-agent.mjs` 在内存库复测万条任务，断言结果、内部流量和回滚。时间只用于同机对照。浏览器和 IPC 夹具见 [性能报告](docs/performance.md)。Android 需要另行手动触发工作流，桌面 CI 不覆盖 Android 构建或真机交互。
 
 ---
 
 ## 7. 待办与已知问题
 
-**下一步验证真实 WebDAV 服务和两台设备的交互。** [工作区使用说明](docs/task-workspace.md) 和 [验收建议](AGENT_HANDOFF.md#下一步开发建议) 覆盖备注、执行状态、任务组及历史复用。
+**下一步验证桌面原生审核、真实 WebDAV 服务和两台设备的交互。** 见[工作区使用说明](docs/task-workspace.md)和[验收建议](AGENT_HANDOFF.md#下一步开发建议)。
 
 | 领域 | 当前边界及后续验证 |
 |---|---|
+| Agent 接续 | 用测试库交替连接桌面和独立服务，核实组内交接、跨进程审核结果、游标、跨日及恢复后的变化。权限、审核摘要、交接和变更位置不随设备同步。整库恢复后旧游标和回执失效。 |
+| Agent 小窗 | 核对原生窗口关闭异步审核、切换权限、限定组内查重、跨页预演与过期重查。直接退出独立浏览器可能没有取消回执。无法确认结果时先查原会话和任务。旧程序不执行新权限，外部 Agent、Bridge 和前端需配套更新。 |
 | 层级编号 | 两台设备离线时分别给同一父任务添加子项，恢复连接并双向同步。检查各自原有编号不变、同库内无重号、按编号能找到正确任务。旧备份无法还原未记录的历史序号。 |
 | 实机回归 | 在目标平台安装桌面包，检查中文输入、跨页选取历史步骤、版本冲突后重新预演和多选移组。Android 本轮未构建，仍需检查冷启动、触屏拖拽、横屏、移动网络下的 AI 和 WebDAV。 |
 | 工作区同步 | 用独立测试文件和虚构任务确认服务端返回强 ETag、拒绝过期条件写入。两台设备分别新增子项和备注，检查重试、归档组恢复和删除撤销。没有 ETag 的服务需轮流同步。 |
@@ -194,6 +201,14 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 ---
 
 ## 8. 变更日志（新的一轮追加在最上面）
+
+### 第 18 轮 · 2026-12-30 · Agent 接续、审核和性能
+
+- `fe965d6`、`a777461`、`45cc41e` 新增简报、一致分页、稳定 UID 查询、持久回执与分页预演。验证重启、缓存淘汰、部分失败、回滚、迟到确认、重复回复和超过 100 项影响的整批审核。
+- `ae2ca3e`、`415b66c` 优化历史检索、草案范围、日报和桌面筛选。[CI 52790810552](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52790810552) 暴露桌面 SQLite 排序参数作用域问题，`4820910` 修复并通过 [CI 52791322181](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52791322181)。`554da05`、`561c184` 加入本机净变化和组内交接。
+- `181eb46`、`d9228a5` 加入阻塞链、相似待办与三种接入模式。[CI 52796455465](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52796455465) 发现前端阻塞字段遗漏和 Rust 查重测试临时借用问题，`63b36a9` 已修复并通过 [CI 52796883992](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52796883992)。`e9fd713` 在事务内复核权限，按当前范围重放回执并补基准脚本。
+- `1758679` 将历史来源和各页复用备注绑定到同一版本，指定组时自动用组内简报。`741438d` 为无前端构建的独立小窗补查重，关闭待审核的异步提案时记录取消。用 Chromium 验证了 360 像素宽的新增、仅改标题和跳过，390 像素宽的 86 项影响分 3 页确认、改选和版本冲突。
+- [CI 52800023003](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52800023003) 通过前端 117 项、Agent 67 项、凭据扫描器 9 项和 Rust 119 项，另有 1 项手动性能基准按设计忽略。类型检查、生产构建、首屏预算和 `cargo check` 通过。独立服务万条任务简报为 3,776 字节，P95 为 46.03 ms，详见[复测报告](docs/performance.md#agent-万条任务复测)。未在本地编译，未打标签或发布。未验证原生桌面窗口、Android 和真实双设备 WebDAV。
 
 ### 第 17 轮 · 2026-12-30 · WebDAV 并发写入与同步进度
 

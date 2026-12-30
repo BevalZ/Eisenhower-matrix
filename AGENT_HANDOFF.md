@@ -1,6 +1,6 @@
 # Eisenhower Matrix · Agent 开发交接
 
-**开发基线为[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)**（`0e637cd`）。本轮包含任务工作区和历史复用。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
+**当前源码已实现 [Agent 改进方案](docs/agent-roadmap.md#实施与验收结果)**，包括组内简报、一致分页、持久回执、增量与交接、阻塞链、查重和接入权限。代码验证到 `741438d`，尚未发布。[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)（`0e637cd`）为上次发布基线。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
 
 发布后的源码新增[层级编号](docs/agent-integration.md#层级编号)。界面和 Agent 展示字符串 `display_id`，查询 `14.10` 时保留末尾的零。批量操作与小窗选择继续传本地整数 `id`。旧版 Bridge 缺少 `display_id` 时回退到 `id`。
 
@@ -14,7 +14,7 @@
 node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","title":"验证"},{"action":"create","title":"部署","depends_on_ids":["@qa"]}]'
 ```
 
-预期 `preview=true`、`affected_count=2`。“验证”为 `ready`，“部署”为 `blocked`，其 `blocked_by_ids` 包含“验证”的临时编号。跨命令测试请让每次调用的 `--db` 指向同一份临时 SQLite 文件。弹窗会话还依赖同一个运行中的 Bridge 进程。
+预期 `preview=true`、`affected_count=2`。“验证”为 `ready`，“部署”为 `blocked`，其 `blocked_by_ids` 包含“验证”的临时编号。跨命令测试请让每次调用的 `--db` 指向同一份临时 SQLite 文件。正在等待的小窗依赖原 Bridge 进程，已提交的结果可在同库重启后查询。
 
 ## 下一步开发建议
 
@@ -25,16 +25,22 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 | 备注、六态、归档与任务组 | `TaskEditDialog.vue`、`TaskNotes.vue`、`GroupPanel.vue`、`useWorkspace.ts`。看板按组筛选时，新增任务归入该组，归档任务从「已完成历史」查阅。 |
 | 历史拆分与复用 | [history.mjs](agent/history.mjs) 供看板、MCP 和 CLI 共用。检查 `HistoryDialog.vue`、`HistoryDependencies.vue` 和 `BatchPreview.vue`。重新选择步骤应清除先前对缺失依赖的处理决定。 |
 | 审核、冲突和重试 | [共享版本查询](agent/batch-versions.sql)、[Rust](src-tauri/src/batch_guard.rs) 与 [Node](agent/batch-guard.mjs) 必须对齐。组建、任务和关系一起提交。按 [共享夹具](agent/fixtures/workspace.json) 验证跨端重试和来源变化回滚。 |
-| 迟到的审核回复 | MCP 的 `eisenhower_get_popup_session` 或 CLI 的 `session <id>` 只查同一服务内存中的结果。进程重启、会话被淘汰时可能返回 `pending`。核对原任务和组，避免自动重发。 |
+| 简报和翻页 | [简报 SQL](agent/brief.sql)、[Node](agent/reads.mjs)、[Rust](src-tauri/src/agent/reads.rs) 共用[四任务样例](agent/fixtures/briefing.json)。区分 `attention_count` 与其中的 `ready_count`。沿 `next_cursor` 续页，`STALE_CURSOR` 时丢弃旧页重查。 |
+| 审核回复和分页 | [Node 回执](agent/reviews.mjs)、[Rust 回执](src-tauri/src/agent/reviews.rs)、[预演合并](src/previewPages.ts)。小窗按最终勾选内容预演，核对完所有影响才能提交。用 `session <id>` 查结果，`recovered=true` 时按 `applied_task_ids` 重读。超时、未知和过期均不自动重发。 |
+| 本机增量和交接 | [日志触发器](agent/workspace.sql)、[净变化查询](agent/changes.sql)、[组内交接](src/components/GroupHandoff.vue)。按 `task_uid` 合并，完成所有页后保存末页的 `change_cursor`。`reset_required` 时重建基线，跨日重读简报。 |
+| 接入权限 | [设置](src/components/AgentAccessSettings.vue)、[独立服务](agent/access.mjs)、[桌面端](src-tauri/src/agent/access.rs)、[共享夹具](agent/fixtures/access.json)。检查权限切换、组外阻塞、旧提案和移组后的回执。 |
+| 阻塞链与查重 | [匹配规则](agent/insights.mjs)供详情、小窗和 MCP 共用。普通关联不算等待项，取消的前置需要用户决定。仅更新标题时保留原任务版本，不复制其他字段。 |
 
 ### 下一轮建议
 
 1. 在真实桌面与 Android 窗口检查长标题、中文输入法、软键盘和触屏拖动。重点检查历史步骤跨页选择、冲突后的重查，以及多选移组。
 2. 用两台支持层级编号的设备和独立 WebDAV 测试文件复核[自动化场景](src-tauri/src/webdav/tests.rs)。先关闭测试设备的 AI 密钥发送开关，再使用虚构任务。离线添加同号子项和不同备注，轮流同步后检查双方旧号不变、冲突项续号、备注齐全。按 UID 核实同一任务，再查本机编号。若提示有待上传修改，请再次同步，避免使用覆盖恢复。
-3. 评估是否需要可恢复的任务变更游标，覆盖删除、关系端点、整库恢复和分页期间排序变化。小窗事件不能代表完整任务变动。
+3. 用新版桌面和独立服务交替打开同一份测试库。检查两端能否续读游标、恢复回执、读取同组交接。切到「仅提案」并限制任务组，核实旧审核失效、组外阻塞解除后可推进状态刷新。整库恢复后重新建基线，核实旧交接已清除。
 
 ### 本轮验证记录
 
+- `741438d` 的 [CI 52800023003](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52800023003) 通过前端 117 项、Agent 67 项、凭据扫描器 9 项和 Rust 119 项，另有 1 项手动基准按设计忽略。主窗 JS/CSS 为 136,245 / 18,484 B，悬浮球为 105,960 / 7,981 B。详见 [HANDOFF.md](HANDOFF.md) 第 18 轮。
+- 本地可运行 `node scripts/benchmark-agent.mjs`。该脚本仅使用内存库和虚构任务。[万条任务复测](docs/performance.md#agent-万条任务复测)包含概览、查单项、筛选、预演、历史检索与空增量。另用 Chromium 验证了独立服务内置审核页的查重和 86 项影响跨 3 页确认。
 - WebDAV 修复 `45ea686`、`d47d1b7` 已通过 [CI 52769714550](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52769714550)。14 项新增 Rust 测试覆盖并发冲突、同步期间本机写入、缓存恢复及双库合并。前端已验证上传失败时刷新已合并的任务并保留错误。真实网盘和两台设备仍待验证，见 [HANDOFF.md](HANDOFF.md) 第 17 轮。
 - 编号提交 `2d090d0` 的 [CI 52560195231](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52560195231) 发现恢复时序号互换。修复提交 `cb142af` 已通过本地 Agent 46 项和内存 SQLite 模拟，并随 `4910435` 推送到 `main`。[CI 52709067983](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52709067983) 已验证前端与 Rust 检查通过。详见 [HANDOFF.md](HANDOFF.md) 第 16 轮和第 15 轮。
 - 发布提交 `0e637cd` 的 [CI 52548200547](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52548200547) 通过前端 111 项、Agent 44 项、凭据扫描器 9 项和 Rust 87 项测试。另有 1 项手动性能基准按设计跳过。
@@ -51,9 +57,9 @@ Agent → MCP / CLI → bridge-client.mjs
 审核小窗 → AgentPopup.vue → agentBridge.ts → Tauri IPC 或本机 HTTP
 ```
 
-- 默认共用 `tasks.db`。通过 [bridge-client.mjs](agent/bridge-client.mjs) 发现桌面服务，必要时启用独立服务。`checkBridgeSupport` 在发送前检查 `task_planning`、`compact_tasks`、`task_workspace` 和 `guarded_batches`，旧服务缺少相应能力时保留报错和升级提示。
+- 默认共用 `tasks.db`。通过 [bridge-client.mjs](agent/bridge-client.mjs) 发现桌面服务，必要时启用独立服务。先核对 `/v1/health` 的能力标记，特别是 `agent_reads`、`preview_pages`、`durable_reviews`、`history_reads`、`change_feed`、`handoffs`、`duplicate_titles` 和 `access_policy`。旧服务缺能力时不要删除重要参数重试。
 - Rust 与 Node 共用 [task-edges.sql](agent/task-edges.sql)。新增独立运行时文件时检查 [binding.rs](src-tauri/src/binding.rs) 的嵌入清单，确保安装版也有该文件。
-- 工作区 MCP 提供 **29 个工具、8 个资源、6 个提示词**。v3.11.0 有 24 个工具。工具与示例见 [接入指南](docs/agent-integration.md)。`initialize` 返回的版本来自运行时，Bridge 能力以实际连接结果为准。
+- 工作区 MCP 提供 **35 个工具、8 个资源、6 个提示词**。v3.12.0 有 29 个工具。工具与示例见 [接入指南](docs/agent-integration.md)。`initialize` 返回的版本来自运行时，Bridge 能力以实际连接结果为准。
 
 ## 2. 按需求定位代码
 
@@ -68,7 +74,9 @@ Agent → MCP / CLI → bridge-client.mjs
 | Tauri IPC | `src-tauri/src/lib.rs` 注册 `tauri::generate_handler!`，前端经 `useTasks.ts`、`useTaskMutations.ts` 或 `useSettingsActions.ts` 调用。 |
 | AI 与凭据 | `src-tauri/src/{openai,jevai,secrets,models}.rs`、`agent/ai.mjs`。检查多协议配置、密钥同步开关和脱敏。 |
 
-## 3. v3.12.0 已有能力
+## 3. 兼容 v3.12.0 的调用
+
+下面保留旧版行为，供排查版本差异。新版优先用[一致分页](docs/agent-integration.md#精简简报和一致分页)和[完整预演](docs/agent-integration.md#确认冲突与迟到的回复)。
 
 - **日常看板** · 原地录入、自然语言速记、标签、过滤、批量操作、已完成抽屉、每日聚焦、悬浮球、截止提醒与 AI 分类纠偏。超过 200 行时按象限开启虚拟列表。
 - **数据** · 支持 `daily`、`weekly`、`monthly` 和 `every:N`（1–365 天），周期任务用确定性 UID 防止重复衍生。软删除可恢复，提供本地快照、WebDAV 和桌面对等增量同步。`clear_done` 会软删除完成项，工作区已将日常入口改为归档。

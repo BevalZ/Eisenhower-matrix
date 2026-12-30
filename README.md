@@ -10,7 +10,7 @@
 [![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
-[界面预览](#界面预览) · [功能特性](#功能特性) · [Agent 一键安装](./AGENT_INSTALL.md) · [下载安装](#下载安装) · [快捷键](#快捷键) · [配置](#配置) · [从源码构建](#从源码构建)
+[界面预览](#界面预览) · [功能特性](#功能特性) · [与 Agent 协作](#与-agent-协作) · [Agent 一键安装](./AGENT_INSTALL.md) · [下载安装](#下载安装) · [快捷键](#快捷键) · [配置](#配置) · [从源码构建](#从源码构建)
 
 > *"The key is not to prioritize what's on your schedule, but to schedule your priorities."*
 > — Stephen Covey
@@ -73,6 +73,31 @@
 | 💾 **本地存储** | SQLite 本地持久化，同步只发生在你自己的 Tailscale 网络 |
 | ⚡ **轻量** | Tauri 构建，安装包 < 10 MB，启动秒开 |
 
+## 与 Agent 协作
+
+**以下改进已进入 `main`，桌面版 v3.12.0 尚未包含。** 使用新版源码时请一并更新并重启桌面应用、独立服务和外部 Agent。详见[接入指南](docs/agent-integration.md)。
+
+| 可以这样问 | 如何核对结果 |
+|---|---|
+| 今天哪些任务能推进？ | 简报分别统计需关注、现在能做的任务。查看前置、子任务、等待反馈和待验收状态，再决定先做哪一项。 |
+| 继续上次的发布准备。 | 在「任务组 → 工作交接」保存进度和待决定事项。下次打开时，对照原计划、最新任务、审核结果和后续变化。恢复只读取数据。 |
+| 这件事已经记过了吗？ | 审核窗列出同组相似待办和差异。可以保留新增、跳过，或仅更新已有任务的标题。 |
+| 上次确认的修改生效了吗？ | 按会话编号查生效、跳过和失败项。预演每页最多 40 项，核对完所有页后再确认一次。超时后先查原回执，避免重复操作。 |
+
+在「设置 → Agent → Agent 接入权限」中选择**只读**、**仅提案**或**按授权直接写入**。为兼容旧版，默认允许按授权直接写入全部组及未分组任务。若只想让 Agent 提建议并由自己确认，可选「仅提案」并勾选允许访问的组。限定组后不勾选任何组，Agent 将看不到任务。
+
+接入权限、工作交接和审核摘要只存本机，不随备份或同步迁移。接入权限适用于新版 Bridge，旧程序和直接访问数据库的本机进程不受此设置约束。审核摘要可查 30 天，不保存任务正文或附言。整库恢复后需重新核对任务。
+
+已配置 Node.js 22 的用户可以从仓库根目录只读检查当前连接。
+
+```sh
+node agent/cli.mjs access
+node agent/cli.mjs triage --brief
+node agent/cli.mjs resume
+```
+
+更多示例见[组内接续](docs/agent-integration.md#接续上一次工作)、[预演与审核](docs/agent-integration.md#确认冲突与迟到的回复)和[万条任务复测](docs/performance.md#agent-万条任务复测)。
+
 ## 四象限方法论
 
 ```
@@ -98,7 +123,7 @@
 
 ## 下载安装
 
-前往 [Releases](../../releases) 页面下载对应平台的安装包：
+在 [Releases](https://github.com/BevalZ/Eisenhower-matrix/releases) 页面下载对应平台的安装包。
 
 | 平台 | 格式 | 文件名 |
 |------|------|--------|
@@ -163,26 +188,26 @@ npm run tauri build
 
 ### 不在本地构建：用 GitHub Actions 出测试包
 
-推送到 `main` 以外的任意分支，`Test Build` 工作流会先跑类型检查和单元测试，再打出 Windows 安装版和便携版，放在该次运行页面底部的 **Artifacts** 里（保留 14 天）。需要 macOS / Linux 包时，在 Actions 页面手动运行 `Test Build` 并勾选 “Also build macOS and Linux”。正式发布仍然是推送 `v*` tag 触发 `Release`。
+推送到 `main` 或向它提交 PR 时运行 [CI](.github/workflows/ci.yml)。需要桌面测试包时，可在 Actions 页面手动运行 [Desktop Build](.github/workflows/build.yml)。推送到 `feat/**`、`ci/**` 分支也会触发该工作流，只有 Markdown 或 LICENSE 变更时跳过。检查通过后会生成 Windows、Linux 和两种 macOS 架构的测试包，在 **Artifacts** 中保留 14 天。正式发布使用单独的 [Release](.github/workflows/release.yml) 工作流。
 
 想在命令行看构建结果（本机没有 `gh` CLI 也能用）：
 
 ```bash
-python scripts/ci.py runs main android.yml     # 最近几次运行
-python scripts/ci.py watch main android.yml    # 等到结束，失败时直接打印失败步骤日志
+python3 scripts/ci.py runs main            # 最近几次运行
+python3 scripts/ci.py watch main ci.yml    # 等到结束，失败时打印失败步骤日志
 ```
 
 ### Android 端
 
 Android 包同样完全在 GitHub Actions 上构建，本地不需要 Android SDK / NDK / JDK：
 
-1. 推到 `main`、`feat/**` 分支，推送 `v*` tag，或在 Actions 页面手动运行 `Android` 工作流；
-2. 运行结束后在 **Artifacts** 下载 `android-<sha>`，里面是 APK（配置了签名密钥时同时产出 AAB）；推送 tag 时还会自动附加到对应 Release。
+1. 在 Actions 页面手动运行 [Android](.github/workflows/android.yml) 工作流。推送分支或标签不会自动构建 Android 包。`release` 输入项勾选后会强制生成调试包。
+2. 运行结束后在 **Artifacts** 下载 `android-<sha>`。仅当手动选择标签运行时，才会尝试将产物附加到对应的 Release。
 
 | 情况 | 产物 | 用途 |
 |------|------|------|
-| 未配置签名密钥 | `*-debug.apk` | 调试签名，可直接安装测试 |
-| 已配置签名密钥 | 已签名的 `*.apk` + `*.aab` | 长期分发 / 上架 Google Play |
+| 未配置签名密钥或强制调试 | `*-debug.apk` | 调试签名，可直接安装测试 |
+| 已配置签名密钥且未强制调试 | 已签名的 `*.apk` + `*.aab` | 长期分发 / 上架 Google Play |
 
 #### 正式签名（已配置）
 
