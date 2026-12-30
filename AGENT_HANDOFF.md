@@ -35,7 +35,7 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 
 ### 本轮验证记录
 
-- 编号提交 `2d090d0` 的 [CI 52560195231](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52560195231) 发现恢复时序号互换。修复提交 `cb142af` 已通过本地 Agent 46 项和内存 SQLite 模拟，Rust 测试待 GitHub CI 运行。详见 [HANDOFF.md](HANDOFF.md) 第 15 轮。
+- 编号提交 `2d090d0` 的 [CI 52560195231](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52560195231) 发现恢复时序号互换。修复提交 `cb142af` 已通过本地 Agent 46 项和内存 SQLite 模拟，并随 `4910435` 推送到 `main`。[CI 52709067983](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52709067983) 已验证前端与 Rust 检查通过。详见 [HANDOFF.md](HANDOFF.md) 第 16 轮和第 15 轮。
 - 发布提交 `0e637cd` 的 [CI 52548200547](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52548200547) 通过前端 111 项、Agent 44 项、凭据扫描器 9 项和 Rust 87 项测试。另有 1 项手动性能基准按设计跳过。
 - CLI `preview --db :memory:` 已确认新建任务和前置关系会返回 `affected_count=2`，第二项为 `blocked`。
 - 类型检查、凭据扫描、生产构建、首屏预算及 `cargo check` 均已在 GitHub Actions 通过。

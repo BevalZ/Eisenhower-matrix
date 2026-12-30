@@ -11,7 +11,7 @@
 
 ## 0. 当前状态
 
-**开发进度**　`2d090d0` 为看板和 Agent 增加子任务层级编号，例如 `14.1`、`14.10` 和 `14.1.1`。[CI 52560195231](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52560195231) 的前端检查通过，Rust 测试发现备份恢复时同级序号互换。后续提交 `cb142af` 已修正恢复和同步路径，待 GitHub CI 验证。上述改动尚未发布。
+**开发进度**　`2d090d0` 为看板和 Agent 增加子任务层级编号，例如 `14.1`、`14.10` 和 `14.1.1`。[CI 52560195231](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52560195231) 的前端检查通过，Rust 测试发现备份恢复时同级序号互换。后续提交 `cb142af` 已修正恢复和同步路径，并随交接提交 `4910435` 推送到 `main`。[CI 52709067983](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52709067983) 的前端和 Rust 检查均已通过。上述改动尚未发布新版本。
 
 **[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0) 已正式发布**。远端附注标签指向 `0e637cd`。本次新增任务备注、六种执行状态、任务组、归档和历史拆分与复用。Agent 批量审核支持预演、冲突检查和幂等重试。
 
@@ -177,7 +177,7 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 
 ## 7. 待办与已知问题
 
-**下一轮先核对编号修复的 GitHub CI，再验证工作区的真机交互和多设备同步。** [工作区使用说明](docs/task-workspace.md) 和 [验收建议](AGENT_HANDOFF.md#下一步开发建议) 覆盖备注、执行状态、任务组及历史复用。
+**编号修复已由 GitHub CI 验证。** 下一步是验证工作区的真机交互和多设备同步。[工作区使用说明](docs/task-workspace.md) 和 [验收建议](AGENT_HANDOFF.md#下一步开发建议) 覆盖备注、执行状态、任务组及历史复用。
 
 | 领域 | 当前边界及后续验证 |
 |---|---|
@@ -193,12 +193,18 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 
 ## 8. 变更日志（新的一轮追加在最上面）
 
+### 第 16 轮 · 2026-12-30 · 推送编号修复并完成 CI 验证
+
+- 将修复提交 `cb142af` 和交接提交 `4910435` 推送到远端 `main`。未创建标签，未触发发布。
+- [CI 52709067983](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52709067983) 的 `frontend-check` 和 `rust-check` 均成功。前端凭据扫描、类型检查、测试、Agent 测试、生产构建和包体积检查通过，Rust `cargo check` 与 `cargo test` 通过。
+- 运行日志有 GitHub Actions 对 `actions/checkout@v4` 和 `actions/setup-node@v4` 使用 Node 20 的弃用提示。动作实际由 Node 24 执行，提示不影响本轮结论。真机交互和双设备同步仍未验证。
+
 ### 第 15 轮 · 2026-12-29 · 子任务层级编号与备份恢复
 
 - `2d090d0` 增加持久的同级序号、按完整编号查找和子树换父任务预演。看板、CLI、MCP 和小窗使用 `display_id` 展示编号，现有整数写入接口和同步 UID 保持兼容。
 - [CI 52560195231](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52560195231) 通过前端 113 项、Agent 46 项、凭据扫描器 9 项及生产构建。Rust 87 项通过、1 项忽略、1 项失败，原因为备份恢复后 `1.1` 与 `1.2` 互换。
 - `cb142af` 在备份、WebDAV 和对等同步中携带可选的 `child_slot`。本地备份另存仍在导出范围内的历史父子编号，旧备份按原 ID 补号。新增 5 项 Rust 回归测试，覆盖乱序恢复、号段空缺、历史号、旧备份、并发占号、回收站和事务回滚。
-- 本地 Agent 46 项、凭据扫描及差异检查通过。用内存 SQLite 和项目 SQL 模拟 200 次乱序恢复、30 轮双库合并，每库最终 876 项，原编号稳定且同库内唯一。修复后的 Rust 编译与测试待 GitHub CI 验证。未发布，未做双设备实测。
+- 本地 Agent 46 项、凭据扫描及差异检查通过。用内存 SQLite 和项目 SQL 模拟 200 次乱序恢复、30 轮双库合并，每库最终 876 项，原编号稳定且同库内唯一。修复后的 Rust 编译与测试已由 [CI 52709067983](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52709067983) 验证通过。未发布新版本，未做双设备实测。
 
 ### 第 14 轮 · 2026-12-29 · v3.12.0 桌面发布与校验
 
