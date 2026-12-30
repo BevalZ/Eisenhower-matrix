@@ -15,6 +15,9 @@ mod desktop {
     const BUNDLE_MARKER: &str = ".bundle-version";
 
     const BUNDLED_FILES: &[(&str, &str)] = &[
+        ("access.mjs", include_str!("../../agent/access.mjs")),
+        ("access-ops.sql", include_str!("../../agent/access-ops.sql")),
+        ("access-scope.sql", include_str!("../../agent/access-scope.sql")),
         ("paths.mjs", include_str!("../../agent/paths.mjs")),
         ("handoff-reviews.sql", include_str!("../../agent/handoff-reviews.sql")),
         ("handoffs.mjs", include_str!("../../agent/handoffs.mjs")),

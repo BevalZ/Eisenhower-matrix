@@ -230,3 +230,18 @@ CREATE TRIGGER IF NOT EXISTS agent_handoffs_reset AFTER UPDATE OF epoch ON agent
 WHEN NEW.epoch<>OLD.epoch BEGIN
   DELETE FROM agent_handoffs;
 END;
+
+-- Local Bridge policy. Never export, sync or update this through an Agent API.
+-- NULL permits every group (and ungrouped tasks). [] deliberately permits none.
+CREATE TABLE IF NOT EXISTS agent_access (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  mode TEXT NOT NULL CHECK(mode IN ('read_only','propose','direct')),
+  group_ids TEXT CHECK(group_ids IS NULL OR json_type(group_ids)='array'),
+  version TEXT NOT NULL
+);
+INSERT OR IGNORE INTO agent_access VALUES(1,'direct',NULL,'initial');
+CREATE TRIGGER IF NOT EXISTS agent_access_changed AFTER UPDATE ON agent_access BEGIN
+  INSERT INTO agent_changes(kind,uid) VALUES('reset','');
+END;
+-- A restricted read temporarily shadows this empty view inside its snapshot.
+CREATE VIEW IF NOT EXISTS agent_hidden_blockers AS SELECT 0 AS id WHERE 0;

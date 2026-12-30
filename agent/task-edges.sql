@@ -12,8 +12,9 @@ SELECT s.id AS source_id, t.id AS target_id, s.done = 0 AND t.done = 0 AND s.sta
        CASE WHEN e.key = 'parent_uid' THEN (
          SELECT slot FROM task_child_slots WHERE parent_uid = t.uid AND child_uid = s.uid
        ) END AS child_slot
-FROM tasks s INDEXED BY idx_tasks_links
+FROM tasks s
 CROSS JOIN json_each(s.links) e
 CROSS JOIN json_each(CASE WHEN e.type = 'array' THEN e.value ELSE json_array(e.value) END) j
 CROSS JOIN tasks t
 WHERE s.links IS NOT NULL AND j.type = 'text' AND t.uid = j.value
+UNION ALL SELECT id,0,1,'external',0,0,NULL FROM agent_hidden_blockers

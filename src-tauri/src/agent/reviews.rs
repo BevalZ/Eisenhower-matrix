@@ -1,6 +1,6 @@
 //! Locally recoverable review outcomes. No titles, descriptions, raw errors,
 //! conversation text or review notes in the persisted summary.
-use super::{proposal_ops, AgentControl, AgentPopupSubmission, AgentPopupSubmitInput, Db};
+use super::{proposal_ops, reads, AgentControl, AgentPopupSubmission, AgentPopupSubmitInput, Db};
 use crate::batch_guard;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -72,26 +72,44 @@ fn stored(conn: &Connection, id: &str) -> Result<Stored, String> {
 }
 
 pub(super) fn status(agent: &AgentControl, db: &Db, id: &str) -> Result<Value, String> {
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
-    let local = agent.get_submission(id);
-    match stored(&conn, id)? {
-        Stored::Saved(_, s) => {
-            if let Some(full) =
-                local.filter(|r| r.submitted_at == s.submitted_at && r.action == s.action)
+    reads::snapshot(db, |conn| {
+        let access = super::access::Policy::load(conn)?;
+        access.session(id)?;
+        access.scope(conn)?;
+        let deliver = |s: AgentPopupSubmission, recovered: bool| -> Result<Value, String> {
+            let s = access.filter_reply(conn, s)?;
+            let mut reply = json!({"session_id":id,"status":s.action,"result":s});
+            if recovered {
+                reply["recovered"] = json!(true);
+            }
+            Ok(reply)
+        };
+        let local = agent.get_submission(id);
+        match stored(&conn, id)? {
+            Stored::Saved(_, s) => {
+                if let Some(full) =
+                    local.filter(|r| r.submitted_at == s.submitted_at && r.action == s.action)
+                {
+                    return deliver(full, false);
+                }
+                deliver(s, true)
+            }
+            Stored::Expired => {
+                Ok(json!({"session_id":id,"status":"expired","code":"REVIEW_EXPIRED"}))
+            }
+            Stored::Missing
+                if valid_epoch(&conn, id)? && agent.current_popup().session_id == id =>
             {
-                return Ok(json!({"session_id":id,"status":full.action,"result":full}));
+                if let Some(msg) = local.filter(|m| m.action == "message") {
+                    return deliver(msg, false);
+                }
+                Ok(json!({"session_id":id,"status":"pending"}))
             }
-            Ok(json!({"session_id":id,"status":s.action,"recovered":true,"result":s}))
-        }
-        Stored::Expired => Ok(json!({"session_id":id,"status":"expired","code":"REVIEW_EXPIRED"})),
-        Stored::Missing if valid_epoch(&conn, id)? && agent.current_popup().session_id == id => {
-            if let Some(msg) = local.filter(|m| m.action == "message") {
-                return Ok(json!({"session_id":id,"status":"message","result":msg}));
+            Stored::Missing => {
+                Ok(json!({"session_id":id,"status":"unknown","code":"REVIEW_UNKNOWN"}))
             }
-            Ok(json!({"session_id":id,"status":"pending"}))
         }
-        Stored::Missing => Ok(json!({"session_id":id,"status":"unknown","code":"REVIEW_UNKNOWN"})),
-    }
+    })
 }
 
 pub(super) fn commit(
@@ -124,6 +142,21 @@ pub(super) fn commit(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    let access = super::access::Policy::load(&tx)?;
+    if access.limited() {
+        access.session(id)?;
+        let current = agent.current_popup();
+        if current.session_id != id {
+            return Err(super::access::DENIED.into());
+        }
+        access.ids(&tx, &input.selected_task_ids)?;
+        if !ops.is_empty() {
+            if input.preconditions.is_none() || current.proposals.is_empty() {
+                return Err(super::access::DENIED.into());
+            }
+            access.ops(&tx, &ops, true)?;
+        }
+    }
     if !valid_epoch(&tx, id)? {
         return Err("REVIEW_UNKNOWN 数据库已恢复，请重新核对任务".into());
     }
@@ -172,6 +205,7 @@ pub(super) fn commit(
             input.idempotency_key.as_deref(),
         ) {
             Ok(result) => {
+                access.result(&tx, &result)?;
                 let mut created = result.created_ids.iter().copied();
                 let mut seen = HashSet::new();
                 let ids: Vec<_> = group

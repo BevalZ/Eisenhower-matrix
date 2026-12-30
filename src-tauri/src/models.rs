@@ -42,6 +42,8 @@ pub struct TaskPlan {
     pub child_ids: Vec<i64>,
     pub dependent_ids: Vec<i64>,
     pub blocked_by_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked_outside_scope: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub canceled_dependency_ids: Vec<i64>,
 }
@@ -835,6 +837,8 @@ fn default_proposal_action() -> String {
 /// Payload pushed into the `agent-popup` mini window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentPopupPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<serde_json::Value>,
     #[serde(default)]
     pub session_id: String,
     /// "board" | "focus" | "review" | "pick"
@@ -870,6 +874,7 @@ fn default_popup_mode() -> String {
 impl Default for AgentPopupPayload {
     fn default() -> Self {
         Self {
+            access: None,
             session_id: String::new(),
             mode: default_popup_mode(),
             title: "四象限 · Agent 迷你窗".into(),
@@ -1112,7 +1117,7 @@ impl Task {
     pub fn actionable(&self) -> bool {
         matches!(self.status.as_str(), "pending" | "in_progress")
             && self.archived_at.is_none() && self.group_archived_at.is_none()
-            && self.plan.as_ref().is_none_or(|p| p.blocked_by_ids.is_empty())
+            && self.plan.as_ref().is_none_or(|p| p.blocked_by_ids.is_empty() && !p.blocked_outside_scope)
     }
 }
 

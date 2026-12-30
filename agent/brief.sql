@@ -12,12 +12,12 @@ waits(task, prerequisite, canceled) AS MATERIALIZED (
   FROM edges WHERE pending AND NOT hidden AND kind<>'related'
 ),
 blocks AS (
-  SELECT CAST(task AS INTEGER) AS task, count(DISTINCT prerequisite) AS n, max(canceled) AS canceled
+  SELECT CAST(task AS INTEGER) AS task, count(DISTINCT prerequisite) AS n, max(canceled) AS canceled,max(prerequisite=0) AS external
   FROM waits GROUP BY task
 ),
 board AS MATERIALIZED (
   SELECT t.id,t.quadrant AS q,t.priority,t.due_at AS due,t.status,
-    coalesce(b.n,0) AS blocked,coalesce(b.canceled,0) AS canceled,
+    coalesce(b.n,0) AS blocked,coalesce(b.external,0) AS external,coalesce(b.canceled,0) AS canceled,
     t.status IN ('pending','in_progress') AS active,
     t.due_at IS NOT NULL AND t.due_at<now_ms AS overdue,
     t.due_at>=now_ms AND t.due_at<midnight AS today,
@@ -70,9 +70,10 @@ details AS (
     'reason',CASE WHEN x.status='waiting' THEN 'waiting' WHEN x.status='in_review' THEN 'in_review'
        WHEN x.canceled THEN 'canceled_dependency' WHEN x.blocked>0 THEN 'blocked'
        WHEN x.overdue THEN 'overdue' WHEN x.today THEN 'due_today' WHEN x.promote THEN 'promote' ELSE 'quadrant' END,
+    'blocked_outside_scope',json(CASE WHEN x.external THEN 'true' ELSE 'false' END),
     'blocked_count',x.blocked,'canceled_dependency',json(CASE WHEN x.canceled THEN 'true' ELSE 'false' END),
     'blocked_by_ids',json((SELECT json_group_array(prerequisite) FROM
-        (SELECT DISTINCT prerequisite FROM waits WHERE task=x.id ORDER BY prerequisite LIMIT 3))),
+        (SELECT DISTINCT prerequisite FROM waits WHERE task=x.id AND prerequisite<>0 ORDER BY prerequisite LIMIT 3))),
     'unlock_count',(SELECT count(DISTINCT w.task) FROM waits w JOIN board y ON y.id=w.task
         WHERE w.prerequisite=x.id AND y.active AND y.blocked=1 AND x.active AND x.blocked=0),
     'unlocks',json((SELECT json_group_array(task) FROM

@@ -4,7 +4,7 @@ export const statuses = ["pending", "in_progress", "waiting", "in_review", "done
 
 export function isActionable(task) {
   return ["pending", "in_progress"].includes(task.status) && task.archived_at == null &&
-    task.group_archived_at == null && !task.plan?.blocked_by_ids.length;
+    task.group_archived_at == null && !task.plan?.blocked_by_ids.length && !task.plan?.blocked_outside_scope;
 }
 
 export function nextStatus(current, status, done) {

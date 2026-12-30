@@ -18,3 +18,4 @@ SELECT s.id AS source_id,t.id AS target_id,
        t.status='canceled' AS canceled,
        CASE WHEN l.kind='parent_uid' THEN (SELECT slot FROM task_child_slots WHERE parent_uid=t.uid AND child_uid=s.uid) END AS child_slot
 FROM links l CROSS JOIN tasks s CROSS JOIN tasks t WHERE s.uid=l.source AND t.uid=l.target
+UNION ALL SELECT id,0,1,'external',0,0,NULL FROM agent_hidden_blockers

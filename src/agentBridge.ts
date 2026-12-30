@@ -127,6 +127,7 @@ export function normalizePopupPayload(raw?: Partial<AgentPopupPayload> | null): 
   }
   const mode = raw?.mode ?? (proposals.length > 0 ? "review" : "board");
   return {
+    access: raw?.access,
     session_id: raw?.session_id ?? "",
     mode,
     title: raw?.title?.trim() || (mode === "review" ? "确认 Agent 提议" : "四象限 · Agent 迷你窗"),
@@ -361,7 +362,7 @@ export function createTauriTransport(): AgentPopupTransport {
   return {
     isTauri: true,
     async getTasks(ids) {
-      return await invoke<Task[]>("get_tasks", { ids });
+      return await invoke<Task[]>("get_agent_popup_tasks", { ids });
     },
     async getPopupState() {
       const raw = await invoke<Partial<AgentPopupPayload>>("get_agent_popup_state");

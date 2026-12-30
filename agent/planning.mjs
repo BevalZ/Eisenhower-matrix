@@ -114,6 +114,10 @@ export function buildPlans(db, validate = false, refs, parents, ids) {
     const { source_id: from, target_id: to } = edge;
     if (from === to) throw new Error("任务不能关联自己");
     const source = node(from);
+    if (edge.kind === "external") {
+      source.blocked_outside_scope = true;
+      continue;
+    }
     const target = node(to);
     if (edge.kind === "parent") {
       source.parent_id = to;

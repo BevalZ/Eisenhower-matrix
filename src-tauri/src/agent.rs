@@ -20,6 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{oneshot, watch};
 
+pub(crate) mod access;
 mod changes;
 pub(crate) mod handoffs;
 mod history;
@@ -612,7 +613,7 @@ fn proposal_ops(proposals: &[AgentProposal]) -> Vec<AgentBatchOp> {
 }
 
 pub fn preview_proposals(db: &Db, proposals: &[AgentProposal], cursor: Option<&str>) -> Result<crate::planning::Preview, String> {
-    db.preview_page(&proposal_ops(proposals), cursor)
+    db.preview_agent_page(&proposal_ops(proposals), cursor)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -856,8 +857,12 @@ async fn dispatch_bridge(
 ) -> Result<Value, (&'static str, String)> {
     let method = req.method.as_str();
     let path = req.path.as_str();
+    let gate = access::GATE.read().await;
+    let policy = access::Policy::current(db).map_err(err_400)?;
+    policy.route(method,path,&req.query).map_err(|e|("403 Forbidden",e))?;
 
     match (method, path) {
+        ("GET", "/v1/access") => policy.describe(db,false).map_err(err_400),
         ("GET", "/v1/health") => {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let popup_visible = APP
@@ -883,12 +888,13 @@ async fn dispatch_bridge(
                 "handoffs": true,
                 "duplicate_titles": true,
                 "durable_reviews": true,
+                "access_policy": true,
                 "popup_visible": popup_visible,
             }))
         }
 
         ("GET", "/v1/context" | "/v1/triage") if req.query.get("view").is_some_and(|s|s=="brief") => {
-            reads::snapshot(db,|conn|reads::brief(conn,&req.query)).map_err(err_400)
+            access::read(db,|conn|reads::brief(conn,&req.query)).map_err(err_400)
         }
         ("GET", "/v1/context") => {
             let include_done = parse_bool_query(&req.query, "include_done").unwrap_or(false);
@@ -905,17 +911,17 @@ async fn dispatch_bridge(
         }
 
         ("GET", "/v1/duplicates/titles") => {
-            reads::snapshot(db, |conn| reads::duplicate_titles(conn, &req.query)).map_err(err_400)
+            access::read(db, |conn| reads::duplicate_titles(conn, &req.query)).map_err(err_400)
         }
         ("GET", "/v1/handoff") => {
-            handoffs::resume(db, req.query.get("group_id").map(String::as_str)).map_err(err_400)
+            access::read(db, |c| handoffs::resume_in(c, req.query.get("group_id").map(String::as_str))).map_err(err_400)
         }
         ("POST", "/v1/handoff") => {
             let input = serde_json::from_slice(&req.body).map_err(err_400)?;
-            handoffs::save(db, input).map_err(err_400)
+            handoffs::save_inner(db, input, true).map_err(err_400)
         }
         ("GET", "/v1/changes") => {
-            reads::snapshot(db, |conn| changes::read(conn, &req.query)).map_err(err_400)
+            access::read(db, |conn| changes::read(conn, &req.query)).map_err(err_400)
         }
         ("GET", "/v1/stats") => {
             let stats = db.get_stats().map_err(err_500)?;
@@ -1009,7 +1015,7 @@ async fn dispatch_bridge(
 
         ("POST", "/v1/history/find" | "/v1/history/scope") => {
             let input: history::Input = serde_json::from_slice(&req.body).map_err(err_400)?;
-            reads::snapshot(db, |conn| if path.ends_with("/find") {
+            access::read(db, |conn| if path.ends_with("/find") {
                 history::find(conn, &input)
             } else {
                 history::scope(conn, &input)
@@ -1017,7 +1023,7 @@ async fn dispatch_bridge(
         }
 
         ("GET", "/v1/history/notes" | "/v1/groups" | "/v1/tasks") => {
-            reads::snapshot(db,|conn|reads::collection(conn,path,&req.query)).map_err(err_400)
+            access::read(db,|conn|reads::collection(conn,path,&req.query)).map_err(err_400)
         }
 
         ("POST", "/v1/tasks") => {
@@ -1064,13 +1070,13 @@ async fn dispatch_bridge(
 
         ("POST", "/v1/tasks/preview") => {
             let body: BatchOpsApiInput = serde_json::from_slice(&req.body).map_err(err_400)?;
-            serde_json::to_value(db.preview_page(&body.ops, body.cursor.as_deref()).map_err(err_400)?).map_err(err_500)
+            serde_json::to_value(db.preview_agent_page(&body.ops, body.cursor.as_deref()).map_err(err_400)?).map_err(err_500)
         }
 
         ("POST", "/v1/tasks/batch") => {
             let body: BatchOpsApiInput =
                 serde_json::from_slice(&req.body).map_err(|e| err_400(format!("JSON 解析失败: {e}")))?;
-            let res = db.commit_batch(&body.ops, body.preconditions.as_ref(), body.idempotency_key.as_deref()).map_err(err_400)?;
+            let res = access::commit(db, &body).map_err(err_400)?;
             notify_tasks_changed();
             serde_json::to_value(res).map_err(err_500)
         }
@@ -1085,7 +1091,9 @@ async fn dispatch_bridge(
         }
 
         ("GET", "/v1/popup/state") => {
-            let payload = agent.current_popup();
+            let mut payload = agent.current_popup();
+            if !payload.session_id.is_empty() {policy.session(&payload.session_id).map_err(err_400)?;}
+            payload.access=Some(policy.describe(db,false).map_err(err_400)?);
             serde_json::to_value(payload).map_err(err_500)
         }
 
@@ -1103,8 +1111,19 @@ async fn dispatch_bridge(
                     .map_err(|e| err_400(format!("JSON 解析失败: {e}")))?
             };
 
+            let session_id = if policy.limited() {
+                let conn = db.conn.lock().map_err(err_500)?;
+                if !input.proposals.is_empty() {
+                    policy.ops(&conn,&proposal_ops(&input.proposals),true).map_err(err_400)?;
+                }
+                let mut ids=input.task_ids.clone();
+                for key in input.task_notes.keys() {ids.push(key.parse::<i64>().map_err(err_400)?);}
+                policy.ids(&conn,&ids).map_err(err_400)?;
+                format!("{}{}",policy.prefix,uuid::Uuid::new_v4())
+            } else {reviews::open(db, &input.session_id).map_err(err_400)?};
             let payload = agent.set_popup_payload(AgentPopupPayload {
-                session_id: reviews::open(db, &input.session_id).map_err(err_400)?,
+                access: Some(policy.describe(db,false).map_err(err_400)?),
+                session_id,
                 mode: input.mode,
                 title: input.title,
                 message: input.message,
@@ -1133,28 +1152,15 @@ async fn dispatch_bridge(
                 .timeout_ms
                 .unwrap_or(DEFAULT_WAIT_MS)
                 .clamp(1_000, MAX_WAIT_MS);
-            match agent.subscribe_session(&payload.session_id) {
-                Ok(submission) => Ok(json!({
-                    "session_id": payload.session_id,
-                    "status": submission.action,
-                    "result": submission,
-                })),
-                Err(rx) => match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-                    Ok(Ok(submission)) => Ok(json!({
-                        "session_id": payload.session_id,
-                        "status": submission.action,
-                        "result": submission,
-                    })),
-                    _ => {
-                        agent.prune_closed_waiters(&payload.session_id);
-                        Ok(json!({
-                            "session_id": payload.session_id,
-                            "status": "timeout",
-                            "message": "等待用户交互超时，小窗口仍保持打开；可稍后调用 GET /v1/popup/session/{id} 查询结果",
-                        }))
-                    }
-                },
+            drop(gate);
+            if let Err(rx)=agent.subscribe_session(&payload.session_id) {
+                if !matches!(tokio::time::timeout(Duration::from_millis(timeout_ms),rx).await,Ok(Ok(_))) {
+                    agent.prune_closed_waiters(&payload.session_id);
+                    return Ok(json!({"session_id":payload.session_id,"status":"timeout",
+                        "message":"等待用户交互超时，可稍后查询原会话结果"}));
+                }
             }
+            reviews::status(agent,db,&payload.session_id).map_err(err_400)
         }
 
         ("POST", "/v1/popup/submit") => {
@@ -1184,7 +1190,10 @@ async fn dispatch_bridge(
             }))
         }
 
-        _ => dispatch_dynamic_route(db, agent, method, path, req).await,
+        _ => {
+            if path.starts_with("/v1/popup/session/") {drop(gate);}
+            dispatch_dynamic_route(db, agent, method, path, req).await
+        }
     }
 }
 
@@ -1212,7 +1221,7 @@ async fn dispatch_dynamic_route(
 
     if let Some(rest) = path.strip_prefix("/v1/tasks/") {
         if method=="GET" && rest.ends_with("/notes") && rest.matches('/').count()==1 {
-            return reads::snapshot(db,|conn|reads::collection(conn,path,&req.query)).map_err(err_400);
+            return access::read(db,|conn|reads::collection(conn,path,&req.query)).map_err(err_400);
         }
         if let Some(id_str) = rest.strip_suffix("/events") {
             if method == "GET" {
@@ -1222,7 +1231,7 @@ async fn dispatch_dynamic_route(
                     .get("limit")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(50);
-                let events = db.get_task_events(id, limit).map_err(err_500)?;
+                let events = access::read(db, |c| Db::task_events_in(c,id,limit)).map_err(err_500)?;
                 return Ok(json!({ "task_id": id, "count": events.len(), "events": events }));
             }
         }
@@ -1238,9 +1247,8 @@ async fn dispatch_dynamic_route(
         if let Ok(id) = rest.parse::<i64>() {
             match method {
                 "GET" => {
-                    let task = db
-                        .get_task(id)
-                        .map_err(err_500)?
+                    let task = access::read(db, |c| Db::tasks_by_ids_in(c,&[id]))
+                        .map_err(err_500)?.pop()
                         .ok_or_else(|| ("404 Not Found", "任务不存在".into()))?;
                     return Ok(json!({ "task": task }));
                 }
@@ -1507,6 +1515,7 @@ fn parse_bool_query(query: &HashMap<String, String>, key: &str) -> Option<bool> 
 }
 
 fn err_400(e: impl ToString) -> (&'static str, String) {
+    if e.to_string().starts_with("ACCESS_DENIED") {return ("403 Forbidden",e.to_string());}
     ("400 Bad Request", e.to_string())
 }
 

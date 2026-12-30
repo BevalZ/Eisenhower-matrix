@@ -1,3 +1,4 @@
+import { policy, checkGroup, deny } from "./access.mjs";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { brief, compactTask, revision } from "./reads.mjs";
@@ -18,12 +19,17 @@ function tracked(db, group, uids) {
     ON t.uid=j.value AND t.group_uid=? AND t.deleted_at IS NULL ORDER BY j.key`).all(JSON.stringify(uids),group);
 }
 
-export function saveHandoff(db,input) {
+export function saveHandoff(db,input,bridge = false) {
   const { group_id: group, change_cursor: baseline, expected_version: expected } = input;
   if (typeof group !== "string" || !group.trim()) throw new Error("请指定任务组");
   if (input.clear != null && typeof input.clear !== "boolean") throw new Error("clear 必须为布尔值");
   db.conn.exec("BEGIN IMMEDIATE");
   try {
+    if (bridge) {
+      const access = policy(db);
+      if (access.mode !== "direct") deny();
+      checkGroup(access,group);
+    }
     if (!db.stmt("SELECT 1 FROM task_groups WHERE uid=?").get(group)) throw new Error("任务组不存在");
     const { epoch, rev } = revision(db);
     if (baseline !== epoch + "." + rev) throw new Error("STALE_HANDOFF 看板已变化，请重新读取并核对交接");

@@ -125,6 +125,7 @@ function printHelp() {
   triage                      输出「今日聚焦」摘要（逾期、今日截止、建议升级象限与 Q1 Top 5）
   digest                      输出省 Token 的浓缩日报/周报摘要（--period daily|weekly --days N）
   list                        查询任务（默认仅未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --has-due true|false --recurring true|false --tag <标签> --due-within-hours N --due-after/--due-before/--created-after/--created-before/--completed-after/--completed-before <ISO|ms> --deleted --include-deleted --blocked true|false --parent ID --sort priority|due_asc|created_desc|created_asc|completed_desc --q 关键词 --ids ID,ID --limit N）
+  access                      查看接入权限和允许的任务组
   blockers <id>               只读解释阻塞链，--depth 1–10
   duplicates <标题>           查同组相似待办（--group UID，不传只查未分组）
   resume [--group UID]        只读接续本机最近交接或指定组，核对审核、任务、变化与简报
@@ -333,6 +334,9 @@ async function main() {
         result = await executeTool(client, "eisenhower_get_popup_session", {
           session_id: positionals[1], wait: flags.wait === true, timeout_ms: flags["timeout-ms"],
         });
+        break;
+      case "access":
+        result = await executeTool(client, "eisenhower_get_access");
         break;
       case "blockers":
         result = await executeTool(client, "eisenhower_explain_blockers", {

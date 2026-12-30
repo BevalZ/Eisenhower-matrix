@@ -3733,3 +3733,163 @@ test("duplicates use only active same-group titles across pages and never merge"
     assert.equal(first.change_cursor,last.change_cursor);
   } finally{await c.close();}
 });
+
+const accessFixture = JSON.parse(fs.readFileSync(new URL("./fixtures/access.json",import.meta.url)));
+function setTestAccess(db, mode, groups = null) {
+  db.stmt("UPDATE agent_access SET mode=?,group_ids=?,version=lower(hex(randomblob(16)))")
+    .run(mode,groups === null ? null : JSON.stringify(groups));
+}
+async function setupAccess(dbPath = ":memory:") {
+  const client = new EisenhowerBridgeClient({dbPath, preferStandalone:true});
+  await client.ensureConnected();
+  const db = client.standalone.db;
+  const [group, outside] = ["setup","outside"].map(phase => db.executeBatchOps(accessFixture[phase]).created_group_ids[0]);
+  const tool = (name,args = {}) => executeTool(client,"eisenhower_"+name,args);
+  const post = (route,body = {}) => client.call("/v1/"+route,{method:"POST",body});
+  return {client,db,group,outside,tool,post};
+}
+
+test("one local access policy scopes reads, history, dependencies and deltas across independent services", async () => {
+  const {dir,dbPath} = tempDbPath();
+  const {client,db,group,outside,tool,post} = await setupAccess(dbPath);
+  const owner = new AgentTaskDb(dbPath);
+  try {
+    assert.equal((await tool("get_access")).mode,"direct");
+    const initial = await tool("list_tasks",{consistent:true,compact:true,limit:1});
+    const secret = db.stmt("SELECT uid FROM tasks WHERE id=7").get().uid;
+    setTestAccess(owner,"read_only",[group]);
+    await assert.rejects(tool("list_tasks",{consistent:true,compact:true,limit:1,cursor:initial.next_cursor}),/STALE_CURSOR/);
+    const access = await tool("get_access");
+    assert.deepEqual(access.groups,[{uid:group,name:"可见组"}]);
+    assert.equal(access.mode,"read_only");
+    const safe = data => {
+      assert.doesNotMatch(JSON.stringify(data),/外部|不可见组|不在组内/);
+      assert.ok(!JSON.stringify(data).includes(secret));
+      assert.ok(!JSON.stringify(data).includes(outside));
+      return data;
+    };
+    const list = safe(await tool("list_tasks",{include_done:true}));
+    assert.deepEqual(list.tasks.map(t=>t.id).sort(),[1,2,3,4,6]);
+    assert.equal(safe(await tool("list_tasks",{uids:[secret]})).count,0);
+    assert.equal(safe(await tool("list_groups")).count,1);
+    assert.equal(safe(await tool("list_task_notes",{id:8})).count,0);
+    assert.equal(safe(await client.call("/v1/history/notes")).count,1);
+    assert.equal(safe(await client.call("/v1/tasks/7/events")).count,0);
+    await assert.rejects(client.call("/v1/tasks/7"),/不存在/);
+    const history = safe(await tool("find_similar_completed",{q:"资料"}));
+    assert.deepEqual(history.matches.map(t=>t.id),[3]);
+    assert.equal(safe(await post("history/scope",{mode:"reuse",source_id:8})).tasks.length,0);
+    const card = safe(await client.call("/v1/tasks/2")).task;
+    assert.deepEqual(card.plan.depends_on_ids,[]);
+    assert.deepEqual(card.plan.related_ids,[]);
+    assert.equal(card.plan.blocked_outside_scope,true);
+    assert.deepEqual((await tool("list_tasks",{blocked:true})).tasks.map(t=>t.id).sort(),[2,4]);
+    assert.deepEqual((await tool("list_tasks",{actionable:true})).tasks.map(t=>t.id).sort(),[1,6]);
+    const blockers = safe(await tool("explain_blockers",{id:2}));
+    assert.equal(blockers.nodes[0].actionable,false);
+    assert.equal(blockers.truncated,true);
+    assert.equal(safe(await tool("find_duplicates",{title:"外部资料",group_id:outside})).count,0);
+    const context = safe(await tool("get_context",{view:"brief"}));
+    assert.equal(context.pending_count,4);
+    assert.equal(context.ready_count,2);
+    assert.equal(context.tasks.find(t=>t.id===2).blocked_outside_scope,true);
+    assert.equal(safe(await tool("resume_handoff",{group_id:group})).found,false);
+    await assert.rejects(tool("resume_handoff",{group_id:outside}),/不存在/);
+    for(const route of ["events","digest","context","analytics","learning","stats","changes?since=x","changes?since=x&group_id="+outside]) {
+      await assert.rejects(client.call("/v1/"+route),/ACCESS_DENIED/);
+    }
+    owner.executeBatchOps([{action:"complete",id:7}]);
+    const delta = safe(await tool("get_changes",{since:context.change_cursor,group_id:group}));
+    assert.deepEqual(delta.changes.map(t=>t.task.id).sort(),[2,4]);
+    assert.ok(delta.changes.every(t=>!t.task.plan?.blocked_outside_scope));
+    assert.equal((await tool("get_context",{view:"brief"})).ready_count,3);
+    assert.equal(db.getTasks().length,8);
+    await client.close();
+    assert.deepEqual((await tool("get_access")).group_ids,[group]);
+    setTestAccess(owner,"read_only",[]);
+    assert.equal((await tool("list_tasks")).count,0);
+    assert.equal((await tool("get_context",{view:"brief"})).pending_count,0);
+    setTestAccess(owner,"direct");
+    assert.equal((await tool("list_tasks",{include_done:true})).count,8);
+  } finally {owner.close();await client.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test("read-only denies mutations, and propose requires current UI approval with fresh preconditions", async () => {
+  const {client,db,group,post} = await setupAccess();
+  try {
+    const proposals = [{action:"update",task_id:1,title:"核对交付"}];
+    const open = () => post("popup",{no_browser:true,proposals});
+    const preview = () => post("popup/preview",{accepted_proposals:proposals});
+    const submit = async (token,body) => {
+      const res = await fetch(client.standalone.url+"/v1/popup/submit",{
+        method:"POST",body:JSON.stringify(body),headers:{Authorization:"Bearer "+token}
+      });
+      if(!res.ok) throw new Error((await res.json()).error);
+      return res.json();
+    };
+    const before = db.getTask(1);
+    setTestAccess(db,"read_only");
+    for(const [route,method] of [["tasks","POST"],["tasks/1","PUT"],["tasks/1","PATCH"],["tasks/1","DELETE"],
+      ["tasks/1/toggle","POST"],["tasks/restore","POST"],["tasks/reorder","POST"],["handoff","POST"],
+      ["ai/config","PUT"],["tasks/batch","POST"],["popup/submit","POST"],["access","POST"]]) {
+      await assert.rejects(client.call("/v1/"+route,{method,body:{title:"禁止写入"}}),/ACCESS_DENIED/);
+    }
+    await assert.rejects(open(),/ACCESS_DENIED/);
+    await assert.rejects(preview(),/ACCESS_DENIED/);
+    const pick = await post("popup",{no_browser:true,mode:"pick",task_ids:[1]});
+    const response = await submit(client.standalone.approvalToken,{session_id:pick.session_id,action:"submitted",selected_task_ids:[1]});
+    assert.equal(response.selected_tasks.length,1);
+    assert.deepEqual(db.getTask(1),before);
+    setTestAccess(db,"propose",[group]);
+    const first = await open();
+    const expiredToken = client.standalone.approvalToken;
+    assert.ok(!JSON.stringify(first).includes(expiredToken));
+    const {session_id} = await open();
+    const token = client.standalone.approvalToken;
+    const body = {session_id,action:"submitted",accepted_proposals:proposals,idempotency_key:randomUUID()};
+    await assert.rejects(submit(token,body),/ACCESS_DENIED/);
+    body.preconditions = (await preview()).preconditions;
+    await assert.rejects(post("popup/submit",body),/ACCESS_DENIED/);
+    await assert.rejects(post("tasks/batch",{ops:[{action:"complete",id:1}]}),/ACCESS_DENIED/);
+    await assert.rejects(submit(expiredToken,body),/unauthorized/);
+    await assert.rejects(submit(token,{...body,session_id:first.session_id}),/ACCESS_DENIED/);
+    await assert.rejects(submit(token,{...body,selected_task_ids:[7]}),/ACCESS_DENIED/);
+    assert.deepEqual(db.getTask(1),before);
+    const ok = await submit(token,{...body,selected_task_ids:[2]});
+    assert.equal(ok.applied_count,1);
+    assert.equal(db.getTask(1).title,"核对交付");
+    const status = () => client.call("/v1/popup/session/"+session_id);
+    assert.equal((await status()).result.selected_tasks[0].plan.blocked_outside_scope,true);
+    db.executeBatchOps([{action:"update",id:1,group_id:null}]);
+    assert.ok(!JSON.stringify(await status()).includes("核对交付"));
+    const next = await post("popup",{no_browser:true,proposals:[{action:"create",title:"重查",group_id:group}]});
+    setTestAccess(db,"read_only",[group]);
+    await assert.rejects(submit(client.standalone.approvalToken,{...body,session_id:next.session_id}),/ACCESS_DENIED/);
+    assert.equal(db.getTasks().length,8);
+  } finally { await client.close(); }
+});
+
+test("scoped writes validate every reference and mixed batch, including recurrence and receipt replay", async () => {
+  const {client,db,group,outside,post} = await setupAccess();
+  try {
+    setTestAccess(db,"direct",[group]);
+    const change={action:"update",id:1,title:"组内核对"};
+    const before=db.getTask(1);
+    for(const op of [...accessFixture.denied,{action:"update",id:1,group_id:outside},{action:"create",title:"其他",group_id:outside}]) {
+      for(const route of ["tasks/preview","tasks/batch"]) {
+        await assert.rejects(post(route,{ops:[change,op]}),/ACCESS_DENIED/);
+      }
+    }
+    assert.deepEqual(db.getTask(1),before);
+    assert.equal(db.getTasks().length,8);
+    const ops = [change,{action:"create",title:"新项",group_id:group,ref:"new"},{action:"create",title:"子项",group_id:group,parent_id:"@new"}];
+    const {preconditions} = await post("tasks/preview",{ops});
+    const request={ops,preconditions,idempotency_key:randomUUID()};
+    const result = await post("tasks/batch",request);
+    assert.deepEqual(await post("tasks/batch",request),result);
+    assert.equal(result.applied,3);
+    db.executeBatchOps([{action:"update",id:result.created_ids[0],group_id:outside}]);
+    await assert.rejects(post("tasks/batch",request),/ACCESS_DENIED/);
+    assert.equal(db.getTasks().length,10);
+  } finally {await client.close();}
+});

@@ -1,0 +1,35 @@
+{
+  "setup": [
+    {"action":"create_group","title":"可见组"},
+    {"action":"create","title":"准备交付","group_id":"@new","quadrant":1,"due_at":1000},
+    {"action":"create","title":"受限依赖","group_id":"@new","quadrant":2,"due_at":1000},
+    {"action":"create","title":"组内资料","group_id":"@new"},
+    {"action":"create","title":"等子任务","group_id":"@new"},
+    {"action":"create","title":"不在组内的记录"},
+    {"action":"create","title":"重复检查","group_id":"@new","recurrence":"daily","due_at":1000}
+  ],
+  "outside": [
+    {"action":"create_group","title":"不可见组"},
+    {"action":"create","title":"外部未完","group_id":"@new","parent_id":4,"ref":"secret"},
+    {"action":"create","title":"外部资料","group_id":"@new"},
+    {"action":"update","id":2,"depends_on_ids":["@secret"],"related_ids":[8]},
+    {"action":"complete","id":3},
+    {"action":"complete","id":8},
+    {"action":"add_note","id":3,"note":{"body":"允许复用","reusable":true}},
+    {"action":"add_note","id":8,"note":{"body":"外部备注","reusable":true}}
+  ],
+  "denied": [
+    {"action":"create","title":"未分组"},
+    {"action":"create_group","title":"其他组"},
+    {"action":"update","id":1,"group_id":null},
+    {"action":"update","id":1,"parent_id":7},
+    {"action":"update","id":1,"related_ids":[8]},
+    {"action":"update","id":1,"depends_on_ids":[7]},
+    {"action":"update","id":2,"related_ids":[]},
+    {"action":"complete","id":4},
+    {"action":"complete","id":6},
+    {"action":"delete","id":5},
+    {"action":"add_note","id":8,"note":{"body":"禁止写入"}},
+    {"action":"restore","id":7}
+  ]
+}

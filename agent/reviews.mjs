@@ -1,6 +1,7 @@
 // The in-memory result may contain text. Persist only decision metadata,
 // local task IDs and failure positions. The outer transaction includes both
 // the decision and the batch receipt, even for legacy per-item reviews.
+import { policy, checkIds, checkOps, checkSession, deny } from "./access.mjs";
 import { randomUUID } from "node:crypto";
 import { fingerprint } from "./batch-guard.mjs";
 import { hasLinks } from "./planning.mjs";
@@ -35,7 +36,7 @@ export function sessionStatus(server,id) {
   return {session_id:id,status:"unknown",code:"REVIEW_UNKNOWN"};
 }
 
-export function commitReview(server,body) {
+export function commitReview(server,body,browser = false) {
   const {db}=server;
   const id=body.session_id?.trim() || server.currentPopup.session_id || "";
   const action=body.action || "submitted";
@@ -48,6 +49,16 @@ export function commitReview(server,body) {
   const signature=JSON.stringify([action,digest,selected,rejected]);
   db.conn.exec("BEGIN IMMEDIATE");
   try {
+    const access = policy(db);
+    if (access.limited) {
+      checkSession(access, id);
+      if (id !== server.currentPopup.session_id || (!browser && action !== "cancelled")) deny();
+      checkIds(db, access, selected);
+      if (accepted.length) {
+        if (!body.preconditions || !server.currentPopup.proposals.length) deny();
+        checkOps(db, access, db.proposalOps(accepted), true);
+      }
+    }
     if (!validEpoch(db,id)) throw new Error("REVIEW_UNKNOWN 数据库已恢复，请重新核对任务");
     const prior=id && stored(db,id);
     if (prior?.expired) throw new Error("REVIEW_EXPIRED 审核已过期，请核对任务");

@@ -1,3 +1,4 @@
+import { policy, checkOps, checkResult } from "./access.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -779,7 +780,7 @@ export class AgentTaskDb {
           (kw.startsWith("#") || !`${task.title} ${task.description}`.includes(kw))) continue;
       if (parent && !(task.plan?.parent_id != null && (String(task.plan.parent_id) === parent ||
           task.display_id.slice(0, task.display_id.lastIndexOf(".")) === parent))) continue;
-      if (blocked !== null && (task.done || Boolean(task.plan?.blocked_by_ids.length) !== blocked)) continue;
+      if (blocked !== null && (task.done || Boolean(task.plan?.blocked_by_ids.length || task.plan?.blocked_outside_scope) !== blocked)) continue;
       if (offset > 0) { offset--; continue; }
       out.push(task);
       if (limitInt !== null && out.length >= limitInt) break;
@@ -1562,7 +1563,7 @@ export class AgentTaskDb {
     };
   }
 
-  executeBatchOps(ops, preview = false, options = {}, nested = false) {
+  executeBatchOps(ops, preview = false, options = {}, nested = false, bridge = false) {
     if (!Array.isArray(ops) || ops.length === 0) throw new Error("ops 不能为空");
     if (ops.length > 100) throw new Error("单次批量操作不能超过 100 条");
 
@@ -1582,11 +1583,14 @@ export class AgentTaskDb {
 
     if (!nested) this.conn.exec("BEGIN IMMEDIATE");
     try {
+      const access = bridge || nested ? policy(this) : null;
+      if (access) checkOps(this, access, ops, preview || nested);
       const key = preview ? null : options.idempotency_key;
       const request = preview || key != null || options.preconditions != null ? fingerprint(ops) : null;
       if (key != null) {
         const cached = lookupReceipt(this, key, request);
         if (cached) {
+          if (access) checkResult(this, access, cached);
           if (!nested) this.conn.exec("ROLLBACK");
           return cached;
         }
@@ -1808,6 +1812,10 @@ export class AgentTaskDb {
       for (const { id, now, depends_on_ids } of deferredDeps) {
         writeLinks(this, id, { depends_on_ids }, refs, now, device);
       }
+      if (access) checkResult(this, access, {
+        created_ids: createdIds, updated_ids: updatedIds, deleted_ids: deletedIds,
+        restored_ids: restoredIds, spawned_tasks: spawnedTasks,
+      });
       if (ops.some(hasLinks)) buildPlans(this, true, refs);
       if (preview) {
         const result = previewChanges(before, readAffected(), [...createdIds, ...spawnedTasks.map((t) => t.id)],

@@ -87,12 +87,20 @@ impl Summary {
     }
 }
 
-pub(crate) fn save(db: &Db, mut input: Input) -> Result<Value, String> {
+pub(crate) fn save(db: &Db, input: Input) -> Result<Value, String> {
+    save_inner(db,input,false)
+}
+
+pub(super) fn save_inner(db: &Db, mut input: Input, bridge: bool) -> Result<Value, String> {
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let group = &input.group_id;
+    if bridge {
+        let access = super::access::Policy::load(&tx)?;
+        if access.mode!="direct" || !access.allows_group(group) {return Err(super::access::DENIED.into());}
+    }
     let exists: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM task_groups WHERE uid=?)",
@@ -154,7 +162,7 @@ pub(crate) fn resume(db: &Db, group_id: Option<&str>) -> Result<Value, String> {
     reads::snapshot(db, |conn| resume_in(conn, group_id))
 }
 
-fn resume_in(conn: &Connection, group_id: Option<&str>) -> Result<Value, String> {
+pub(super) fn resume_in(conn: &Connection, group_id: Option<&str>) -> Result<Value, String> {
     let group = match group_id {
         Some(id) => id.to_string(),
         None => {

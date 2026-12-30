@@ -264,6 +264,7 @@ fn graph(
         }
         let waiting = validate || row.get::<_, bool>(2).map_err(|e| e.to_string())?;
         match row.get::<_, String>(3).map_err(|e| e.to_string())?.as_str() {
+            "external" => nodes.entry(from).or_default().plan.blocked_outside_scope = true,
             "parent" => {
                 nodes.entry(from).or_default().plan.parent_id = Some(to);
                 let parent = &mut nodes.entry(to).or_default().plan;
@@ -452,7 +453,7 @@ impl LinkTargets {
 pub fn blocked(task: &Task) -> bool {
     task.plan
         .as_ref()
-        .is_some_and(|p| !p.blocked_by_ids.is_empty())
+        .is_some_and(|p| p.blocked_outside_scope || !p.blocked_by_ids.is_empty())
 }
 
 #[derive(serde::Serialize)]

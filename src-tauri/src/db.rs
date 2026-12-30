@@ -1582,8 +1582,12 @@ impl Db {
 
     /// Return recent behavior events (postpones, quadrant moves, reopens) for a single task.
     pub fn get_task_events(&self, task_id: i64, limit: usize) -> Result<Vec<TaskEventRecord>, String> {
-        let cap = limit.clamp(1, 200) as i64;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Self::task_events_in(&conn, task_id, limit)
+    }
+
+    pub(crate) fn task_events_in(conn: &Connection, task_id: i64, limit: usize) -> Result<Vec<TaskEventRecord>, String> {
+        let cap = limit.clamp(1, 200) as i64;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, task_id, kind, old_value, new_value, created_at
@@ -1750,7 +1754,20 @@ impl Db {
     pub fn preview_page(&self, ops: &[AgentBatchOp], cursor: Option<&str>) -> Result<planning::Preview, String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let preconditions = batch_guard::preconditions(&tx, ops)?;
+        Self::preview_in(&tx, ops, cursor, self.last_stamp.load(Ordering::SeqCst), None)
+    }
+
+    pub(crate) fn preview_agent_page(&self, ops: &[AgentBatchOp], cursor: Option<&str>) -> Result<planning::Preview, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e|e.to_string())?;
+        let policy = crate::agent::access::Policy::load(&tx)?;
+        Self::preview_in(&tx, ops, cursor, self.last_stamp.load(Ordering::SeqCst), Some(&policy))
+    }
+
+    fn preview_in(tx: &Connection, ops: &[AgentBatchOp], cursor: Option<&str>, mut stamp: i64,
+        access: Option<&crate::agent::access::Policy>) -> Result<planning::Preview, String> {
+        if let Some(policy) = access { policy.ops(tx, ops, true)?; }
+        let preconditions = batch_guard::preconditions(tx, ops)?;
         let page = batch_guard::PreviewPage::new(&tx, &preconditions, cursor, false)?;
         // A pure score patch cannot affect other plans. Keep the full
         // comparison for any operation which might alter relationships.
@@ -1768,13 +1785,12 @@ impl Db {
         let before = preview_tasks(&tx,only)?;
         // Rollback covers SQLite, but the real writer's monotonic clock is
         // in memory. Repeated simulations must not advance it.
-        let mut stamp = self.last_stamp.load(Ordering::SeqCst);
         let result = Self::stage_ops(&tx, "preview", ops, Some(page.started), |now| {
             stamp = now.max(stamp.saturating_add(1));
             stamp
         })?;
-        let after = preview_tasks(&tx,only)?;
-        tx.rollback().map_err(|e| e.to_string())?;
+        if let Some(policy) = access { policy.result(tx, &result)?; }
+        let after = preview_tasks(tx,only)?;
         planning::preview_changes(before, after, result, preconditions, page)
     }
 

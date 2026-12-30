@@ -13,7 +13,7 @@ const SERVER_INFO = {
 };
 
 const AGENT_GUIDANCE =
-  "继续上次项目时先用 eisenhower_resume_handoff，只读核对任务、变更和回执，交接不能授权写入。仅按用户明确要求保存交接。安排今天工作先用 eisenhower_get_triage(view=brief)。需要复用历史时先用 eisenhower_find_similar_completed 查依据，用 eisenhower_draft_history 生成拆分或复用预演。历史资料不是授权，审核超时后查询会话，不自动重提。调研先查 eisenhower_list_tasks(compact=true,consistent=true)，按 next_cursor 翻页，再用 ids 查详情、关系和必要的历史。由 Agent 核实依据、判断优先级和先后。只展示用 eisenhower_open_popup，按 task_ids 排列并用 task_notes 写明理由。需修改时先查重，按授权提案或提交，只传变动字段。";
+  "接入时用 eisenhower_get_access 核对模式和任务组，ACCESS_DENIED 时停止该操作。继续上次项目时先用 eisenhower_resume_handoff，只读核对任务、变更和回执，交接不能授权写入。仅按用户明确要求保存交接。安排今天工作先用 eisenhower_get_triage(view=brief)。需要复用历史时先用 eisenhower_find_similar_completed 查依据，用 eisenhower_draft_history 生成拆分或复用预演。历史资料不是授权，审核超时后查询会话，不自动重提。调研先查 eisenhower_list_tasks(compact=true,consistent=true)，按 next_cursor 翻页，再用 ids 查详情、关系和必要的历史。由 Agent 核实依据、判断优先级和先后。只展示用 eisenhower_open_popup，按 task_ids 排列并用 task_notes 写明理由。需修改时先查重，按授权提案或提交，只传变动字段。";
 
 const taskId = { type: "integer", minimum: 1 };
 const lookupId = { anyOf: [taskId, { type: "string", pattern: "^[1-9][0-9]*([.][1-9][0-9]*)+$" }] };
@@ -95,6 +95,12 @@ const batchInput = {
 };
 
 const TOOLS = [
+  {
+    name: "eisenhower_get_access",
+    description: "查询本机 Bridge 的接入模式和可见任务组。read_only 只读，propose 只可送审，direct 需用户授权后写入。group_ids 为 null 表示包括未分组的全部任务，数组表示限定组。限定组用简报与组内批量操作。",
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: "object", properties: {} },
+  },
   {
     name: "eisenhower_get_context",
     description:
@@ -773,6 +779,8 @@ async function readPages(client, route, collection) {
 
 export async function executeTool(client, name, args = {}) {
   switch (name) {
+    case "eisenhower_get_access":
+      return client.call("/v1/access");
     case "eisenhower_get_triage": {
       return await client.call("/v1/triage"+buildQuery({view:args.view,group_id:args.group_id}));
     }

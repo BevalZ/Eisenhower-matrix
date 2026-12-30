@@ -10,6 +10,7 @@ export interface TaskPlan extends Required<TaskLinks> {
   child_ids: number[];
   dependent_ids: number[];
   blocked_by_ids: number[];
+  blocked_outside_scope?: boolean;
   canceled_dependency_ids?: number[];
 }
 
@@ -247,7 +248,14 @@ export interface AgentProposal extends TaskLinks<number | string> {
   reason: string;
 }
 
+export interface AgentAccess {
+  mode: "read_only" | "propose" | "direct";
+  group_ids: string[] | null;
+  groups: { uid: string; name: string }[] | null;
+}
+
 export interface AgentPopupPayload {
+  access?: AgentAccess;
   session_id: string;
   mode: AgentPopupMode;
   title: string;

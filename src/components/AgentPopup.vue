@@ -74,6 +74,18 @@ const ACTION_LABELS: Record<AgentProposal["action"], string> = {
   delete: "删除",
 };
 
+const canEditBoard = computed(() => {
+  const access = payload.value.access;
+  return !access || (access.mode === "direct" && access.group_ids === null);
+});
+const accessLabel = computed(() => {
+  const access = payload.value.access;
+  if (!access) return "";
+  const mode = { read_only: "只读与选择", propose: "仅提案，确认后写入", direct: "按授权直接写入" }[access.mode];
+  const scope = access.group_ids === null ? "全部任务组及未分组" :
+    access.groups?.map(g => g.name).join("、") || "没有可用任务组";
+  return mode + " · " + scope;
+});
 const focus = computed(() => payload.value.mode === "focus");
 const sortedTasks = computed(() => orderPopupTasks(tasks.value.filter(t => t.status !== "canceled"), payload.value));
 
@@ -510,6 +522,7 @@ onUnmounted(() => {
       </div>
     </header>
 
+    <p v-if="accessLabel" class="access-info" :title="accessLabel">接入权限 · {{ accessLabel }}</p>
     <!-- Agent context banner -->
     <section v-if="payload.message" class="agent-banner">
       <span class="agent-badge">Agent</span>
@@ -559,7 +572,7 @@ onUnmounted(() => {
         </button>
         <button
           type="button"
-          class="tiny-btn primary"
+          v-if="canEditBoard" class="tiny-btn primary"
           @click="quickAdd.open = !quickAdd.open"
         >
           + 速记
@@ -568,7 +581,7 @@ onUnmounted(() => {
     </div>
 
     <!-- Quick add bar -->
-    <form v-if="quickAdd.open && activeTab === 'board'" class="quick-add" @submit.prevent="submitQuickAdd">
+    <form v-if="canEditBoard && quickAdd.open && activeTab === 'board'" class="quick-add" @submit.prevent="submitQuickAdd">
       <input
         v-model="quickAdd.title"
         type="text"
@@ -764,6 +777,7 @@ onUnmounted(() => {
               >
                 <input
                   type="checkbox"
+                  :disabled="!canEditBoard"
                   :checked="task.done"
                   @change="toggleDone(task)"
                 />
@@ -795,7 +809,7 @@ onUnmounted(() => {
                 @change="toggleSelect(task.id)"
               />
               <input
-                v-else-if="!focus"
+                v-else-if="!focus && canEditBoard"
                 type="checkbox"
                 :checked="task.done"
                 title="切换完成状态"
@@ -819,6 +833,7 @@ onUnmounted(() => {
                 <span>#{{ taskNumber(task) }}</span>
                 <span>优先级 {{ Math.round(task.priority) }}</span>
                 <span v-if="task.plan?.parent_id">父任务 #{{ parentNumber(task) }}</span>
+                <span v-if="task.plan?.blocked_outside_scope" class="waiting">范围外有阻塞</span>
                 <span v-if="task.plan?.blocked_by_ids.length" class="waiting">等待 #{{ task.plan.blocked_by_ids.map(number).join('、#') }}</span>
                 <span
                   v-if="task.due_at !== null"
@@ -833,7 +848,7 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div v-if="activeTab === 'board' && !focus" class="card-q-switch" @click.stop>
+            <div v-if="canEditBoard && activeTab === 'board' && !focus" class="card-q-switch" @click.stop>
               <button
                 v-for="q in QUADRANTS"
                 :key="q"
@@ -913,6 +928,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.access-info { margin: 0; padding: 6px 14px; color: var(--text-secondary); max-height: 56px; overflow: auto; font-size: 12px; overflow-wrap: anywhere; flex-shrink: 0; }
 .similar { margin-top:8px; padding:10px; background:var(--surface-2); border-radius:8px; font-size:12px; overflow-wrap:anywhere; }
 .similar summary { color:var(--primary); cursor:pointer; }
 .similar > div { padding:6px 0; border-bottom:1px solid var(--border); }

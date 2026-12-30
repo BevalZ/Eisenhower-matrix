@@ -1,3 +1,4 @@
+import { policy, checkRoute, checkOps, checkIds, checkSession, describeAccess, deny, restrictReply } from "./access.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -182,6 +183,7 @@ function fallbackPopupHtml() {
 </head>
 <body>
   <h1 id="title">四象限 · Agent 迷你窗</h1>
+  <p id="permissions" class="banner" hidden></p>
   <div id="banner" class="banner" style="display:none"></div>
   <div id="list">加载中...</div>
   <div id="preview" class="banner" role="status" hidden></div>
@@ -223,6 +225,13 @@ function acceptedProposals() {
 }
 function render() {
   document.getElementById("title").textContent = state.title || "四象限 · Agent 迷你窗";
+  if (state.access) {
+    const label = document.getElementById("permissions");
+    const mode = { read_only: "只读与选择", propose: "仅提案，确认后写入", direct: "按授权直接写入" }[state.access.mode];
+    const scope = state.access.group_ids === null ? "全部任务组及未分组" : state.access.groups.map(g => g.name).join("、") || "没有可用任务组";
+    label.textContent = "接入权限 · " + mode + " · " + scope;
+    label.hidden = false;
+  }
   const b = document.getElementById("banner");
   if (state.message) { b.style.display = "block"; b.textContent = state.message; }
   const list = document.getElementById("list");
@@ -257,6 +266,7 @@ function render() {
       const checked = selected.has(t.id) ? "checked" : "";
       div.innerHTML = '<input type="checkbox" ' + checked + ' data-t="' + t.id + '"><span class="q">Q' + t.quadrant + '</span><span></span>';
       div.lastElementChild.textContent = label(t.id) + " " + t.title +
+        (t.plan?.blocked_outside_scope ? " · 范围外有阻塞" : "") +
         (t.plan?.blocked_by_ids.length ? " · 等待 " + t.plan.blocked_by_ids.map(label).join(", ") : "");
       if (state.task_notes?.[t.id]) {
         const note = document.createElement("small");
@@ -384,6 +394,7 @@ export class StandaloneAgentServer {
     this.url = "";
     this.port = 0;
     this.staticCache = new Map();
+    this.approvalToken = null;
 
     this.eventSeq = 0;
     this.events = [];
@@ -472,7 +483,7 @@ export class StandaloneAgentServer {
   }
 
   popupUrl() {
-    return `${this.url}/?mode=agent-popup&token=${encodeURIComponent(this.token)}`;
+    return `${this.url}/?mode=agent-popup&token=${encodeURIComponent(this.approvalToken ?? this.token)}`;
   }
 
   async start() {
@@ -614,13 +625,18 @@ export class StandaloneAgentServer {
       return;
     }
 
-    if (!this.isAuthorized(req, parsedUrl)) {
+    // A browser approval credential is confined to this one opened window.
+    // The Agent bearer must not be able to approve its own proposal.
+    const browser = this.approvalToken &&
+      constantTimeEq(req.headers.authorization || "", "Bearer " + this.approvalToken)
+      ? this.approvalToken : null;
+    if (!browser && !this.isAuthorized(req, parsedUrl)) {
       this.sendJson(res, 401, { error: "unauthorized" }, corsOrigin);
       return;
     }
 
     try {
-      const result = await this.dispatch(method, pathname, parsedUrl, req);
+      const result = await this.dispatch(method, pathname, parsedUrl, req, browser);
       this.sendJson(res, 200, result, corsOrigin);
     } catch (err) {
       const status = err.statusCode || 400;
@@ -628,8 +644,23 @@ export class StandaloneAgentServer {
     }
   }
 
-  async dispatch(method, pathname, parsedUrl, req) {
+  async dispatch(method, pathname, parsedUrl, req, browser = null) {
     const query = Object.fromEntries(parsedUrl.searchParams.entries());
+    const input = ["POST", "PUT", "PATCH"].includes(method) ? await readJsonBody(req) : {};
+    const access = policy(this.db);
+    if (browser) {
+      if (browser !== this.approvalToken || !["/v1/popup/state", "/v1/popup/preview",
+          "/v1/popup/submit", "/v1/popup/close", "/v1/tasks"].includes(pathname) ||
+          (pathname === "/v1/tasks" && method !== "GET")) deny();
+      checkSession(access, this.currentPopup.session_id);
+    }
+    checkRoute(access, method, pathname, query, browser);
+    const readSnapshot = read => snapshot(this.db, read, access.version);
+    const sessionReply = id => readSnapshot(() => {
+      checkSession(access, id);
+      return restrictReply(this.db, access, sessionStatus(this, id));
+    });
+    if (method === "GET" && pathname === "/v1/access") return describeAccess(this.db, access);
 
     if (method === "GET" && pathname === "/v1/health") {
       return {
@@ -647,12 +678,13 @@ export class StandaloneAgentServer {
         duplicate_titles: true,
         agent_reads: true,
         durable_reviews: true,
+        access_policy: true,
         url: this.url,
       };
     }
 
     if (method === "GET" && ["/v1/context","/v1/triage"].includes(pathname) && query.view==="brief") {
-      return snapshot(this.db,()=>brief(this.db,query));
+      return readSnapshot(()=>brief(this.db,query));
     }
     if (method === "GET" && pathname === "/v1/context") {
       const includeDone = ["1", "true", "yes"].includes(String(query.include_done || "").toLowerCase());
@@ -665,21 +697,20 @@ export class StandaloneAgentServer {
     }
 
     if (method === "POST" && ["/v1/history/find", "/v1/history/scope"].includes(pathname)) {
-      const input = await readJsonBody(req);
       const read = pathname.endsWith("/find") ? findHistory : historyScope;
-      return snapshot(this.db, () => read(this.db, input));
+      return readSnapshot( () => read(this.db, input));
     }
     if (method === "GET" && pathname === "/v1/duplicates/titles") {
-      return snapshot(this.db, () => duplicateTitles(this.db,query));
+      return readSnapshot( () => duplicateTitles(this.db,query));
     }
     if (method === "GET" && pathname === "/v1/handoff") {
-      return snapshot(this.db, () => resumeHandoff(this.db, query));
+      return readSnapshot( () => resumeHandoff(this.db, query));
     }
     if (method === "POST" && pathname === "/v1/handoff") {
-      return saveHandoff(this.db, await readJsonBody(req));
+      return saveHandoff(this.db, input, true);
     }
     if (method === "GET" && pathname === "/v1/changes") {
-      return snapshot(this.db, () => changes(this.db, query));
+      return readSnapshot( () => changes(this.db, query));
     }
     if (method === "GET" && pathname === "/v1/stats") {
       return this.db.getStats();
@@ -688,7 +719,7 @@ export class StandaloneAgentServer {
     if (method === "GET" && pathname === "/v1/analytics") {
       const days = query.days ? Number(query.days) : 30;
       const staleDays = query.stale_days ? Number(query.stale_days) : 7;
-      return snapshot(this.db, () => this.db.getAnalytics({ days, staleDays }));
+      return readSnapshot( () => this.db.getAnalytics({ days, staleDays }));
     }
 
     if (method === "GET" && pathname === "/v1/learning") {
@@ -698,7 +729,7 @@ export class StandaloneAgentServer {
     if (method === "GET" && pathname === "/v1/digest") {
       const period = query.period || "daily";
       const days = query.days ? Number(query.days) : undefined;
-      return snapshot(this.db, () => this.db.getDigest({ period, days }));
+      return readSnapshot( () => this.db.getDigest({ period, days }));
     }
 
     if (method === "GET" && pathname === "/v1/triage") {
@@ -716,7 +747,7 @@ export class StandaloneAgentServer {
     }
 
     if ((method === "PUT" || method === "POST") && pathname === "/v1/ai/config") {
-      const body = await readJsonBody(req);
+      const body = input;
       const config = applyAiConfigPatch(this.db, body);
       const out = { ok: true, config };
       if (body?.test) {
@@ -735,7 +766,7 @@ export class StandaloneAgentServer {
     }
 
     if (method === "POST" && pathname === "/v1/ai/classify") {
-      const body = await readJsonBody(req);
+      const body = input;
       const description = String(body?.description || "").trim();
       if (!description) throw new Error("description 不能为空");
       return await classifyWithDb(this.db, description);
@@ -743,11 +774,11 @@ export class StandaloneAgentServer {
 
     if (method === "GET" && (["/v1/tasks","/v1/history/notes","/v1/groups"].includes(pathname)
         || /^\/v1\/tasks\/\d+\/notes$/.test(pathname))) {
-      return snapshot(this.db,()=>readCollection(this.db,pathname,query));
+      return readSnapshot(()=>readCollection(this.db,pathname,query));
     }
 
     if (method === "POST" && pathname === "/v1/tasks") {
-      const body = await readJsonBody(req);
+      const body = input;
       if (Array.isArray(body.tasks)) {
         if (!body.tasks.length) throw new Error("tasks 不能为空");
         const created = this.db.createTasksBatch(body.tasks);
@@ -758,13 +789,13 @@ export class StandaloneAgentServer {
     }
 
     if (method === "POST" && pathname === "/v1/tasks/reorder") {
-      const body = await readJsonBody(req);
+      const body = input;
       this.db.reorderTasks(body.moves || []);
       return { ok: true, moved: (body.moves || []).length };
     }
 
     if (method === "POST" && pathname === "/v1/tasks/restore") {
-      const body = await readJsonBody(req);
+      const body = input;
       const ids = Array.isArray(body.ids) ? body.ids : [];
       if (!ids.length) throw new Error("ids 不能为空");
       const restored = this.db.restoreTasks(ids);
@@ -773,22 +804,23 @@ export class StandaloneAgentServer {
     }
 
     if (method === "POST" && ["/v1/tasks/batch", "/v1/tasks/preview"].includes(pathname)) {
-      const body = await readJsonBody(req);
-      return this.db.executeBatchOps(body.ops, pathname === "/v1/tasks/preview", body);
+      const body = input;
+      return this.db.executeBatchOps(body.ops, pathname === "/v1/tasks/preview", body, false, true);
     }
 
     if (method === "GET" && pathname === "/v1/popup/state") {
-      return this.currentPopup;
+      if (this.currentPopup.session_id) checkSession(access, this.currentPopup.session_id);
+      return { ...this.currentPopup, access: describeAccess(this.db, access) };
     }
 
     if (method === "POST" && pathname === "/v1/popup/preview") {
-      const { accepted_proposals, cursor } = await readJsonBody(req);
+      const { accepted_proposals, cursor } = input;
       if (!Array.isArray(accepted_proposals)) throw new Error("accepted_proposals 必须是数组");
-      return this.db.executeBatchOps(this.db.proposalOps(accepted_proposals), true, { cursor });
+      return this.db.executeBatchOps(this.db.proposalOps(accepted_proposals), true, { cursor }, false, true);
     }
 
     if (method === "POST" && pathname === "/v1/popup") {
-      const body = await readJsonBody(req);
+      const body = input;
       const notes = body.task_notes === undefined ? {} : body.task_notes;
       if (!notes || Array.isArray(notes) || typeof notes !== "object" || Object.values(notes).some((value) => typeof value !== "string")) {
         throw new Error("task_notes 需要以任务 ID 为键、纯文本为值的对象");
@@ -824,10 +856,16 @@ export class StandaloneAgentServer {
           }))
         : [];
       const mode = body.mode || (proposals.length ? "review" : "board");
-      const sessionId = body.session_id?.trim() || freshSession(this.db);
+      if (access.limited) {
+        if (proposals.length) checkOps(this.db, access, this.db.proposalOps(proposals), true);
+        checkIds(this.db, access, [...(body.task_ids ?? []), ...Object.keys(notes)].map(Number));
+      }
+      const sessionId = access.limited ? access.prefix + crypto.randomUUID() : body.session_id?.trim() || freshSession(this.db);
       if (this.db.stmt("SELECT 1 FROM agent_reviews WHERE session_id=?").get(sessionId))
         throw new Error("REVIEW_CONFLICT 该审核已有记录，请查询原会话");
+      this.approvalToken = access.limited ? crypto.randomBytes(32).toString("hex") : null;
       this.currentPopup = {
+        access: describeAccess(this.db, access),
         session_id: sessionId,
         mode,
         title:
@@ -870,11 +908,7 @@ export class StandaloneAgentServer {
       );
       const submission = await this.waitForSession(sessionId, timeoutMs);
       if (submission) {
-        return {
-          session_id: sessionId,
-          status: submission.action,
-          result: submission,
-        };
+        return sessionReply(sessionId);
       }
       return {
         session_id: sessionId,
@@ -884,8 +918,8 @@ export class StandaloneAgentServer {
     }
 
     if (method === "POST" && pathname === "/v1/popup/submit") {
-      const body = await readJsonBody(req);
-      const {submission,replay}=commitReview(this,body);
+      const body = input;
+      const {submission,replay}=commitReview(this,body,Boolean(browser));
       if (replay) return submission;
       const action=submission.action;
       this.recordSubmission(submission);
@@ -919,11 +953,11 @@ export class StandaloneAgentServer {
     if (method === "GET" && pathname.startsWith("/v1/popup/session/")) {
       const sessionId = pathname.slice("/v1/popup/session/".length);
       const wait = ["1", "true", "yes"].includes(String(query.wait || "").toLowerCase());
-      const result=sessionStatus(this,sessionId);
+      const result=sessionReply(sessionId);
       if (result.status!=="pending" || !wait) return result;
       const timeoutMs = Math.max(1_000, Math.min(MAX_WAIT_MS, Number(query.timeout_ms) || 30_000));
       await this.waitForSession(sessionId,timeoutMs);
-      return sessionStatus(this,sessionId);
+      return sessionReply(sessionId);
     }
 
     if (pathname.startsWith("/v1/tasks/")) {
@@ -932,7 +966,7 @@ export class StandaloneAgentServer {
         const id = Number(rest.slice(0, -"/events".length));
         if (!Number.isInteger(id)) throw new Error("无效的任务 id");
         const limit = query.limit ? Number(query.limit) : 50;
-        const events = this.db.getTaskEvents(id, limit);
+        const events = readSnapshot(() => this.db.getTaskEvents(id, limit));
         return { task_id: id, count: events.length, events };
       }
       if (method === "POST" && rest.endsWith("/toggle")) {
@@ -943,7 +977,7 @@ export class StandaloneAgentServer {
       const id = Number(rest);
       if (Number.isInteger(id)) {
         if (method === "GET") {
-          const task = this.db.getTask(id);
+          const task = readSnapshot(() => this.db.getTask(id));
           if (!task) {
             const err = new Error("任务不存在");
             err.statusCode = 404;
@@ -952,7 +986,7 @@ export class StandaloneAgentServer {
           return { task };
         }
         if (method === "PATCH" || method === "PUT") {
-          const patch = await readJsonBody(req);
+          const patch = input;
           const { task, next_task } = this.db.patchTaskWithNext(id, patch);
           return { task, next_task };
         }

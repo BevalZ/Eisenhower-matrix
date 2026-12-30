@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, reactive, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import AgentAccessSettings from "./AgentAccessSettings.vue";
 import { buildMcpConfigSnippet } from "../agentBridge";
 import { useTasks } from "../composables/useTasks";
 import { useTaskMutations } from "../composables/useTaskMutations";
@@ -942,6 +943,9 @@ async function doRestore() {
             <p v-if="agentBridge?.last_error" class="hint">{{ agentBridge.last_error }}</p>
           </div>
 
+          <div class="section">
+            <AgentAccessSettings />
+          </div>
           <div class="section">
             <label class="section-label">审核结果</label>
             <p class="hint">本机保留最近 30 天的操作结果和编号，方便中断后核对。结果摘要不含任务正文和附言，不参与同步。</p>

@@ -1,5 +1,6 @@
 // One SQLite read transaction per request, including revision checks and
 // indirect task fields. Cursors are portable between the two local bridges.
+import { applyScope, policy, deny } from "./access.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { extractTags } from "./db.mjs";
@@ -18,9 +19,14 @@ export function duplicateTitles(db, query) {
     change_cursor: epoch + "." + rev, next_id: more ? rows.at(-1).id : null };
 }
 
-export function snapshot(db, read) {
+export function snapshot(db, read, version) {
   db.conn.exec("BEGIN");
-  try { return read(); } finally { db.conn.exec("ROLLBACK"); }
+  try {
+    const access = policy(db);
+    if (access.version !== version) deny("权限已变更，请重新查询");
+    applyScope(db, access);
+    return read();
+  } finally { db.conn.exec("ROLLBACK"); }
 }
 
 export function revision(db) {

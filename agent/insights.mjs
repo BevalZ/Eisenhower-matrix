@@ -61,6 +61,7 @@ export function blockers(index, id, maxDepth = 6, limit = 60) {
     const status = task.status ?? (task.done ? "done" : "pending");
     if (archived(task)) reasons.push("archived");
     if (!["pending","in_progress"].includes(status)) reasons.push(status);
+    if (plan?.blocked_outside_scope) { reasons.push("blocked_outside_scope"); truncated = true; }
     if (plan?.blocked_by_ids.length) reasons.push("blocked");
     if (plan?.canceled_dependency_ids?.length) reasons.push("canceled_dependency");
     nodes.push({ id:item.id, depth:item.depth, display_id:task.display_id ?? String(item.id),

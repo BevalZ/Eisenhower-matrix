@@ -752,6 +752,33 @@ fn clear_agent_review_history(state: tauri::State<AppState>) -> Result<usize,Str
 }
 
 #[tauri::command]
+fn get_agent_access(window: tauri::WebviewWindow, state:tauri::State<AppState>) -> Result<serde_json::Value,String> {
+    if window.label()!="main" {return Err(agent::access::DENIED.into());}
+    agent::access::Policy::current(&state.db)?.describe(&state.db,true)
+}
+
+#[tauri::command]
+async fn set_agent_access(window: tauri::WebviewWindow, input:agent::access::Settings,
+    state:tauri::State<'_,AppState>) -> Result<serde_json::Value,String> {
+    if window.label()!="main" {return Err(agent::access::DENIED.into());}
+    let _guard=agent::access::GATE.write().await;
+    let settings=agent::access::save(&state.db,input)?;
+    let current=agent::access::Policy::current(&state.db)?;
+    state.agent.set_popup_payload(AgentPopupPayload {
+        session_id:format!("{}{}",current.prefix,uuid::Uuid::new_v4()),
+        access:Some(current.describe(&state.db,false)?),
+        message:"接入权限已更新，请按新范围重新查询和提案。".into(),
+        ..Default::default()
+    });
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn get_agent_popup_tasks(ids: Option<Vec<i64>>, state: tauri::State<'_, AppState>) -> Result<Vec<Task>,String> {
+    run_db(state, move |db| agent::access::popup_tasks(db,ids)).await
+}
+
+#[tauri::command]
 fn get_agent_bridge_status(state: tauri::State<AppState>) -> Result<AgentBridgeStatus, String> {
     let enabled = state.db.get_setting("agent_bridge_enabled")?.as_deref() != Some("0");
     Ok(state.agent.status(enabled))
@@ -779,7 +806,10 @@ fn open_agent_popup(
     state: tauri::State<AppState>,
 ) -> Result<AgentPopupPayload, String> {
     let mut next = payload.unwrap_or_default();
-    if next.session_id.is_empty(){next.session_id=agent::new_session_id(&state.db)?;}
+    let policy=agent::access::Policy::current(&state.db)?;
+    next.access=Some(policy.describe(&state.db,false)?);
+    if policy.limited() {next.session_id=format!("{}{}",policy.prefix,uuid::Uuid::new_v4());}
+    else if next.session_id.is_empty(){next.session_id=agent::new_session_id(&state.db)?;}
     let stored = state.agent.set_popup_payload(next);
     agent::show_popup_window(stored.always_on_top, None, None)?;
     Ok(stored)
@@ -813,8 +843,11 @@ fn expand_from_agent_popup(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_agent_popup_state(state: tauri::State<AppState>) -> AgentPopupPayload {
-    state.agent.current_popup()
+fn get_agent_popup_state(state: tauri::State<AppState>) -> Result<AgentPopupPayload,String> {
+    let mut payload=state.agent.current_popup();
+    let policy=agent::access::Policy::current(&state.db)?;
+    payload.access=Some(policy.describe(&state.db,false)?);
+    Ok(payload)
 }
 
 #[tauri::command]
@@ -1358,6 +1391,9 @@ pub fn run() {
             restore_from_ball,
             get_ball_summary,
             open_quick_capture_from_ball,
+            get_agent_access,
+            set_agent_access,
+            get_agent_popup_tasks,
             get_agent_bridge_status,
             resume_group_handoff,
             save_group_handoff,

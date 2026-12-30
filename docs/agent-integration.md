@@ -25,12 +25,27 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 }
 ```
 
+### 本机接入权限
+
+新版桌面在「设置 → Agent → Agent 接入权限」配置。使用 `eisenhower_get_access`、`node agent/cli.mjs access` 或 `GET /v1/access` 核对。权限保存在本机数据库，同库的新版桌面 Bridge 和独立服务共用。修改会让旧分页和增量基线失效，请重新读取。保存前请处理仍待确认的提案。
+
+| 模式 | 允许的操作 |
+|---|---|
+| 只读 `read_only` | 查询和展示，允许用户选择任务并回复。不能提案、预演或改任务。 |
+| 仅提案 `propose` | 还可预演和送审。用户在桌面或浏览器小窗确认后才能写入，Agent 令牌不能代替用户提交。 |
+| 按授权直接写入 `direct` | 兼容原有默认。Agent 需取得本次授权，才可直接提交、保存或清除交接。 |
+
+- `group_ids=null` 允许全部任务，包括未分组。数组仅允许列出的组，`[]` 代表没有可读任务。限定组时用 `view="brief"`，增量须明确指定允许的组。组外阻塞仅标为 `blocked_outside_scope`，不会暴露编号和标题。全局统计、日报、学习记录、事件流和模型配置不向限定组开放。小窗结果按原会话查询。
+- 限定组时用 `batch_mutate` 或小窗提交同一授权范围内的操作。新建须填写组 UID。涉及组外关联、历史来源、移出、新建组，或产生未分组下一项的周期任务，须在主看板处理。遇到 `ACCESS_DENIED` 不自动换路径重试。
+- `/v1/health` 的 `access_policy=true` 表示支持权限控制。旧程序不识别这些限制，使用前需一并升级并重启。限制适用于通过本机 Bridge 发起的操作。能直接访问数据库、调用桌面管理命令或运行任意本机程序的进程仍拥有操作系统授予的权限。
+
 ### 可用 MCP Tools
 
 > [桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0) 新增任务组、持久备注、历史草案、会话查询工具和带版本条件的提交。从 v3.11.0 升级时，请同步更新外部 Agent，并重启相应服务。
 
 | 工具名 | 作用 |
 |---|---|
+| `eisenhower_get_access` | 只读查询允许的动作和任务组 |
 | `eisenhower_get_context` | 获取面向 LLM 优化的实时四象限上下文（统计、逾期、各象限未完成待办、最近用户消息；默认不含已完成项） |
 | `eisenhower_list_tasks` | 按象限、标签、时间、`blocked` 或 `parent_id` 筛选任务。默认仅返回未完成项，用 `compact=true` 分页，用 `ids` 查详情 |
 | `eisenhower_resume_handoff` | 按组或最近一次交接，只读核对计划、任务、回执和变更 |
