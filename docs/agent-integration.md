@@ -117,6 +117,8 @@ node agent/cli.mjs list --compact --limit 20 --cursor "$NEXT_CURSOR"
 
 ### 从案例生成草案
 
+支持 `history_reads` 的 Bridge 在本机读事务内筛选和排序。`POST /v1/history/find` 接收与历史查询工具相同的参数，直接返回前三条及其依据。精确检索用 `q="#1.1"`。任务组和完成时间范围也限制已完成步骤数。未勾选复用的备注不参与匹配，匹配结果不含备注正文。`POST /v1/history/scope` 只为草案准备来源子树或来源组、目标、依赖与查重所需的记录。旧版 Bridge 仍使用原来的全量读取流程。
+
 ```text
 eisenhower_find_similar_completed(task_id=5)
 eisenhower_draft_history(mode="split", source_id=1, target_task_id=5)

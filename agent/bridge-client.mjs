@@ -6,6 +6,14 @@ import { StandaloneAgentServer } from "./standalone-server.mjs";
 
 const ENDPOINT_VERIFY_TTL_MS = 30_000;
 
+function capabilities(health) {
+  return {
+    taskPlanning: health.task_planning, compactTasks: health.compact_tasks, taskWorkspace: health.task_workspace,
+    agentReads: health.agent_reads, previewPages: health.preview_pages, guardedBatches: health.guarded_batches,
+    historyReads: health.history_reads,
+  };
+}
+
 // Older bridges accept unknown JSON fields and silently discard links. Refuse
 // only the unsupported operation, without switching to a different database.
 function checkBridgeSupport(endpoint, path, body) {
@@ -171,7 +179,7 @@ async function tryLaunchDesktopApp() {
     const disc = readDiscovery();
     if (disc) {
       const ok = await probeBridge(disc.url, disc.token);
-      if (ok) return { url: disc.url, token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, agentReads: ok.agent_reads, previewPages: ok.preview_pages, guardedBatches: ok.guarded_batches };
+      if (ok) return { url: disc.url, token: disc.token, mode: ok.mode || "tauri", ...capabilities(ok) };
     }
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -208,12 +216,7 @@ export class EisenhowerBridgeClient {
         }
         const ok = await probeBridge(this.endpoint.url, this.endpoint.token);
         if (ok) {
-          this.endpoint.taskPlanning = ok.task_planning;
-          this.endpoint.compactTasks = ok.compact_tasks;
-          this.endpoint.taskWorkspace = ok.task_workspace;
-          this.endpoint.agentReads = ok.agent_reads;
-          this.endpoint.previewPages = ok.preview_pages;
-          this.endpoint.guardedBatches = ok.guarded_batches;
+          Object.assign(this.endpoint, capabilities(ok));
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
         }
@@ -229,7 +232,7 @@ export class EisenhowerBridgeClient {
       if (envUrl) {
         const ok = await probeBridge(envUrl, envToken);
         if (ok) {
-          this.endpoint = { url: envUrl.replace(/\/+$/, ""), token: envToken, mode: ok.mode || "remote", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, agentReads: ok.agent_reads, previewPages: ok.preview_pages, guardedBatches: ok.guarded_batches };
+          this.endpoint = { url: envUrl.replace(/\/+$/, ""), token: envToken, mode: ok.mode || "remote", ...capabilities(ok) };
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
         }
@@ -240,7 +243,7 @@ export class EisenhowerBridgeClient {
       if (disc) {
         const ok = await probeBridge(disc.url, disc.token);
         if (ok) {
-          this.endpoint = { url: disc.url.replace(/\/+$/, ""), token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, agentReads: ok.agent_reads, previewPages: ok.preview_pages, guardedBatches: ok.guarded_batches };
+          this.endpoint = { url: disc.url.replace(/\/+$/, ""), token: disc.token, mode: ok.mode || "tauri", ...capabilities(ok) };
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
         }
@@ -272,6 +275,7 @@ export class EisenhowerBridgeClient {
       guardedBatches: true,
       agentReads: true,
       previewPages: true,
+      historyReads: true,
     };
     this.endpointVerifiedAt = Date.now();
     return this.endpoint;

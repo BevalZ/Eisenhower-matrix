@@ -4,13 +4,28 @@ function words(value) {
   const terms = new Set();
   for (const part of value.toLowerCase().match(/[a-z]+[a-z0-9]*|[\p{Script=Han}]+/gu) ?? []) {
     if (/^v\d+$/.test(part)) continue;
-    if (/^[a-z]/.test(part) || part.length < 3) terms.add(part);
-    else for (let i = 0; i < part.length - 1; i++) terms.add(part.slice(i, i + 2));
+    if (/^[a-z]/.test(part)) terms.add(part);
+    else {
+      const chars = Array.from(part);
+      if (chars.length < 3) terms.add(part);
+      else for (let i = 1; i < chars.length; i++) terms.add(chars[i-1] + chars[i]);
+    }
   }
   return terms;
 }
 
 function matches(terms, text) {
+  if (!terms.size || !text) return [];
+  // A matched token must occur literally. Skip full segmentation on the
+  // common negative path, without changing adjacency or word boundaries.
+  if (terms.size <= 12) {
+    const lower = text.toLowerCase();
+    let possible = false;
+    for (const term of terms) {
+      if (lower.includes(term)) { possible = true; break; }
+    }
+    if (!possible) return [];
+  }
   return [...words(text)].filter(t => terms.has(t));
 }
 

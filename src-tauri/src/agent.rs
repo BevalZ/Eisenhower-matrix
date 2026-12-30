@@ -20,6 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{oneshot, watch};
 
+mod history;
 mod reads;
 mod reviews;
 pub use reviews::new_session_id;
@@ -875,6 +876,7 @@ async fn dispatch_bridge(
                 "guarded_batches": true,
                 "preview_pages": true,
                 "agent_reads": true,
+                "history_reads": true,
                 "durable_reviews": true,
                 "popup_visible": popup_visible,
             }))
@@ -985,6 +987,15 @@ async fn dispatch_bridge(
                 .await
                 .map_err(err_500)?;
             serde_json::to_value(res).map_err(err_500)
+        }
+
+        ("POST", "/v1/history/find" | "/v1/history/scope") => {
+            let input: history::Input = serde_json::from_slice(&req.body).map_err(err_400)?;
+            reads::snapshot(db, |conn| if path.ends_with("/find") {
+                history::find(conn, &input)
+            } else {
+                history::scope(conn, &input)
+            }).map_err(err_400)
         }
 
         ("GET", "/v1/history/notes" | "/v1/groups" | "/v1/tasks") => {

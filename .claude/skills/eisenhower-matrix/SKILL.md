@@ -37,6 +37,7 @@ description: 通过 Eisenhower Matrix 查询待办、调研项目进展、梳理
 
 - `focus` 只展示指定任务。需要用户选择时用 `pick` 和 `wait=true`，将候选项置顶并预选，用户可另选其他任务。检查 `status`、`result.selected_tasks`、`result.note`。选择只代表反馈。异步回复可用 `eisenhower_poll_events(since_seq=...)` 查询，按 `session_id` 匹配。取消或超时不代表同意写入。
 - 用户要修改时先查重，用 `eisenhower_propose_changes(proposals=[...], wait=true)` 展示增改，逐项写 `reason`。检查返回的 `result.errors`、`applied_tasks` 和 `rejected_count`，按实际结果回复。用户已明确授权直接执行时可用 `eisenhower_batch_mutate(ops=[...])`，单批最多 100 项。
+- 查已完成案例可用 `eisenhower_find_similar_completed(q="#1.1")` 精确定位，或指定任务组和完成时间。用返回的步骤数和匹配依据核对相关性，草案只复用用户选定的来源。
 - 仅当需要验证复杂关系或用户要求预演时，显式调用 `eisenhower_preview_changes(ops=[...])`。它校验并回滚，返回变动事实，解释影响由你完成。正式提交沿用原 `ref`，不要使用预演中的临时编号。若有 `next_cursor`，用同一组 ops 和 `cursor` 继续读完每页。累计条数必须等于 `affected_count`。核对后只用末页 `preconditions` 提交一次。遇到 `STALE_PREVIEW` 重新预演并确认。
 
 ## 任务组、持久备注与历史复用

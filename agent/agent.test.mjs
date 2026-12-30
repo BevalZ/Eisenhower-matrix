@@ -3353,3 +3353,66 @@ test("popup paged creation rejects expired, incomplete or edited selections and 
     assert.equal((await client.call("/v1/groups")).count, 1);
   } finally { await client.close(); }
 });
+
+test("scoped history preserves original rankings, evidence, filtered step counts and drafts without full reads", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const cases = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures/history.json"), "utf8"));
+  try {
+    const endpoint = await client.ensureConnected();
+    const group_id = (await tool("batch_mutate", { ops: workspaceFixture.setup })).created_group_ids[0];
+    await tool("batch_mutate", { ops: workspaceFixture.finish });
+    const legacy = { call: client.call.bind(client) };
+    for (const [q, expected] of cases) {
+      const result = await tool("find_similar_completed", { q });
+      assert.deepEqual(result.matches.map(t => [t.id, t.display_id, t.steps, t.reasons]), expected);
+    }
+    assert.equal(endpoint.historyReads, true);
+    const db = client.standalone.db;
+    const last = db.getTask(1).completed_at;
+    for (let i = 0; i < 3; i++) {
+      db.executeBatchOps(Array.from({ length: 70 }, (_, j) => ({
+        action: "create", title: "无关项" + (70*i+j), description: "不要返回".repeat(50),
+      })));
+    }
+    await tool("batch_mutate", { ops: [
+      { action: "create", title: "核对工作项 #蓝图", description: "归档说明", group_id, ref: "x" },
+      { action: "create", title: "复核工作项", parent_id: "@x", group_id },
+      { action: "create", title: "工作项𠮷野家", parent_id: 5 },
+    ] });
+    await tool("batch_mutate", { ops: [216,217,218].map(id => ({ action: "complete", id })) });
+    const queries = cases.map(([q]) => ({ q })).concat([
+      { q: "工作项", group_id }, { q: "工作项", task_id: 5 }, { task_id: 5 }, { q: "#216.1" },
+      { q: "𠮷野" }, { q: "归档V2" }, { q: "#蓝图" }, { q: "1.1" }, { q: "核对", task_id: 216 },
+      { q: "发布", completed_before: last }, { q: "#1", completed_after: last },
+      { q: "#1", group_id: "absent" }, { q: "发布", completed_after: last + 1 },
+    ]);
+    for (const query of queries) {
+      const expected = await executeTool(legacy, "eisenhower_find_similar_completed", query);
+      const reads = [];
+      const call = client.call.bind(client);
+      client.call = async (...params) => {
+        const data = await call(...params);
+        reads.push([params[0], Buffer.byteLength(JSON.stringify(data))]);
+        return data;
+      };
+      const actual = await tool("find_similar_completed", query);
+      client.call = call;
+      assert.deepEqual(actual, expected);
+      assert.equal(reads.length, 1);
+      assert.equal(reads[0][0], "/v1/history/find");
+      assert.ok(reads[0][1] < 65536);
+    }
+    for (const input of [
+      { mode: "split", source_id: 1, target_task_id: 5 },
+      { mode: "reuse", source_id: 1, target_group_id: group_id },
+      { mode: "reuse", source_group_id: group_id },
+      { mode: "split", source_id: 1, target_task_id: 5, source_ids: [3], dependency_map: { 2: 7 } },
+    ]) {
+      const rows = await client.call("/v1/history/scope", { method: "POST", body: input });
+      assert.ok(rows.tasks.length < 10);
+      assert.ok(!JSON.stringify(rows).includes("不要返回"));
+      assert.deepEqual(await tool("draft_history", input), await executeTool(legacy, "eisenhower_draft_history", input));
+    }
+  } finally { await client.close(); }
+});

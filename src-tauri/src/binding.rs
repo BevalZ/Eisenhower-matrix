@@ -26,6 +26,10 @@ mod desktop {
         ("batch-guard.mjs", include_str!("../../agent/batch-guard.mjs")),
         ("batch-versions.sql", include_str!("../../agent/batch-versions.sql")),
         ("task-columns.sql", include_str!("../../agent/task-columns.sql")),
+        ("history-reads.mjs", include_str!("../../agent/history-reads.mjs")),
+        ("history-candidates.sql", include_str!("../../agent/history-candidates.sql")),
+        ("history-labels.sql", include_str!("../../agent/history-labels.sql")),
+        ("history-scope.sql", include_str!("../../agent/history-scope.sql")),
         ("history.mjs", include_str!("../../agent/history.mjs")),
         ("workspace.mjs", include_str!("../../agent/workspace.mjs")),
         ("task-edges.sql", include_str!("../../agent/task-edges.sql")),
@@ -56,7 +60,15 @@ mod desktop {
         let agent_dir = data_dir.join("agent");
         let marker_path = agent_dir.join(BUNDLE_MARKER);
         // The bundled protocol can change between builds of the same app version.
-        let version = concat!(env!("CARGO_PKG_VERSION"), "-agent-8");
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for (name, source) in BUNDLED_FILES {
+            hash.update(name.as_bytes());
+            hash.update([0]);
+            hash.update(source.as_bytes());
+            hash.update([0]);
+        }
+        let version = format!("{}-agent-{:x}", env!("CARGO_PKG_VERSION"), hash.finalize());
 
         let mcp_path = agent_dir.join("mcp-server.mjs");
         let skill_path = agent_dir.join("skill").join("SKILL.md");

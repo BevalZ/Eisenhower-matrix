@@ -808,6 +808,10 @@ export async function executeTool(client, name, args = {}) {
       return client.call(`/v1/popup/session/${id}${buildQuery({ wait: args.wait, timeout_ms: timeout })}`, { timeoutMs: timeout + 5000 });
     }
     case "eisenhower_find_similar_completed": {
+      if ((await client.ensureConnected?.())?.historyReads) {
+        return client.call("/v1/history/find", { method: "POST", body: args });
+      }
+      // Retain the previous, more expensive path for older desktop bridges.
       const target = args.task_id ? (await client.call(`/v1/tasks/${Number(args.task_id)}`)).task : undefined;
       const query = (args.q ?? target?.title ?? "").trim();
       if (!query) throw new Error("请输入 q 或当前任务 task_id");
@@ -819,7 +823,9 @@ export async function executeTool(client, name, args = {}) {
       return { count: matches.length, matches, ...(matches.length ? {} : { message: "未找到历史依据" }) };
     }
     case "eisenhower_draft_history": {
-      const { tasks } = await client.call("/v1/tasks?include_done=true");
+      const { tasks } = (await client.ensureConnected?.())?.historyReads
+        ? await client.call("/v1/history/scope", { method: "POST", body: args })
+        : await client.call("/v1/tasks?include_done=true");
       const draft = draftHistory(tasks, args);
       if (args.mode === "split" && args.source_id && args.source_ids === undefined &&
           !draft.ops.length && !draft.skipped.length && !draft.missing.length) {
