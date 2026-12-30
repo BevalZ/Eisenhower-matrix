@@ -346,14 +346,23 @@ pub fn attach<'a>(
     if tasks.peek().is_none() {
         return Ok(());
     }
-    let plans = graph(conn, false, None)?;
+    let fill = plan_reader(conn)?;
     for task in tasks {
+        fill(task)?;
+    }
+    Ok(())
+}
+
+/// Resolve one graph per read snapshot, even when filters need several batches.
+pub(crate) fn plan_reader(conn: &Connection) -> Result<impl Fn(&mut Task) -> Result<(), String>, String> {
+    let plans = graph(conn, false, None)?;
+    Ok(move |task: &mut Task| {
         task.plan = plans.nodes.get(&task.id).map(|node| node.plan.clone());
         if plans.parents.contains_key(&task.id) {
             task.display_id = plans.display_id(task.id)?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Only incoming UIDs need an index: an outgoing link is visible on the

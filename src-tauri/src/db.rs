@@ -1621,7 +1621,6 @@ impl Db {
             .clamp(1, 365);
 
         let analytics = self.get_analytics(window_days, 7)?;
-        let triage = self.get_triage()?;
         let learning_full = self.get_learning_stats().unwrap_or(LearningStats {
             total_corrections: 0,
             importance_bias: 0.0,
@@ -1640,44 +1639,30 @@ impl Db {
             tags: extract_tags(&t.title, &t.description),
         };
 
-        let mut focus_top: Vec<DigestTaskBrief> = Vec::new();
-        let mut seen_focus: HashSet<i64> = HashSet::new();
-        for t in triage
-            .overdue
-            .iter()
-            .chain(triage.due_today.iter())
-            .chain(triage.q1_focus.iter())
-        {
-            if focus_top.len() >= 5 {
-                break;
-            }
-            if seen_focus.insert(t.id) {
-                focus_top.push(to_brief(t));
-            }
-        }
-
-        let today = Local::now().date_naive();
-        let first_day = today - Duration::days(window_days - 1);
-        let window_start = local_midnight_ms(first_day)?;
-        let mut completed_in_win: Vec<Task> = self
-            .get_tasks()?
-            .into_iter()
-            .filter(|t| t.done && t.completed_at.is_some_and(|c| c >= window_start))
-            .collect();
-        completed_in_win.sort_by(|a, b| {
-            b.completed_at
-                .unwrap_or(0)
-                .cmp(&a.completed_at.unwrap_or(0))
-                .then_with(|| b.id.cmp(&a.id))
-        });
-        let completed_highlights: Vec<DigestTaskBrief> =
-            completed_in_win.iter().take(15).map(to_brief).collect();
+        let now = analytics.generated_at;
+        let today = Local.timestamp_millis_opt(now).single().ok_or("无效日期")?.date_naive();
+        let midnight = local_midnight_ms(today.succ_opt().ok_or("无效日期")?)?;
+        let start = local_midnight_ms(today - Duration::days(window_days - 1))?;
+        let (overdue, due_today, promote_candidates_count, cards, n_focus) = {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let (overdue, due_today, promote, focus, completed): (i64,i64,usize,String,String) = tx
+                .query_row(include_str!("../../agent/digest.sql"), params![now, midnight, start],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .map_err(|e| e.to_string())?;
+            let mut ids: Vec<i64> = serde_json::from_str(&focus).map_err(|e|e.to_string())?;
+            let n = ids.len();
+            ids.extend(serde_json::from_str::<Vec<i64>>(&completed).map_err(|e|e.to_string())?);
+            (overdue, due_today, promote, Self::tasks_by_ids_in(&tx, &ids)?, n)
+        };
+        let focus_top = cards.iter().take(n_focus).map(to_brief).collect();
+        let completed_highlights = cards.iter().skip(n_focus).map(to_brief).collect();
 
         let total_pending: i64 = analytics.by_quadrant.values().map(|q| q.pending).sum();
         let summary = DigestSummaryMetrics {
             pending: total_pending,
-            overdue: triage.overdue.len() as i64,
-            due_today: triage.due_today.len() as i64,
+            overdue,
+            due_today,
             created_in_window: analytics.created_in_window,
             completed_in_window: analytics.completed_in_window,
             prev_completed_in_window: analytics.prev_completed_in_window,
@@ -1691,7 +1676,7 @@ impl Db {
         let risk_watch = DigestRiskWatch {
             stale_top: analytics.stale_tasks.into_iter().take(5).collect(),
             procrastination_top: analytics.procrastination_tasks.into_iter().take(5).collect(),
-            promote_candidates_count: triage.promote_candidates.len(),
+            promote_candidates_count,
         };
 
         let top_tags = analytics.by_tag.into_iter().take(8).collect();

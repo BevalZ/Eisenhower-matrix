@@ -9,6 +9,7 @@ import { addAgentNote, applyFields, archiveGroup, createGroup, initFields, isAct
 
 const TASK_COLUMNS = fs.readFileSync(new URL("./task-columns.sql", import.meta.url), "utf8");
 const REFERENCE_NOTES = fs.readFileSync(new URL("./reusable-notes.sql", import.meta.url), "utf8");
+const DIGEST = fs.readFileSync(new URL("./digest.sql", import.meta.url), "utf8");
 const WORKSPACE = fs.readFileSync(new URL("./workspace.sql", import.meta.url), "utf8");
 const WATERMARK = `SELECT MAX(COALESCE((SELECT MAX(updated_at) FROM tasks),0),
   COALESCE((SELECT MAX(updated_at) FROM task_groups),0),COALESCE((SELECT MAX(updated_at) FROM task_comments),0)) AS wm`;
@@ -241,6 +242,7 @@ export function extractTags(title = "", description = "") {
   const out = [];
   const seen = new Set();
   for (const text of [String(title ?? ""), String(description ?? "")]) {
+    if (!text.includes("#")) continue;
     const chars = [...text];
     const len = chars.length;
     let i = 0;
@@ -1262,9 +1264,9 @@ export class AgentTaskDb {
     };
 
     const rows = this.stmt(
-      `SELECT ${TASK_COLUMNS}, deleted_at
+      `SELECT id,title,description,quadrant,done,status,deleted_at,created_at,completed_at,due_at,recurrence
        FROM tasks`,
-    ).all();
+    ).iterate();
 
     for (const row of rows) {
       const isDeleted = row.deleted_at !== null && row.deleted_at !== undefined;
@@ -1272,7 +1274,7 @@ export class AgentTaskDb {
       const isDone = Number(row.done) !== 0;
       if (row.status === "canceled" || (isDeleted && !isDone)) continue;
 
-      const task = rowToTask(row);
+      const task = row;
       const qBucket = byQuad[task.quadrant];
       const hasRec = Boolean(task.recurrence);
       const tags = extractTags(task.title, task.description);
@@ -1460,7 +1462,10 @@ export class AgentTaskDb {
       (a, b) => b.age_days - a.age_days || a.task.quadrant - b.task.quadrant || a.task.id - b.task.id,
     );
 
-    attachPlans(this, [...staleTasks.slice(0, 20), ...procrastinationTasks.slice(0, 15)].map((s) => s.task));
+    // Resolve full workspace fields and plans only for exposed risk cards.
+    const risks = [...staleTasks.slice(0, 20), ...procrastinationTasks.slice(0, 15)];
+    const details = new Map(this.getTasksByIds(risks.map(r => r.task.id)).map(t => [t.id, t]));
+    for (const risk of risks) risk.task = details.get(risk.task.id);
     return {
       generated_at: now,
       window_days: windowDays,
@@ -1500,7 +1505,6 @@ export class AgentTaskDb {
       365,
     );
     const analytics = this.getAnalytics({ days: windowDays, staleDays: 7 });
-    const triage = this.buildTriage();
     const learningFull = this.getLearningStats();
 
     const toBrief = (t) => ({
@@ -1513,27 +1517,15 @@ export class AgentTaskDb {
       tags: extractTags(t.title, t.description),
     });
 
-    const focusTop = [];
-    const seenFocus = new Set();
-    for (const t of [...triage.overdue, ...triage.due_today, ...triage.q1_focus]) {
-      if (focusTop.length >= 5) break;
-      if (!seenFocus.has(t.id)) {
-        seenFocus.add(t.id);
-        focusTop.push(toBrief(t));
-      }
-    }
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const firstDayDate = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (windowDays - 1));
-    const windowStart = firstDayDate.getTime();
-    const completedHighlights = this.filterTasks({
-      done: true,
-      completed_after: windowStart,
-      sort: "completed_desc",
-      limit: 15,
-    }).map(toBrief);
-
+    const today = new Date(analytics.generated_at);
+    const midnight = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+    const firstDay = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (windowDays - 1));
+    const selection = this.stmt(DIGEST).get(analytics.generated_at, midnight.getTime(), firstDay.getTime());
+    const focus = JSON.parse(selection.focus_ids);
+    const completed = JSON.parse(selection.completed_ids);
+    const cards = this.getTasksByIds([...focus, ...completed]).map(toBrief);
+    const focusTop = cards.slice(0, focus.length);
+    const completedHighlights = cards.slice(focus.length);
     const totalPending = Object.values(analytics.by_quadrant).reduce((s, q) => s + q.pending, 0);
 
     return {
@@ -1542,8 +1534,8 @@ export class AgentTaskDb {
       window_days: windowDays,
       summary: {
         pending: totalPending,
-        overdue: triage.overdue.length,
-        due_today: triage.due_today.length,
+        overdue: selection.overdue,
+        due_today: selection.due_today,
         created_in_window: analytics.created_in_window,
         completed_in_window: analytics.completed_in_window,
         prev_completed_in_window: analytics.prev_completed_in_window,
@@ -1558,7 +1550,7 @@ export class AgentTaskDb {
       risk_watch: {
         stale_top: analytics.stale_tasks.slice(0, 5),
         procrastination_top: analytics.procrastination_tasks.slice(0, 5),
-        promote_candidates_count: triage.promote_candidates.length,
+        promote_candidates_count: selection.promote,
       },
       top_tags: analytics.by_tag.slice(0, 8),
       learning: {

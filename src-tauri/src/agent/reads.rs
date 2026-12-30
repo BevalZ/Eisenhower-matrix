@@ -277,21 +277,49 @@ fn query_tasks(
     let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let mut rows = stmt
         .query_map(params_from_iter(binds), crate::db::read_task)
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    planning::attach(conn, &mut rows)?;
+    let Some(p) = page else {
+        let mut all = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        planning::attach(conn, &mut all)?;
+        return Ok((filter_tasks_at(all, q, now), false));
+    };
     let mut query = q.clone();
-    if page.is_some() {
-        query.remove("limit");
+    query.remove("limit");
+    let mut skip = if push_page { 0 } else { p.offset };
+    let mut out = Vec::with_capacity(p.limit);
+    let mut fill = None;
+    // SQLite already ordered the stream. Keep scanning until one additional
+    // matching row is found. A sparse filter can match far past the first page.
+    loop {
+        let mut chunk = rows
+            .by_ref()
+            .take(128)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        if chunk.is_empty() {
+            return Ok((out, false));
+        }
+        if fill.is_none() {
+            fill = Some(planning::plan_reader(conn)?);
+        }
+        if let Some(attach) = &fill {
+            for t in &mut chunk {
+                attach(t)?;
+            }
+        }
+        for task in filter_tasks_at(chunk, &query, now) {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            if out.len() == p.limit {
+                return Ok((out, true));
+            }
+            out.push(task);
+        }
     }
-    let rows = filter_tasks_at(rows, &query, now);
-    if let Some(p) = page {
-        let offset = if push_page { 0 } else { p.offset };
-        let more = rows.len() > offset + p.limit;
-        return Ok((rows.into_iter().skip(offset).take(p.limit).collect(), more));
-    }
-    Ok((rows, false))
 }
 
 pub(super) fn compact_task(t: &Task) -> Value {
@@ -421,6 +449,58 @@ mod tests {
         assert!(view.to_string().len() <= 16384);
         assert_eq!(view["tasks"].as_array().unwrap().len(), 4);
     }
+    #[test]
+    fn sparse_filters_keep_scanning_without_truncating_deep_pages() {
+        let db = Db::open_in_memory().unwrap();
+        let rows: Vec<_> = (0..410)
+            .map(|i| AgentBatchOp {
+                action: "create".into(),
+                title: Some(format!(
+                    "验证 {i} {}",
+                    if i % 135 == 0 {
+                        "#中文"
+                    } else if i % 79 == 0 {
+                        "#other"
+                    } else {
+                        ""
+                    }
+                )),
+                priority: Some(60.),
+                ..Default::default()
+            })
+            .collect();
+        for batch in rows.chunks(90) {
+            db.execute_batch_ops(batch).unwrap();
+        }
+        for tags in ["中文", "other,中文", "无匹配"] {
+            let mut query = Query::from([
+                ("tags".into(), tags.into()),
+                ("actionable".into(), "true".into()),
+            ]);
+            let all = snapshot(&db, |c| collection(c, "/v1/tasks", &query)).unwrap();
+            let ids = |v: &Value| {
+                v["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["id"].clone())
+                    .collect::<Vec<_>>()
+            };
+            query.insert("compact".into(), "true".into());
+            query.insert("limit".into(), "2".into());
+            let mut seen = Vec::new();
+            loop {
+                let page = snapshot(&db, |c| collection(c, "/v1/tasks", &query)).unwrap();
+                seen.extend(ids(&page));
+                if page["next_offset"].is_null() {
+                    break;
+                }
+                query.insert("offset".into(), page["next_offset"].to_string());
+            }
+            assert_eq!(seen, ids(&all));
+        }
+    }
+
     #[test]
     fn consistent_pages_share_a_revision_and_do_not_survive_mutations() {
         let (db, f) = fixture();

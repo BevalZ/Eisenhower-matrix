@@ -3416,3 +3416,28 @@ test("scoped history preserves original rankings, evidence, filtered step counts
     }
   } finally { await client.close(); }
 });
+
+test("digest limits detail reads while preserving triage priorities, ties, recurrence and history order", () => {
+  const db = new AgentTaskDb(":memory:");
+  try {
+    db.executeBatchOps(Array.from({length: 60}, (_,i) => ({
+      action:"create", title: "事项 " + i + " #日报", priority: i % 3 === 0 ? 70 : 50,
+      quadrant: i%4+1, due_at: i<35 ? null : 10000 + i%3, ...(i===42 ? { recurrence:"daily" } : {}),
+    })));
+    db.executeBatchOps(Array.from({length:18},(_,i) => ({action:"complete",id:i+1})));
+    db.executeBatchOps([{action:"delete",id:18},{action:"set_status",id:37,status:"canceled"}]);
+    for (const reduce of [false, true]) {
+      if (reduce) db.conn.exec("UPDATE tasks SET due_at=NULL WHERE id>38");
+      const triage = db.buildTriage();
+      const order = [...new Set([...triage.overdue,...triage.due_today,...triage.q1_focus].map(t=>t.id))].slice(0,5);
+      const completed = db.filterTasks({done:true, sort:"completed_desc",limit:15});
+      const digest = db.getDigest({period:"weekly"});
+      assert.equal(digest.summary.overdue,triage.overdue.length);
+      assert.equal(digest.summary.due_today,triage.due_today.length);
+      assert.equal(digest.risk_watch.promote_candidates_count,triage.promote_candidates.length);
+      assert.deepEqual(digest.focus_top.map(t=>t.id),order);
+      assert.deepEqual(digest.completed_highlights.map(t=>t.id),completed.map(t=>t.id));
+      assert.ok(digest.focus_top.every(t=>t.tags.includes("日报")));
+    }
+  } finally { db.close(); }
+});

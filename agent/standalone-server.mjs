@@ -671,7 +671,7 @@ export class StandaloneAgentServer {
     if (method === "GET" && pathname === "/v1/analytics") {
       const days = query.days ? Number(query.days) : 30;
       const staleDays = query.stale_days ? Number(query.stale_days) : 7;
-      return this.db.getAnalytics({ days, staleDays });
+      return snapshot(this.db, () => this.db.getAnalytics({ days, staleDays }));
     }
 
     if (method === "GET" && pathname === "/v1/learning") {
@@ -681,7 +681,7 @@ export class StandaloneAgentServer {
     if (method === "GET" && pathname === "/v1/digest") {
       const period = query.period || "daily";
       const days = query.days ? Number(query.days) : undefined;
-      return this.db.getDigest({ period, days });
+      return snapshot(this.db, () => this.db.getDigest({ period, days }));
     }
 
     if (method === "GET" && pathname === "/v1/triage") {
