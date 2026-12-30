@@ -1,0 +1,484 @@
+//! One loopback WebDAV file. Callbacks run after the actual request arrives
+//! and before its preconditions are evaluated. No sleeps or real accounts.
+use super::*;
+use crate::models::{AgentBatchOp, NoteInput, Task, TaskInput, TaskRef};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+#[derive(Debug, PartialEq)]
+enum Request {
+    Get(Option<String>),
+    Create,
+    Replace(String),
+}
+use Request::*;
+
+struct Dav {
+    listener: TcpListener,
+    body: Option<String>,
+    version: usize,
+    tags: bool,
+    omit_put_tag: bool,
+    requests: Vec<Request>,
+}
+
+impl Dav {
+    async fn new() -> Self {
+        Self {
+            listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            body: None,
+            version: 0,
+            tags: true,
+            omit_put_tag: false,
+            requests: vec![],
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/tasks.json", self.listener.local_addr().unwrap())
+    }
+
+    fn write(&mut self, body: String) {
+        self.version += 1;
+        self.body = Some(body);
+    }
+
+    fn replace_from(&mut self, db: &Db) {
+        let (snapshot, _) = db.webdav_snapshot(Default::default()).unwrap();
+        self.write(serde_json::to_string(&snapshot).unwrap());
+    }
+
+    fn file(&self) -> SyncEnvelope {
+        serde_json::from_str(self.body.as_deref().unwrap()).unwrap()
+    }
+
+    fn titles(&self) -> Vec<String> {
+        let mut titles: Vec<_> = self
+            .file()
+            .tasks
+            .into_iter()
+            .filter(|t| t.deleted_at.is_none())
+            .map(|t| t.title)
+            .collect();
+        titles.sort();
+        titles
+    }
+
+    async fn round(&mut self, db: &Db) -> SyncResult {
+        self.interleave(db, |_, _| {}).await.unwrap()
+    }
+
+    async fn interleave(
+        &mut self,
+        db: &Db,
+        mut before: impl FnMut(&mut Self, &Request),
+    ) -> Result<SyncResult, String> {
+        self.requests.clear();
+        let url = self.url();
+        let server = async {
+            loop {
+                let (mut socket, _) = self.listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let method = line.split_whitespace().next().unwrap().to_string();
+                let (mut len, mut if_match, mut if_none) = (0usize, None, None);
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let (k, v) = line.split_once(':').unwrap();
+                    match k.to_ascii_lowercase().as_str() {
+                        "content-length" => len = v.trim().parse().unwrap(),
+                        "if-match" => if_match = Some(v.trim().to_string()),
+                        "if-none-match" => if_none = Some(v.trim().to_string()),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                let request = match (method.as_str(), if_match, if_none) {
+                    ("GET", None, tag) => Get(tag),
+                    ("PUT", None, Some(tag)) if tag == "*" => Create,
+                    ("PUT", Some(tag), None) => Replace(tag),
+                    _ => panic!("unexpected or unconditional WebDAV request"),
+                };
+                before(self, &request);
+                assert!(self.requests.len() < 6, "unbounded retries");
+                let current = format!("\"v{}\"", self.version);
+                let status = match &request {
+                    Get(_) if self.body.is_none() => 404,
+                    Get(Some(tag)) if *tag == current => 304,
+                    Get(_) => 200,
+                    Create if self.body.is_some() => 412,
+                    Replace(tag) if self.body.is_none() || (tag != "*" && *tag != current) => 412,
+                    _ => {
+                        self.write(String::from_utf8(body).unwrap());
+                        201
+                    }
+                };
+                self.requests.push(request);
+                let tag = if self.tags && (status == 200 || (status == 201 && !self.omit_put_tag)) {
+                    format!("ETag: \"v{}\"\r\n", self.version)
+                } else {
+                    String::new()
+                };
+                let response = if status == 200 {
+                    self.body.as_deref().unwrap()
+                } else {
+                    ""
+                };
+                let reply = format!("HTTP/1.1 {status} Test\r\n{tag}Content-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        tokio::select! {
+            result = sync(db, &url, "", "") => result,
+            _ = server => unreachable!(),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("WebDAV test timed out"),
+        }
+    }
+}
+
+fn add(db: &Db, title: &str, parent: Option<i64>) -> Task {
+    let mut input = TaskInput {
+        title: title.into(),
+        description: String::new(),
+        quadrant: 1,
+        priority: 50.0,
+        importance_score: 3.0,
+        urgency_score: 3.0,
+        due_at: None,
+        recurrence: None,
+        links: Default::default(),
+        workspace: Default::default(),
+    };
+    input.links.parent_id = parent.map(|id| Some(TaskRef::Id(id)));
+    db.create_task(&input).unwrap()
+}
+
+fn note(db: &Db, id: i64, body: &str) {
+    db.save_note(
+        id,
+        None,
+        Some(NoteInput {
+            body: body.into(),
+            kind: None,
+            reusable: false,
+        }),
+    )
+    .unwrap();
+}
+
+fn task(db: &Db, title: &str) -> Task {
+    db.get_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == title)
+        .unwrap()
+}
+
+fn batch(db: &Db, ops: serde_json::Value) {
+    let ops: Vec<AgentBatchOp> = serde_json::from_value(ops).unwrap();
+    db.execute_batch_ops(&ops).unwrap();
+}
+
+#[tokio::test]
+async fn simultaneous_creation_reloads_the_winning_file_before_writing() {
+    let mut dav = Dav::new().await;
+    let a = Db::open_in_memory().unwrap();
+    let b = Db::open_in_memory().unwrap();
+    add(&a, "A", None);
+    add(&b, "B", None);
+    let result = dav
+        .interleave(&a, |srv, req| {
+            if *req == Create {
+                srv.replace_from(&b);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        dav.requests,
+        [Get(None), Create, Get(None), Replace("\"v1\"".into())]
+    );
+    assert_eq!(result.task_count, 1);
+    assert_eq!(dav.titles(), ["A", "B"]);
+    assert_eq!(dav.round(&b).await.task_count, 1);
+    assert_eq!(dav.requests, [Get(None)]);
+    assert_eq!(b.get_tasks().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn retry_uses_fresh_etag_and_stops_on_a_second_conflict() {
+    let mut dav = Dav::new().await;
+    let a = Db::open_in_memory().unwrap();
+    let b = Db::open_in_memory().unwrap();
+    add(&a, "base", None);
+    dav.round(&a).await;
+    dav.round(&b).await;
+    let previous = a.get_setting(CURSOR).unwrap();
+    add(&a, "local", None);
+    let err = dav
+        .interleave(&a, |srv, req| {
+            if matches!(req, Replace(_)) {
+                add(&b, &format!("peer{}", srv.version), None);
+                srv.replace_from(&b);
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(err.contains("再次"));
+    assert_eq!(
+        dav.requests,
+        [
+            Get(None),
+            Replace("\"v1\"".into()),
+            Get(None),
+            Replace("\"v2\"".into())
+        ]
+    );
+    assert_eq!(dav.titles(), ["base", "peer1", "peer2"]);
+    assert_eq!(a.get_setting(CURSOR).unwrap(), previous);
+    assert_eq!(a.get_tasks().unwrap().len(), 3);
+    assert_eq!(dav.round(&a).await.task_count, 1);
+    assert_eq!(dav.titles(), ["base", "local", "peer1", "peer2"]);
+    assert_eq!(dav.round(&a).await.task_count, 0);
+    assert_eq!(dav.requests, [Get(Some("\"v4\"".into()))]);
+}
+
+#[tokio::test]
+async fn losing_the_etag_on_retry_never_downgrades_to_an_unchecked_write() {
+    let mut dav = Dav::new().await;
+    let db = Db::open_in_memory().unwrap();
+    add(&db, "saved", None);
+    dav.round(&db).await;
+    add(&db, "pending", None);
+    let before = db.get_setting(CURSOR).unwrap();
+    let error = dav
+        .interleave(&db, |srv, req| {
+            if matches!(req, Replace(_)) {
+                srv.tags = false;
+                srv.version += 1;
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(error.contains("版本"));
+    assert_eq!(
+        dav.requests,
+        [Get(None), Replace("\"v1\"".into()), Get(None)]
+    );
+    assert_eq!(dav.titles(), ["saved"]);
+    assert_eq!(db.get_setting(CURSOR).unwrap(), before);
+}
+
+#[tokio::test]
+async fn edit_during_download_survives_a_newer_remote_watermark() {
+    let mut dav = Dav::new().await;
+    let a = Db::open_in_memory().unwrap();
+    let b = Db::open_in_memory().unwrap();
+    add(&a, "base", None);
+    dav.round(&a).await;
+    dav.round(&b).await;
+    add(&b, "remote", None);
+    let (mut future, _) = b.webdav_snapshot(Default::default()).unwrap();
+    future.watermark += 86_400_000;
+    future
+        .tasks
+        .iter_mut()
+        .find(|t| t.title == "remote")
+        .unwrap()
+        .updated_at = future.watermark;
+    dav.write(serde_json::to_string(&future).unwrap());
+
+    let result = dav
+        .interleave(&a, |_, req| {
+            if matches!(req, Get(Some(_))) {
+                add(&a, "local", None);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.task_count, 1);
+    assert_eq!(
+        dav.requests,
+        [Get(Some("\"v1\"".into())), Replace("\"v2\"".into())]
+    );
+    assert!(task(&a, "local").updated_at < future.watermark);
+    assert_eq!(dav.file().watermark, future.watermark);
+    assert_eq!(dav.titles(), ["base", "local", "remote"]);
+    dav.round(&a).await;
+    assert_eq!(dav.requests, [Get(Some("\"v3\"".into()))]);
+}
+
+#[tokio::test]
+async fn local_change_during_304_refetches_the_body_before_uploading() {
+    let mut dav = Dav::new().await;
+    let db = Db::open_in_memory().unwrap();
+    let root = add(&db, "root", None);
+    dav.round(&db).await;
+    dav.interleave(&db, |_, req| {
+        if matches!(req, Get(Some(_))) {
+            note(&db, root.id, "during GET");
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        dav.requests,
+        [
+            Get(Some("\"v1\"".into())),
+            Get(None),
+            Replace("\"v1\"".into())
+        ]
+    );
+    assert_eq!(dav.file().workspace.comments[0].body, "during GET");
+    // Changes confined to groups must also get uploaded.
+    batch(&db, json!([{"action":"create_group","title":"group"}]));
+    dav.round(&db).await;
+    assert_eq!(dav.file().workspace.groups.len(), 1);
+    assert_eq!(dav.file().workspace.groups[0].name, "group");
+}
+
+#[tokio::test]
+async fn writes_during_put_remain_pending_for_the_next_round() {
+    let mut dav = Dav::new().await;
+    let db = Db::open_in_memory().unwrap();
+    let root = add(&db, "root", None);
+    dav.interleave(&db, |_, req| {
+        if *req == Create {
+            note(&db, root.id, "during PUT");
+            add(&db, "child", Some(root.id));
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(dav.titles(), ["root"]);
+    assert!(dav.file().workspace.comments.is_empty());
+    assert_eq!(dav.file().watermark, root.updated_at);
+    assert!(db.sync_watermark().unwrap() > dav.file().watermark);
+    dav.round(&db).await;
+    assert_eq!(dav.requests, [Get(None), Replace("\"v1\"".into())]);
+    assert_eq!(dav.titles(), ["child", "root"]);
+    assert_eq!(dav.file().workspace.comments[0].body, "during PUT");
+    dav.round(&db).await;
+    assert_eq!(dav.requests, [Get(Some("\"v2\"".into()))]);
+}
+
+#[tokio::test]
+async fn older_peer_rows_and_imports_invalidate_the_cache_even_at_equal_watermarks() {
+    let mut dav = Dav::new().await;
+    let db = Db::open_in_memory().unwrap();
+    let peer = Db::open_in_memory().unwrap();
+    add(&peer, "older", None);
+    let rows = peer.sync_snapshot().unwrap();
+    let newer = add(&db, "newer", None);
+    let stamp = newer.updated_at;
+    let backup = db.export_all().unwrap();
+    dav.interleave(&db, |_, req| {
+        if *req == Create {
+            assert_eq!(db.merge_remote(&rows, SYNC_SCHEMA).unwrap(), 1);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(db.sync_watermark().unwrap(), stamp);
+    dav.round(&db).await;
+    assert_eq!(dav.requests, [Get(None), Replace("\"v1\"".into())]);
+    assert_eq!(dav.titles(), ["newer", "older"]);
+    db.import_all(&backup).unwrap();
+    assert_eq!(db.sync_watermark().unwrap(), stamp);
+    assert_eq!(dav.round(&db).await.task_count, 1);
+    assert_eq!(dav.requests, [Get(None)]);
+    assert_eq!(db.get_tasks().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn two_offline_boards_keep_their_numbers_notes_and_deletion_history() {
+    let mut dav = Dav::new().await;
+    let a = Db::open_in_memory().unwrap();
+    let b = Db::open_in_memory().unwrap();
+    let root = add(&a, "root", None);
+    dav.round(&a).await;
+    dav.round(&b).await;
+    let other = task(&b, "root");
+    let left = add(&a, "left", Some(root.id));
+    let right = add(&b, "right", Some(other.id));
+    assert_eq!(left.display_id, "1.1");
+    assert_eq!(right.display_id, "1.1");
+    note(&a, root.id, "A");
+    note(&b, other.id, "B");
+    dav.round(&a).await;
+    dav.round(&b).await;
+    dav.round(&a).await;
+    assert_eq!(dav.requests, [Get(Some("\"v2\"".into()))]);
+    assert_eq!(task(&a, "left").display_id, "1.1");
+    assert_eq!(task(&a, "right").display_id, "1.2");
+    assert_eq!(task(&b, "right").display_id, "1.1");
+    assert_eq!(task(&b, "left").display_id, "1.2");
+    for db in [&a, &b] {
+        let mut notes: Vec<_> = db
+            .notes(task(db, "root").id, false, -1, 0)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.body)
+            .collect();
+        notes.sort();
+        assert_eq!(notes, ["A", "B"]);
+    }
+    a.delete_task(left.id).unwrap();
+    dav.round(&a).await;
+    dav.round(&b).await;
+    assert_eq!(dav.titles(), ["right", "root"]);
+    let deleted = b.get_deleted_tasks().unwrap().remove(0);
+    assert_eq!(deleted.title, "left");
+    assert_eq!(deleted.display_id, "1.2");
+    b.restore_tasks(&[deleted.id]).unwrap();
+    dav.round(&b).await;
+    dav.round(&a).await;
+    assert_eq!(task(&a, "left").display_id, "1.1");
+    assert_eq!(task(&b, "left").display_id, "1.2");
+    let version = dav.version;
+    for db in [&a, &b, &a, &b] {
+        assert_eq!(dav.round(db).await.task_count, 0);
+        assert_eq!(db.get_tasks().unwrap().len(), 3);
+        assert_eq!(task(db, "root").note_count, 2);
+    }
+    assert_eq!(dav.version, version);
+}
+
+#[tokio::test]
+async fn missing_tags_never_reuse_an_old_validator_and_target_changes_reset_it() {
+    let mut dav = Dav::new().await;
+    let db = Db::open_in_memory().unwrap();
+    add(&db, "A", None);
+    dav.round(&db).await;
+    assert!(db.get_setting(CURSOR).unwrap().is_some());
+    dav.omit_put_tag = true;
+    add(&db, "B", None);
+    dav.round(&db).await;
+    assert!(db.get_setting(CURSOR).unwrap().is_none());
+    dav.round(&db).await;
+    assert_eq!(dav.requests, [Get(None)]);
+
+    dav.tags = false;
+    dav.version += 1;
+    dav.round(&db).await;
+    assert!(db.get_setting(CURSOR).unwrap().is_none());
+    add(&db, "C", None);
+    let result = dav.round(&db).await;
+    assert!(result.message.contains("未提供版本号"));
+    assert_eq!(dav.requests, [Get(None), Replace("*".into())]);
+    assert_eq!(dav.titles(), ["A", "B", "C"]);
+
+    dav.tags = true;
+    dav.round(&db).await;
+    assert!(db.get_setting(CURSOR).unwrap().is_some());
+    save_target(&db, &dav.url(), "another-user").unwrap();
+    dav.round(&db).await;
+    assert_eq!(dav.requests, [Get(None)]);
+}

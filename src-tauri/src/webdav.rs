@@ -1,4 +1,21 @@
+use crate::db::{self, Db};
+use crate::models::{SyncEnvelope, SyncResult, SyncTask, WorkspaceData, SYNC_SCHEMA};
+use crate::secrets;
+use std::collections::HashSet;
+
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+// Recheck the full file once after upgrading. Earlier cursors could include
+// edits made during GET that were never part of an upload.
+const CURSOR: &str = "webdav_cursor_v2";
+
+pub fn save_target(db: &Db, url: &str, username: &str) -> Result<(), String> {
+    // ETags are local to the resource. Even unrelated files can share a tag.
+    db.set_settings_batch(&[
+        ("webdav_url", url),
+        ("webdav_username", username),
+        (CURSOR, ""),
+    ])
+}
 
 pub fn validate_url(url: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "WebDAV 地址无效".to_string())?;
@@ -31,13 +48,13 @@ fn status_error(status: reqwest::StatusCode) -> String {
     format!("WebDAV 返回错误: {}{}", status, hint)
 }
 
-pub enum WebdavDownload {
+enum WebdavDownload {
     NotFound,
     NotModified,
     Found { body: String, etag: Option<String> },
 }
 
-pub enum WebdavUpload {
+enum WebdavUpload {
     Uploaded { etag: Option<String> },
     PreconditionFailed,
 }
@@ -50,25 +67,32 @@ fn extract_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Upload a sync payload with optional `If-Match` concurrency protection.
-/// Servers that don't support ETag simply get an unconditional PUT when `if_match` is `None`.
-pub async fn upload_with_etag(
+enum WriteCondition<'a> {
+    Create,
+    Replace(&'a str),
+    // A server without ETags can check existence only. Never use this after a conflict.
+    Existing,
+}
+
+async fn upload(
     url: &str,
     username: &str,
     password: &str,
     body: String,
-    if_match: Option<&str>,
+    condition: WriteCondition<'_>,
 ) -> Result<WebdavUpload, String> {
     validate_url(url)?;
     let client = client()?;
-    let mut req = client
+    let req = client
         .put(url.trim())
         .timeout(TIMEOUT)
         .basic_auth(username, Some(password))
         .header("Content-Type", "application/json");
-    if let Some(tag) = if_match.map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.header(reqwest::header::IF_MATCH, tag);
-    }
+    let req = match condition {
+        WriteCondition::Create => req.header(reqwest::header::IF_NONE_MATCH, "*"),
+        WriteCondition::Replace(tag) => req.header(reqwest::header::IF_MATCH, tag),
+        WriteCondition::Existing => req.header(reqwest::header::IF_MATCH, "*"),
+    };
     let resp = req
         .body(body)
         .send()
@@ -86,7 +110,7 @@ pub async fn upload_with_etag(
 }
 
 /// Download the payload from the WebDAV server with optional `If-None-Match` fast-path.
-pub async fn download_with_etag(
+async fn download_with_etag(
     url: &str,
     username: &str,
     password: &str,
@@ -110,6 +134,9 @@ pub async fn download_with_etag(
         return Ok(WebdavDownload::NotFound);
     }
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if if_none_match.is_none() {
+            return Err("WebDAV 未返回文件内容，请检查服务器后重试".into());
+        }
         return Ok(WebdavDownload::NotModified);
     }
     if !resp.status().is_success() {
@@ -127,3 +154,191 @@ pub async fn download(url: &str, username: &str, password: &str) -> Result<Optio
         WebdavDownload::NotFound | WebdavDownload::NotModified => Ok(None),
     }
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Cursor {
+    etag: String,
+    watermark: i64,
+    revision: i64,
+    ai_saved_at: i64,
+}
+
+impl Cursor {
+    fn current(&self, db: &Db) -> Result<bool, String> {
+        Ok(db.webdav_version()? == (self.watermark, self.revision)
+            && db.ai_config_snapshot()?.3 == self.ai_saved_at)
+    }
+
+    fn save(
+        db: &Db,
+        etag: Option<String>,
+        watermark: i64,
+        revision: i64,
+        ai_saved_at: i64,
+    ) -> Result<(), String> {
+        let Some(etag) = etag else {
+            return db.delete_setting(CURSOR);
+        };
+        let cursor = Self {
+            etag,
+            watermark,
+            revision,
+            ai_saved_at,
+        };
+        db.set_setting(
+            CURSOR,
+            &serde_json::to_string(&cursor).map_err(|e| e.to_string())?,
+        )
+    }
+}
+
+// Compare versions rather than local IDs, child numbers or just the highest timestamp.
+// A remote device's future timestamp can mask a simultaneous local edit. Use the same
+// per-entity identity and version as the merge, including tombstones.
+fn contains_all<T>(remote: &[T], local: &[T], key: fn(&T) -> (&str, i64, &str)) -> bool {
+    if local.len() > remote.len() {
+        return false;
+    }
+    let versions: HashSet<_> = remote.iter().map(key).collect();
+    local.iter().all(|row| versions.contains(&key(row)))
+}
+
+fn covers_snapshot(tasks: &[SyncTask], workspace: &WorkspaceData, local: &SyncEnvelope) -> bool {
+    contains_all(tasks, &local.tasks, |t| {
+        (&t.uid, t.updated_at, &t.updated_by)
+    }) && contains_all(&workspace.groups, &local.workspace.groups, |g| {
+        (&g.uid, g.updated_at, &g.updated_by)
+    }) && contains_all(&workspace.comments, &local.workspace.comments, |n| {
+        (&n.uid, n.updated_at, &n.updated_by)
+    })
+}
+
+pub async fn sync(
+    db: &Db,
+    url: &str,
+    username: &str,
+    password: &str,
+) -> Result<SyncResult, String> {
+    let cursor = db
+        .get_setting(CURSOR)?
+        .and_then(|value| serde_json::from_str::<Cursor>(&value).ok());
+    let mut probe = match cursor.as_ref() {
+        Some(c) if c.current(db)? => Some(c),
+        _ => None,
+    };
+    let mut retried = false;
+    let mut applied = 0;
+    let mut ai_changed = false;
+    loop {
+        // Only the first request may use the cached tag. After a 412 always fetch
+        // the full file, re-merge it and protect the PUT with its new version.
+        let conditional = probe.take();
+        let download = download_with_etag(
+            url,
+            username,
+            password,
+            conditional.map(|c| c.etag.as_str()),
+        )
+        .await?;
+        let (remote_body, remote_etag) = match download {
+            WebdavDownload::NotModified => {
+                // Local edits made while awaiting a 304 still need an upload.
+                if let Some(c) = conditional {
+                    if !c.current(db)? {
+                        continue;
+                    }
+                }
+                return Ok(SyncResult {
+                    success: true,
+                    message: "WebDAV 已是最新，无需传输".into(),
+                    task_count: 0,
+                });
+            }
+            WebdavDownload::NotFound => (None, None),
+            WebdavDownload::Found { body, etag } => (Some(body), etag),
+        };
+
+        let (incoming, schema, remote_ai, workspace) =
+            db::parse_webdav_payload(remote_body.as_deref())?;
+        let missing = remote_body.is_none();
+        drop(remote_body);
+        applied += db.merge_workspace(&incoming, schema, &workspace)?;
+        if let Some(ai) = remote_ai.as_ref() {
+            ai_changed |= secrets::apply_remote_ai(db, ai)?;
+        }
+
+        let ai = secrets::ai_sync_snapshot(db)?;
+        let ai_saved_at = ai.saved_at;
+        let (snapshot, revision) = db.webdav_snapshot(ai)?;
+        let watermark = snapshot.watermark;
+        let ai_note = if ai_changed {
+            "，并更新了 AI 配置"
+        } else {
+            ""
+        };
+        let needs_upload = missing
+            || schema < SYNC_SCHEMA
+            || ai_saved_at > remote_ai.as_ref().map_or(0, |a| a.saved_at)
+            || !covers_snapshot(&incoming, &workspace, &snapshot);
+        if !needs_upload {
+            Cursor::save(db, remote_etag, watermark, revision, ai_saved_at)?;
+            return Ok(SyncResult {
+                success: true,
+                message: if applied == 0 && !ai_changed {
+                    "WebDAV 已是最新，无需上传".into()
+                } else {
+                    format!("同步完成，本机更新了 {applied} 条{ai_note}，远端无需重写")
+                },
+                task_count: applied,
+            });
+        }
+        drop((incoming, workspace));
+        let condition = match (missing, remote_etag.as_deref()) {
+            (true, _) => WriteCondition::Create,
+            (false, Some(tag)) if tag != "*" && !tag.starts_with("W/") => {
+                WriteCondition::Replace(tag)
+            }
+            (false, None) if !retried => WriteCondition::Existing,
+            _ => {
+                return Err(
+                    "WebDAV 无法确认远端文件版本，已停止上传。请检查其他设备的同步状态后重试"
+                        .into(),
+                )
+            }
+        };
+        let uploaded = snapshot
+            .tasks
+            .iter()
+            .filter(|t| t.deleted_at.is_none())
+            .count();
+        let body = serde_json::to_string(&snapshot).map_err(|e| e.to_string())?;
+        drop(snapshot);
+        match upload(url, username, password, body, condition).await? {
+            WebdavUpload::PreconditionFailed if !retried => retried = true,
+            WebdavUpload::PreconditionFailed => {
+                return Err("WebDAV 文件再次被其他设备修改，本机更改尚未上传，请稍后重试".into());
+            }
+            WebdavUpload::Uploaded { etag } => {
+                // Never sample the live database here. Writes during PUT belong
+                // to the next round, even if a peer did not advance the watermark.
+                Cursor::save(db, etag, watermark, revision, ai_saved_at)?;
+                let mut message = if missing {
+                    format!("WebDAV 上还没有数据，已上传 {uploaded} 个任务")
+                } else {
+                    format!("同步完成，本机更新了 {applied} 条{ai_note}，上传了 {uploaded} 个任务")
+                };
+                if !missing && remote_etag.is_none() {
+                    message.push_str("。服务器未提供版本号，请避免多台设备同时同步");
+                }
+                return Ok(SyncResult {
+                    success: true,
+                    message,
+                    task_count: applied,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

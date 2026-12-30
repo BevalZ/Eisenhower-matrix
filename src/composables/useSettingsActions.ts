@@ -60,7 +60,12 @@ export function useSettingsActions() {
   }
 
   async function syncToWebdav(): Promise<SyncResult> {
-    const result = await invoke<SyncResult>("sync_to_webdav");
+    const result = await invoke<SyncResult>("sync_to_webdav").catch(async (error) => {
+      // A failed upload can follow a committed download. Show the merged board
+      // and keep the original sync error even if a refresh also fails.
+      await Promise.allSettled([reloadTasksFully(), loadSettings()]);
+      throw error;
+    });
     await Promise.all([reloadTasksFully(), loadSettings()]);
     return result;
   }

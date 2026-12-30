@@ -387,6 +387,7 @@ impl Db {
         workspace::merge(&tx,&backup.workspace)?;
         tx.execute("DELETE FROM tasks", params![]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM sync_peers", params![]).map_err(|e| e.to_string())?;
+        bump_webdav_revision(&tx)?;
         tx.execute("DELETE FROM task_child_slots", []).map_err(|e| e.to_string())?;
 
         // Reserve explicit suffixes before any insert trigger can take them.
@@ -2286,6 +2287,33 @@ impl Db {
         sync_tasks(&conn)
     }
 
+    /// Read the versions used by a conditional GET without loading the board.
+    pub fn webdav_version(&self) -> Result<(i64, i64), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        Ok((watermark_of(&tx)?, webdav_revision(&tx)?))
+    }
+
+    /// Tasks, tombstones, groups, notes and the cursor must describe the same
+    /// SQLite snapshot, even when the standalone Agent writes on another connection.
+    pub fn webdav_snapshot(&self, ai: SyncAiSettings) -> Result<(SyncEnvelope, i64), String> {
+        let device_id = self.device_id()?;
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let envelope = SyncEnvelope {
+            device_id,
+            tasks: sync_tasks(&tx)?,
+            workspace: workspace::snapshot(&tx, 0, false)?,
+            schema: SYNC_SCHEMA,
+            ai: Some(ai),
+            watermark: watermark_of(&tx)?,
+            since: None,
+            full: true,
+            delta_supported: true,
+        };
+        Ok((envelope, webdav_revision(&tx)?))
+    }
+
     /// Incremental sync slice: every task (including tombstones) with `updated_at > since`.
     pub fn sync_snapshot_since(&self, since: i64) -> Result<Vec<SyncTask>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -2437,6 +2465,7 @@ impl Db {
             // Release the mutex between transactions so foreground task commands can run.
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let before = applied;
             if has_workspace { applied += workspace::merge(&tx,workspace)?; }
             // Only winning changes can reserve numbers. Reserve them all before
             // allocating fallbacks so a collision cannot displace a later sibling.
@@ -2511,6 +2540,9 @@ impl Db {
                 applied += 1;
             }
             planning::validate(&tx)?;
+            if applied > before {
+                bump_webdav_revision(&tx)?;
+            }
             tx.commit().map_err(|e| e.to_string())?;
         }
         if applied > 0 {
@@ -2557,6 +2589,30 @@ fn removed_since(conn: &Connection, since: i64) -> Result<Vec<i64>, String> {
         .query_map(params![since], |row| row.get::<_, i64>(0))
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+// Imports and peer merges can add older rows without raising MAX(updated_at).
+// Persist this revision in their transaction so even a restart or a concurrent
+// WebDAV upload cannot mark those rows as already sent.
+fn bump_webdav_revision(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES ('webdav_revision', '1')
+         ON CONFLICT(key) DO UPDATE SET value = value + 1",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn webdav_revision(conn: &Connection) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'webdav_revision'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(|value| value.unwrap_or_default())
+    .map_err(|e| e.to_string())
 }
 
 /// Largest `updated_at` in the table, tombstones included: the cursor for the next delta.

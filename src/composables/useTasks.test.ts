@@ -114,6 +114,23 @@ describe("task store", () => {
     expect(invoke).toHaveBeenLastCalledWith("get_tasks_delta", { generation: null, watermark: null });
   });
 
+  it("shows a committed WebDAV merge and preserves the upload error on conflict", async () => {
+    const store = (await import("./useTasks")).useTasks();
+    const { syncToWebdav } = (await import("./useSettingsActions")).useSettingsActions();
+    vi.mocked(invoke).mockResolvedValueOnce(snapshot([task(1)]));
+    await store.loadTasks();
+    const conflict = new Error("WebDAV 文件再次被其他设备修改");
+    vi.mocked(invoke).mockClear().mockImplementation((async (command: string) => {
+      if (command === "sync_to_webdav") throw conflict;
+      if (command === "get_tasks_delta") return snapshot([task(1), task(2)]);
+      throw new Error("settings unavailable");
+    }) as never);
+    await expect(syncToWebdav()).rejects.toBe(conflict);
+    expect(invoke).toHaveBeenCalledWith("get_tasks_delta", { generation: null, watermark: null });
+    expect(invoke).toHaveBeenCalledWith("get_settings");
+    expect(store.tasks.value.map(t => t.id)).toEqual([1, 2]);
+  });
+
   it("appends the spawned recurring occurrence when toggle_task_done returns one", async () => {
     const store = (await import("./useTasks")).useTasks();
     const t1 = { ...task(1), recurrence: "daily" };
