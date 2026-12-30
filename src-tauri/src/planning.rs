@@ -442,6 +442,10 @@ pub struct Preview {
     preview: bool,
     provisional_ids: Vec<i64>,
     affected_count: usize,
+    direct_count: usize,
+    unlocked_count: usize,
+    offset: usize,
+    next_cursor: Option<String>,
     changes: Vec<Change>,
 }
 
@@ -498,8 +502,9 @@ pub fn preview_changes(
     before: Vec<Task>,
     after: Vec<Task>,
     result: crate::models::AgentBatchResult,
-    preconditions: crate::batch_guard::Preconditions,
-) -> Preview {
+    mut preconditions: crate::batch_guard::Preconditions,
+    page: crate::batch_guard::PreviewPage,
+) -> Result<Preview, String> {
     let previous: HashMap<_, _> = before.into_iter().map(|t| (t.id, t)).collect();
     let projected: HashMap<_, _> = after.into_iter().map(|t| (t.id, t)).collect();
     let touched: std::collections::HashSet<_> = result
@@ -527,8 +532,15 @@ pub fn preview_changes(
         .collect::<Vec<_>>();
     ids.sort_by_key(|id| !touched.contains(id));
     let affected_count = ids.len();
+    let next_cursor = page.finish(&mut preconditions, affected_count)?;
+    let direct_count = ids.iter().filter(|id| touched.contains(*id)).count();
+    let unlocked_count = ids.iter().filter(|id| {
+        previous.get(*id).is_some_and(|t| blocked(t) && !t.done && t.status != "canceled")
+            && projected.get(*id).is_some_and(Task::actionable)
+    }).count();
     let changes = ids
         .into_iter()
+        .skip(page.offset)
         .take(40)
         .map(|id| {
             let old = previous.get(&id);
@@ -537,11 +549,17 @@ pub fn preview_changes(
                 id,
                 title: next.or(old).unwrap().title.clone(),
                 before: old.map(PreviewState::from),
-                after: next.map(PreviewState::from),
+                after: next.map(|task| {
+                    let mut state = PreviewState::from(task);
+                    if state.group_id.is_some() && state.group_id.as_ref() == result.created_group_ids.first() {
+                        state.group_id = Some("@new".into());
+                    }
+                    state
+                }),
             }
         })
         .collect();
-    Preview {
+    Ok(Preview {
         preconditions,
         preview: true,
         provisional_ids: result
@@ -550,6 +568,10 @@ pub fn preview_changes(
             .chain(result.spawned_tasks.iter().map(|t| t.id))
             .collect(),
         affected_count,
+        direct_count,
+        unlocked_count,
+        offset: page.offset,
+        next_cursor,
         changes,
-    }
+    })
 }

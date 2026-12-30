@@ -178,7 +178,7 @@ function displayId(id, parents) {
 
 // Only describe the touched tasks and their affected neighbors. Provisional
 // IDs exist for this simulation only, never as handles for later writes.
-export function previewChanges(before, after, createdIds, touchedIds) {
+export function previewChanges(before, after, createdIds, touchedIds, page, newGroup) {
   const previous = new Map(before.map((t) => [t.id, t]));
   const projected = new Map(after.map((t) => [t.id, t]));
   const touched = new Set(touchedIds);
@@ -186,7 +186,7 @@ export function previewChanges(before, after, createdIds, touchedIds) {
   const describe = (t) => !t ? null : {
     display_id: t.display_id,
     status: t.status, actionable: isActionable(t), note_count: t.note_count,
-    group_id: t.group_id, archived: t.archived_at != null || t.group_archived_at != null, origin_id: t.origin_id,
+    group_id: newGroup && t.group_id === newGroup ? "@new" : t.group_id, archived: t.archived_at != null || t.group_archived_at != null, origin_id: t.origin_id,
     state: t.status === "canceled" ? "canceled" : t.done ? "done" : t.plan?.blocked_by_ids.length ? "blocked" : "ready",
     quadrant: t.quadrant, priority: t.priority, due_at: t.due_at, plan: t.plan,
   };
@@ -201,6 +201,9 @@ export function previewChanges(before, after, createdIds, touchedIds) {
   changes.sort((a, b) => Number(touched.has(b.id)) - Number(touched.has(a.id)) || a.id - b.id);
   return {
     preview: true, provisional_ids: createdIds,
-    affected_count: changes.length, changes: changes.slice(0, 40),
+    affected_count: changes.length, offset: page.offset, next_cursor: page.finish(changes.length),
+    direct_count: changes.filter(c => touched.has(c.id)).length,
+    unlocked_count: changes.filter(c => c.before?.state === "blocked" && c.after?.actionable).length,
+    changes: changes.slice(page.offset, page.offset + 40),
   };
 }

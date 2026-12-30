@@ -608,8 +608,8 @@ fn proposal_ops(proposals: &[AgentProposal]) -> Vec<AgentBatchOp> {
     }).collect()
 }
 
-pub fn preview_proposals(db: &Db, proposals: &[AgentProposal]) -> Result<crate::planning::Preview, String> {
-    db.preview_batch_ops(&proposal_ops(proposals))
+pub fn preview_proposals(db: &Db, proposals: &[AgentProposal], cursor: Option<&str>) -> Result<crate::planning::Preview, String> {
+    db.preview_page(&proposal_ops(proposals), cursor)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -759,7 +759,14 @@ struct RestoreApiInput {
 }
 
 #[derive(Debug, Deserialize)]
+struct PopupPreviewInput {
+    accepted_proposals: Vec<AgentProposal>,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct BatchOpsApiInput {
+    cursor: Option<String>,
     ops: Vec<AgentBatchOp>,
     preconditions: Option<crate::batch_guard::Preconditions>,
     idempotency_key: Option<String>,
@@ -866,6 +873,7 @@ async fn dispatch_bridge(
                 "compact_tasks": true,
                 "task_workspace": true,
                 "guarded_batches": true,
+                "preview_pages": true,
                 "agent_reads": true,
                 "durable_reviews": true,
                 "popup_visible": popup_visible,
@@ -1027,7 +1035,7 @@ async fn dispatch_bridge(
 
         ("POST", "/v1/tasks/preview") => {
             let body: BatchOpsApiInput = serde_json::from_slice(&req.body).map_err(err_400)?;
-            serde_json::to_value(db.preview_batch_ops(&body.ops).map_err(err_400)?).map_err(err_500)
+            serde_json::to_value(db.preview_page(&body.ops, body.cursor.as_deref()).map_err(err_400)?).map_err(err_500)
         }
 
         ("POST", "/v1/tasks/batch") => {
@@ -1053,8 +1061,8 @@ async fn dispatch_bridge(
         }
 
         ("POST", "/v1/popup/preview") => {
-            let input: AgentPopupSubmitInput = serde_json::from_slice(&req.body).map_err(err_400)?;
-            let preview = preview_proposals(db, &input.accepted_proposals).map_err(err_400)?;
+            let input: PopupPreviewInput = serde_json::from_slice(&req.body).map_err(err_400)?;
+            let preview = preview_proposals(db, &input.accepted_proposals, input.cursor.as_deref()).map_err(err_400)?;
             serde_json::to_value(preview).map_err(err_500)
         }
 
@@ -1791,6 +1799,53 @@ mod tests {
         }
         db.restore_tasks(&[3]).unwrap();
         assert_eq!(db.get_task(4).unwrap().unwrap().plan.unwrap().blocked_by_ids, vec![3]);
+    }
+
+    #[test]
+    fn large_preview_requires_every_page_and_an_unchanged_board() {
+        let db = Db::open_in_memory().unwrap();
+        let ops: Vec<AgentBatchOp> = serde_json::from_value(json!([{"action":"complete","id":1}])).unwrap();
+        let initial: Vec<AgentBatchOp> = serde_json::from_value(json!([{"action":"create","title":"验收"}])).unwrap();
+        db.execute_batch_ops(&initial).unwrap();
+        let mut count = 1;
+        for total in [39,40,41,121] {
+            let downstream = (count..total).map(|_| serde_json::from_value::<AgentBatchOp>(
+                json!({"action":"create","title":"部署","depends_on_ids":[1]})).unwrap()).collect::<Vec<_>>();
+            db.execute_batch_ops(&downstream).unwrap();
+            count = total;
+            let mut ids = vec![];
+            let mut page = db.preview_batch_ops(&ops).unwrap();
+            loop {
+                let result = serde_json::to_value(&page).unwrap();
+                assert_eq!(result["direct_count"],1);
+                assert_eq!(result["unlocked_count"],total-1);
+                assert_eq!(result["offset"],ids.len());
+                ids.extend(result["changes"].as_array().unwrap().iter().map(|v| v["id"].as_i64().unwrap()));
+                let Some(cursor) = result["next_cursor"].as_str() else { break };
+                let err = db.commit_batch(&ops,Some(&page.preconditions),Some("preview")).unwrap_err();
+                assert!(err.contains("INCOMPLETE_PREVIEW"));
+                assert!(db.preview_page(&initial,Some(cursor)).is_err());
+                page = db.preview_page(&ops,Some(cursor)).unwrap();
+            }
+            assert_eq!(ids, (1..=total).collect::<Vec<i64>>());
+            assert!(!db.get_task(1).unwrap().unwrap().done);
+            if total == 41 {
+                db.execute_batch_ops(&initial).unwrap();
+                count += 1;
+                let err = db.commit_batch(&ops,Some(&page.preconditions),Some("preview")).unwrap_err();
+                assert!(err.contains("STALE_PREVIEW"));
+                // One extra task without a dependency, link it for the next iteration.
+                let link: Vec<AgentBatchOp> = serde_json::from_value(json!([
+                    {"action":"update","id":count,"depends_on_ids":[1]}])).unwrap();
+                db.execute_batch_ops(&link).unwrap();
+            }
+            if total == 121 {
+                for _ in 0..2 {
+                    let done = db.commit_batch(&ops,Some(&page.preconditions),Some("preview")).unwrap();
+                    assert_eq!(done.updated_ids, [1]);
+                }
+            }
+        }
     }
 
     #[test]

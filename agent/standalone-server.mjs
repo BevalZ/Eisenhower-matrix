@@ -304,22 +304,32 @@ async function send(action) {
   banner.style.display = "block";
   try {
     document.querySelectorAll("input[data-p]").forEach(el => el.disabled = true);
-    if (accepted.length && !preview) {
+    if (accepted.length && (!preview || preview.next_cursor)) {
       const result = await api("/v1/popup/preview", {
-        method: "POST", body: JSON.stringify({ accepted_proposals: accepted })
+        method: "POST", body: JSON.stringify({ accepted_proposals: accepted, cursor: preview?.next_cursor })
       });
       if (!result.preconditions) throw new Error("请升级并重启 Bridge 后再审核");
       commitKey ||= crypto.randomUUID();
-      preview = result;
+      const previous = preview?.changes ?? [];
+      const changes = previous.concat(result.changes);
+      if ((result.offset ?? 0) !== previous.length || new Set(changes.map(c => c.id)).size !== changes.length ||
+          (preview && (preview.affected_count !== result.affected_count || preview.preconditions.request !== result.preconditions.request)) ||
+          changes.length > result.affected_count || !!result.next_cursor !== (changes.length < result.affected_count)) {
+        throw new Error("预演页不完整，请重新预演");
+      }
+      preview = { ...result, changes };
       summary.hidden = false;
-      summary.textContent = "影响 " + result.affected_count + " 个任务" + result.changes.map(c =>
+      if (!previous.length) summary.replaceChildren();
+      const part = document.createElement("div");
+      part.textContent = "影响 " + result.affected_count + " 项 · 直接修改 " + result.direct_count +
+        " 项 · 解锁 " + result.unlocked_count + " 项 · 已查看 " + changes.length + " 项" + result.changes.map(c =>
         "\\n#" + (c.after?.display_id || c.before?.display_id || c.id) + " " + c.title + " · " +
         (!c.after ? "移入回收站" : c.after.state === "blocked" ? "有阻塞" : c.after.actionable ? "可推进" : c.after.status)
       ).join("");
-      confirmButton.disabled = result.affected_count > result.changes.length;
-      confirmButton.textContent = confirmButton.disabled ? "请缩小范围后再预演" : "确认应用并回复";
+      summary.appendChild(part);
+      confirmButton.textContent = result.next_cursor ? "查看下一页" : "确认应用并回复";
       banner.textContent = state.message || "请核对预演结果";
-      summary.scrollIntoView({ block: "nearest" });
+      part.scrollIntoView({ block: "start" });
       return;
     }
     const result = await api("/v1/popup/submit", {
@@ -344,6 +354,7 @@ async function send(action) {
       resetPreview();
     }
   } catch (error) {
+    if (preview?.next_cursor) resetPreview();
     banner.textContent = error.message;
   } finally {
     document.querySelectorAll("input[data-p]").forEach(el => el.disabled = false);
@@ -626,6 +637,7 @@ export class StandaloneAgentServer {
         compact_tasks: true,
         task_workspace: true,
         guarded_batches: true,
+        preview_pages: true,
         agent_reads: true,
         durable_reviews: true,
         url: this.url,
@@ -746,9 +758,9 @@ export class StandaloneAgentServer {
     }
 
     if (method === "POST" && pathname === "/v1/popup/preview") {
-      const { accepted_proposals } = await readJsonBody(req);
+      const { accepted_proposals, cursor } = await readJsonBody(req);
       if (!Array.isArray(accepted_proposals)) throw new Error("accepted_proposals 必须是数组");
-      return this.db.executeBatchOps(this.db.proposalOps(accepted_proposals), true);
+      return this.db.executeBatchOps(this.db.proposalOps(accepted_proposals), true, { cursor });
     }
 
     if (method === "POST" && pathname === "/v1/popup") {

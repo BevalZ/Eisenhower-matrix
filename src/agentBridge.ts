@@ -33,7 +33,7 @@ export interface AgentPopupTransport {
   toggleTaskDone(id: number): Promise<void>;
   moveTaskQuadrant(task: Task, quadrant: Quadrant): Promise<void>;
   deleteTask(id: number): Promise<void>;
-  previewPopup(proposals: AgentProposal[]): Promise<PreviewResult>;
+  previewPopup(proposals: AgentProposal[], cursor?: string): Promise<PreviewResult>;
   submitPopup(input: AgentPopupSubmitInput): Promise<AgentPopupSubmission>;
   closePopup(): Promise<void>;
   expandToMain(): Promise<void>;
@@ -281,10 +281,10 @@ export function createHttpTransport(baseUrl: string, token: string): AgentPopupT
     async deleteTask(id) {
       await request(`/v1/tasks/${id}`, { method: "DELETE" });
     },
-    async previewPopup(proposals) {
+    async previewPopup(proposals, cursor) {
       return request<PreviewResult>("/v1/popup/preview", {
         method: "POST",
-        body: JSON.stringify({ accepted_proposals: proposals }),
+        body: JSON.stringify({ accepted_proposals: proposals, cursor }),
       });
     },
     async submitPopup(input) {
@@ -394,8 +394,8 @@ export function createTauriTransport(): AgentPopupTransport {
     async deleteTask(id) {
       await invoke("delete_task", { id });
     },
-    async previewPopup(proposals) {
-      return invoke<PreviewResult>("preview_agent_popup_result", { proposals });
+    async previewPopup(proposals, cursor) {
+      return invoke<PreviewResult>("preview_agent_popup_result", { proposals, cursor });
     },
     async submitPopup(input) {
       return await invoke<AgentPopupSubmission>("submit_agent_popup_result", { input });

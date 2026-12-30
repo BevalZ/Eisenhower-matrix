@@ -3274,3 +3274,82 @@ test("receipt write failure rolls back tasks, idempotency and revision in the sa
     assert.equal(db.getTasks().length,1);
   } finally {await client.close();}
 });
+
+test("39, 40, 41 and 121 preview impacts are complete, bound to a snapshot and applied once", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const ops = [{ action: "complete", id: 1 }];
+  const project = cursor => tool("preview_changes", { ops, cursor });
+  const commit = preconditions => tool("batch_mutate", { ops, preconditions, idempotency_key: "pages" });
+  try {
+    await tool("batch_mutate", { ops: [{ action: "create", title: "核对" }] });
+    let count = 1;
+    for (const total of [39, 40, 41, 121]) {
+      await tool("batch_mutate", { ops: Array.from({ length: total - count }, () =>
+        ({ action: "create", title: "下游" + ++count, depends_on_ids: [1] })) });
+      let page = await project();
+      assert.equal(page.affected_count, total);
+      assert.equal(page.direct_count, 1);
+      assert.equal(page.unlocked_count, total - 1);
+      assert.equal(page.changes.length, Math.min(total, 40));
+      const cursor = page.next_cursor;
+      const ids = [];
+      for (;;) {
+        assert.equal(page.offset, ids.length);
+        ids.push(...page.changes.map(c => c.id));
+        if (!page.next_cursor) break;
+        await assert.rejects(commit(page.preconditions), /INCOMPLETE_PREVIEW/);
+        await client.close();
+        page = await project(page.next_cursor);
+      }
+      assert.deepEqual(ids, Array.from({ length: total }, (_, i) => i + 1));
+      assert.equal((await tool("list_tasks", { ids: [1] })).count, 1);
+      if (total > 40) {
+        await assert.rejects(project(cursor + "x"), /STALE_PREVIEW/);
+        await assert.rejects(tool("preview_changes", { ops: [{ action: "complete", id: 2 }], cursor }), /STALE_PREVIEW/);
+        const peer = new AgentTaskDb(dbPath);
+        try { peer.executeBatchOps([{ action: "update", id: total, priority: 98 }]); } finally { peer.close(); }
+        await assert.rejects(project(cursor), /STALE_PREVIEW/);
+        await assert.rejects(commit(page.preconditions), /STALE_PREVIEW/);
+      }
+    }
+    let page = await project();
+    while (page.next_cursor) page = await project(page.next_cursor);
+    const done = await commit(page.preconditions);
+    assert.deepEqual(done.updated_ids, [1]);
+    assert.deepEqual(await commit(page.preconditions), done);
+    assert.equal((await tool("list_tasks", { actionable: true })).count, 120);
+  } finally { await client.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("popup paged creation rejects expired, incomplete or edited selections and replays the final review", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const post = (path, body) => client.call("/v1/popup" + path, { method: "POST", body });
+  try {
+    const accepted_proposals = [{ action: "create_group", title: "新计划" }, ...Array.from({ length: 41 },
+      (_, i) => ({ action: "create", title: "任务" + i, group_id: "@new" }))];
+    const { session_id } = await post("", { proposals: accepted_proposals, no_browser: true });
+    const first = await post("/preview", { accepted_proposals });
+    const cursor = first.next_cursor;
+    const submit = preconditions => post("/submit", { session_id, accepted_proposals, preconditions,
+      idempotency_key: "review.pages" });
+    assert.match((await submit(first.preconditions)).errors[0], /INCOMPLETE_PREVIEW/);
+    await assert.rejects(post("/preview", { accepted_proposals: accepted_proposals.slice(1), cursor }), /STALE_PREVIEW/);
+    const last = await post("/preview", { accepted_proposals, cursor });
+    assert.equal(last.changes[0].after.group_id, "@new");
+    assert.equal(last.changes[0].id, 41);
+    assert.equal(last.next_cursor, null);
+    const now = Date.now;
+    try {
+      Date.now = () => now() + 901000;
+      await assert.rejects(post("/preview", { accepted_proposals, cursor }), /STALE_PREVIEW/);
+      assert.match((await submit(last.preconditions)).errors[0], /STALE_PREVIEW/);
+    } finally { Date.now = now; }
+    assert.equal((await client.call("/v1/groups")).count, 0);
+    const result = await submit(last.preconditions);
+    assert.equal(result.applied_count, 42);
+    assert.deepEqual(await submit(last.preconditions), result);
+    assert.equal((await client.call("/v1/groups")).count, 1);
+  } finally { await client.close(); }
+});

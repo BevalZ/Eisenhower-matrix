@@ -80,10 +80,10 @@ async fn save_task_note(id:i64,edit:Option<(String,i64,String)>,note:Option<Note
 }
 
 #[tauri::command]
-async fn workspace_batch(ops: Vec<AgentBatchOp>, preview: bool, preconditions: Option<batch_guard::Preconditions>,
+async fn workspace_batch(ops: Vec<AgentBatchOp>, preview: bool, cursor: Option<String>, preconditions: Option<batch_guard::Preconditions>,
     idempotency_key: Option<String>, state:tauri::State<'_,AppState>) -> Result<serde_json::Value,String> {
     run_db(state, move |db| {
-        if preview { serde_json::to_value(db.preview_batch_ops(&ops)?) }
+        if preview { serde_json::to_value(db.preview_page(&ops, cursor.as_deref())?) }
         else { serde_json::to_value(db.commit_batch(&ops, preconditions.as_ref(), idempotency_key.as_deref())?) }.map_err(|e|e.to_string())
     }).await
 }
@@ -810,9 +810,10 @@ fn get_agent_popup_state(state: tauri::State<AppState>) -> AgentPopupPayload {
 #[tauri::command]
 async fn preview_agent_popup_result(
     proposals: Vec<AgentProposal>,
+    cursor: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<planning::Preview, String> {
-    run_db(state, move |db| agent::preview_proposals(db, &proposals)).await
+    run_db(state, move |db| agent::preview_proposals(db, &proposals, cursor.as_deref())).await
 }
 
 #[tauri::command]

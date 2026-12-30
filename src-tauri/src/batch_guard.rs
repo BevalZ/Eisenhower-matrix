@@ -82,10 +82,92 @@ pub fn preconditions(conn: &Connection, ops: &[AgentBatchOp]) -> Result<Precondi
     })
 }
 
+const PAGE: &str = "预演分页";
+const STALE: &str = "STALE_PREVIEW 预演已变化或过期，请从第一页重新预演";
+
+/// Re-run a rollback-only projection while its board and operation set are
+/// unchanged. Use a versions entry so old bridges also reject incomplete pages.
+pub struct PreviewPage {
+    mark: String,
+    pub started: i64,
+    pub offset: usize,
+}
+
+impl PreviewPage {
+    pub fn new(
+        conn: &Connection,
+        guard: &Preconditions,
+        cursor: Option<&str>,
+        commit: bool,
+    ) -> Result<Self, String> {
+        let mark = conn
+            .query_row("SELECT epoch||'.'||rev FROM agent_revision", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut page = Self {
+            mark,
+            started: now,
+            offset: 0,
+        };
+        if let Some(cursor) = cursor {
+            let mut parts = cursor.split('.').skip(2);
+            page.started = parts.next().and_then(|n| n.parse().ok()).ok_or(STALE)?;
+            page.offset = parts.next().and_then(|n| n.parse().ok()).ok_or(STALE)?;
+            if !(now - 900_000..=now).contains(&page.started)
+                || commit != (page.offset == 0)
+                || page.offset % 40 != 0
+                || cursor != page.ticket(guard, page.offset)
+            {
+                return Err(STALE.into());
+            }
+        }
+        Ok(page)
+    }
+
+    fn ticket(&self, guard: &Preconditions, offset: usize) -> String {
+        let prefix = format!("{}.{}.{offset}", self.mark, self.started);
+        format!(
+            "{prefix}.{}",
+            digest(&format!("{prefix}.{}", guard.request))
+        )
+    }
+
+    pub fn finish(
+        &self,
+        guard: &mut Preconditions,
+        total: usize,
+    ) -> Result<Option<String>, String> {
+        if self.offset != 0 && self.offset >= total {
+            return Err(STALE.into());
+        }
+        let next = (self.offset + 40 < total).then(|| self.ticket(guard, self.offset + 40));
+        if total > 40 {
+            let value = if next.is_some() {
+                "pending".into()
+            } else {
+                self.ticket(guard, 0)
+            };
+            guard.versions.insert(PAGE.into(), value);
+        }
+        Ok(next)
+    }
+}
+
 impl Preconditions {
-    pub fn verify(&self, actual: &Self) -> Result<(), String> {
+    pub fn verify(&self, conn: &Connection, mut actual: Self) -> Result<Option<i64>, String> {
         if self.request != actual.request {
             return Err("操作内容已变化，请重新预演并确认".into());
+        }
+        let mut projected_at = None;
+        if let Some(value) = self.versions.get(PAGE) {
+            if value == "pending" {
+                return Err("INCOMPLETE_PREVIEW 请先查看全部预演页再确认".into());
+            }
+            let page = PreviewPage::new(conn, &actual, Some(value), true)?;
+            projected_at = Some(page.started);
+            actual.versions.insert(PAGE.into(), value.clone());
         }
         let mut changed = self
             .versions
@@ -103,7 +185,7 @@ impl Preconditions {
                 changed.join("、")
             ));
         }
-        Ok(())
+        Ok(projected_at)
     }
 }
 

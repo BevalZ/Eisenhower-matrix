@@ -139,7 +139,7 @@ function printHelp() {
   toggle <id>                 切换任务完成状态
   delete <id>                 删除任务（软删除）
   restore <id...>             从回收站恢复一个或多个软删除任务
-  preview                     只读预演同一组 --ops，检查阻塞与优先级变化
+  preview                     只读预演同一组 --ops，用 --cursor 续读全部影响，确认后仅提交末页条件
   batch                       单事务执行 --ops '<json array>'，可传 --preconditions '<预演返回的对象>' 和 --idempotency-key 唯一键
   history <id>                查看单个任务的行为轨迹（延期、跨象限移动、返工重开；--limit N）
   stats                       查看基础统计摘要
@@ -457,6 +457,7 @@ async function main() {
         }
         const ops = JSON.parse(flags.ops);
         const options = {};
+        if (cmd === "preview") options.cursor = flags.cursor;
         if (cmd === "batch") {
           if (flags.preconditions !== undefined) {
             options.preconditions = JSON.parse(flags.preconditions);

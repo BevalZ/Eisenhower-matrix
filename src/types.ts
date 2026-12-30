@@ -284,6 +284,10 @@ export interface PreviewResult {
   preconditions: BatchPreconditions;
   provisional_ids: number[];
   affected_count: number;
+  direct_count?: number;
+  unlocked_count?: number;
+  next_cursor?: string | null;
+  offset?: number;
   changes: { id: number; title: string; before: PreviewState | null; after: PreviewState | null }[];
 }
 

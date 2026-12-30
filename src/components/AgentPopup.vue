@@ -2,6 +2,7 @@
 import { numberOf, parentNumber, taskNumber } from "../taskNumber";
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import BatchPreview from "./BatchPreview.vue";
+import { appendPreview } from "../previewPages";
 import {
   filterPopupTasks,
   formatTasksForAgent,
@@ -278,15 +279,21 @@ async function sendToAgent(action: "submitted" | "cancelled" | "message") {
   errorMsg.value = "";
   try {
     const isReviewSubmit = action === "submitted" && activeTab.value === "review" && proposals.value.length > 0;
-    if (isReviewSubmit && (missingRef.value || truncated.value)) return;
+    if (isReviewSubmit && missingRef.value) return;
     const accepted = isReviewSubmit ? selectedChanges.value : [];
     const rejectedCount = isReviewSubmit ? proposals.value.length - accepted.length : 0;
-    if (accepted.length && !preview.value) {
-      const result = await transport.previewPopup(accepted);
-      if (accepted !== selectedChanges.value) return;
-      if (!result.preconditions) throw new Error("请升级并重启 Bridge 后再审核");
-      commitKey ||= crypto.randomUUID();
-      preview.value = result;
+    if (accepted.length && (!preview.value || truncated.value)) {
+      const prior = preview.value;
+      try {
+        const result = await transport.previewPopup(accepted, prior?.next_cursor ?? undefined);
+        if (accepted !== selectedChanges.value || prior !== preview.value) return;
+        preview.value = appendPreview(prior, result);
+        commitKey ||= crypto.randomUUID();
+      } catch (err) {
+        if (accepted !== selectedChanges.value) return;
+        preview.value = undefined;
+        throw err;
+      }
       return;
     }
 
@@ -641,7 +648,7 @@ onUnmounted(() => {
           <p v-if="item.description" class="proposal-desc">{{ item.description }}</p>
           <p v-if="item.reason" class="task-note"><strong>Agent</strong> {{ item.reason }}</p>
         </article>
-        <BatchPreview v-if="preview" :preview="preview" :tasks="taskIndex" />
+        <BatchPreview v-if="preview" :preview="preview" :tasks="taskIndex" :busy="submitting" @more="sendToAgent('submitted')" />
       </fieldset>
 
       <!-- Board & Pick modes -->
@@ -848,7 +855,7 @@ onUnmounted(() => {
             :disabled="submitting || !!missingRef || truncated"
             @click="sendToAgent('submitted')"
           >
-            {{ !acceptedProposals.length ? '全部跳过并回复' : preview ? '确认应用 (' + acceptedProposals.length + ') 并回复' : '预演变更 (' + acceptedProposals.length + ')' }}
+            {{ !acceptedProposals.length ? '全部跳过并回复' : truncated ? '请先查看剩余影响' : preview ? '确认应用 (' + acceptedProposals.length + ') 并回复' : '预演变更 (' + acceptedProposals.length + ')' }}
           </button>
           <button
             v-else

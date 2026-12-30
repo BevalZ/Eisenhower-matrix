@@ -15,6 +15,10 @@ function checkBridgeSupport(endpoint, path, body) {
       ["consistent", "cursor", "uids", "include_uid"].some(k=>query.has(k)))) {
     throw new Error("UNSUPPORTED 当前 Bridge 不支持简报、稳定编号或一致分页，请升级并重启。");
   }
+  if (!endpoint.previewPages && ((route.endsWith("/preview") && body?.cursor != null) ||
+      body?.preconditions?.versions?.["预演分页"] != null)) {
+    throw new Error("UNSUPPORTED 当前 Bridge 不支持分页预演，请升级并重启。");
+  }
   if (!endpoint.guardedBatches && (body?.preconditions != null || body?.idempotency_key != null)) {
     throw new Error("当前 Bridge 不支持预演版本检查和幂等提交，请升级并重启。");
   }
@@ -167,7 +171,7 @@ async function tryLaunchDesktopApp() {
     const disc = readDiscovery();
     if (disc) {
       const ok = await probeBridge(disc.url, disc.token);
-      if (ok) return { url: disc.url, token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, agentReads: ok.agent_reads, guardedBatches: ok.guarded_batches };
+      if (ok) return { url: disc.url, token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, agentReads: ok.agent_reads, previewPages: ok.preview_pages, guardedBatches: ok.guarded_batches };
     }
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -208,6 +212,7 @@ export class EisenhowerBridgeClient {
           this.endpoint.compactTasks = ok.compact_tasks;
           this.endpoint.taskWorkspace = ok.task_workspace;
           this.endpoint.agentReads = ok.agent_reads;
+          this.endpoint.previewPages = ok.preview_pages;
           this.endpoint.guardedBatches = ok.guarded_batches;
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
@@ -224,7 +229,7 @@ export class EisenhowerBridgeClient {
       if (envUrl) {
         const ok = await probeBridge(envUrl, envToken);
         if (ok) {
-          this.endpoint = { url: envUrl.replace(/\/+$/, ""), token: envToken, mode: ok.mode || "remote", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, agentReads: ok.agent_reads, guardedBatches: ok.guarded_batches };
+          this.endpoint = { url: envUrl.replace(/\/+$/, ""), token: envToken, mode: ok.mode || "remote", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, agentReads: ok.agent_reads, previewPages: ok.preview_pages, guardedBatches: ok.guarded_batches };
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
         }
@@ -235,7 +240,7 @@ export class EisenhowerBridgeClient {
       if (disc) {
         const ok = await probeBridge(disc.url, disc.token);
         if (ok) {
-          this.endpoint = { url: disc.url.replace(/\/+$/, ""), token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, agentReads: ok.agent_reads, guardedBatches: ok.guarded_batches };
+          this.endpoint = { url: disc.url.replace(/\/+$/, ""), token: disc.token, mode: ok.mode || "tauri", taskPlanning: ok.task_planning, compactTasks: ok.compact_tasks, taskWorkspace: ok.task_workspace, agentReads: ok.agent_reads, previewPages: ok.preview_pages, guardedBatches: ok.guarded_batches };
           this.endpointVerifiedAt = Date.now();
           return this.endpoint;
         }
@@ -266,6 +271,7 @@ export class EisenhowerBridgeClient {
       taskWorkspace: true,
       guardedBatches: true,
       agentReads: true,
+      previewPages: true,
     };
     this.endpointVerifiedAt = Date.now();
     return this.endpoint;

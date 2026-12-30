@@ -5,6 +5,7 @@ import { collectSources, draftHistory, similarCompleted, suggestedSteps } from "
 import { useWorkspace } from "../composables/useWorkspace";
 import HistoryDependencies from "./HistoryDependencies.vue";
 import BatchPreview from "./BatchPreview.vue";
+import { appendPreview } from "../previewPages";
 import { useTasks } from "../composables/useTasks";
 import type { TaskGroup } from "../taskWorkspace";
 import type { Task, Quadrant, PreviewResult } from "../types";
@@ -169,12 +170,13 @@ async function submit() {
   busy.value = true;
   error.value = "";
   try {
-    if (!preview.value) {
+    if (!preview.value || preview.value.next_cursor) {
       const current = draft.value;
-      const result = await previewBatch(current.ops);
-      if (current !== draft.value) return;
+      const prior = preview.value;
+      const result = await previewBatch(current.ops, prior?.next_cursor ?? undefined);
+      if (current !== draft.value || prior !== preview.value) return;
+      preview.value = appendPreview(prior, result);
       commitKey ||= crypto.randomUUID();
-      preview.value = result;
     } else {
       if (preview.value.affected_count > preview.value.changes.length) return;
       const result = await applyBatch(draft.value.ops, preview.value.preconditions, commitKey);
@@ -236,7 +238,7 @@ async function submit() {
           </div>
           <p>只带入选中的步骤和内部关系。新任务为待处理，旧日期、周期和备注不会复制。</p>
           <template v-if="rows.length > pageSize">
-            <p>共 {{ rows.length }} 步，已选 {{ chosen.length }} 步。每次预演最多显示 40 个受影响任务，请按需缩小范围。</p>
+            <p>共 {{ rows.length }} 步，已选 {{ chosen.length }} 步。预演每页显示 40 项，查看全部影响后即可确认。</p>
             <input type="search" v-model="stepQuery" placeholder="按原标题或 #编号筛选" aria-label="筛选历史步骤" />
             <div class="pages">
               <button class="link" :disabled="!stepPage" @click="stepPage--">上一页</button>
@@ -267,7 +269,7 @@ async function submit() {
           <HistoryDependencies v-if="selection.missing.length" :missing="selection.missing" :tasks="byId"
             :target-id="target?.id" :source-ids="sourceIds" v-model="replacements" v-model:release="releaseMissing" />
           <p v-if="!draft.ops.length">{{ draft.message }}</p>
-          <BatchPreview v-if="preview" :preview="preview" :tasks="byId" />
+          <BatchPreview v-if="preview" :preview="preview" :tasks="byId" :busy="busy" @more="submit" />
         </fieldset>
         <p v-if="error" role="alert">{{ error }}</p>
       </div>
@@ -275,7 +277,7 @@ async function submit() {
         <button class="btn btn-ghost" :disabled="busy" @click="emit('close')">取消</button>
         <button v-if="editing" class="btn btn-primary"
           :disabled="busy || !draft.ops.length || (!target && !destination && !name.trim()) || (preview && preview.affected_count > preview.changes.length)"
-          @click="submit">{{ preview ? '确认创建' : '预演变更' }}</button>
+          @click="submit">{{ preview?.next_cursor ? '请先查看剩余影响' : preview ? '确认创建' : '预演变更' }}</button>
       </footer>
     </section>
   </div>

@@ -50,8 +50,8 @@ export function useWorkspace() {
     await writeTasks("save_task_note", { id, edit, note });
     await refreshPlans();
   }
-  function previewBatch(ops: object[]) {
-    return invoke<PreviewResult>("workspace_batch", { ops, preview: true });
+  function previewBatch(ops: object[], cursor?: string) {
+    return invoke<PreviewResult>("workspace_batch", { ops, preview: true, cursor });
   }
   async function applyBatch(ops: object[], preconditions?: BatchPreconditions, idempotencyKey?: string) {
     const result = await writeTasks<BatchResult>("workspace_batch", { ops, preview: false, preconditions, idempotencyKey });

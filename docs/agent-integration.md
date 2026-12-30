@@ -203,7 +203,9 @@ MCP 写入、HTTP 路径、JSON 操作、`plan` 和小窗选择继续使用查�
 ```
 
 - 仅 `create` 可声明批内唯一的临时名称 `ref`，允许 1–64 位英文字母、数字、下划线和短横线。关系字段可混用已有数字 ID 和此前创建的 `"@ref"`。仅在只创建组与任务的历史草案中，带来源的步骤可把本批稍后创建的步骤列为前置，后端会在同一事务内补齐引用并检查循环。审核提案的目标用 `task_id`，批量操作的目标用 `id`。删除、恢复和调整关系应分成独立操作。
-- 预演与写入共用事务逻辑，预演结束回滚。结果含 `preview: true`、临时编号 `provisional_ids`、影响总数 `affected_count` 和最多 40 项 `changes`，直接修改的任务排在前面。`before`、`after` 分别给出变更前后的状态、象限、优先级、截止时间和 `plan`，不可见的一侧为 `null`。关系状态 `state` 为 `ready`、`blocked`、`done` 或 `canceled`，执行阶段另见 `status`。
+- 预演与写入共用事务逻辑，预演结束回滚。结果含 `preview: true`、临时编号 `provisional_ids`、影响总数 `affected_count`、直接修改数 `direct_count`、解除阻塞且可推进数 `unlocked_count` 和每页最多 40 项 `changes`，直接修改的任务排在前面。`before`、`after` 分别给出变更前后的状态、象限、优先级、截止时间和 `plan`，不可见的一侧为 `null`。关系状态 `state` 为 `ready`、`blocked`、`done` 或 `canceled`，执行阶段另见 `status`。
+- 影响超过 40 项时，原样带上 `ops` 或小窗的 `accepted_proposals`，用 `cursor` 传回上一页的 `next_cursor`（CLI 用 `--cursor`）。例如 1 个前置解锁 40 个后续，会返回 40 项和 1 项。核对 `offset`、累计条数及末页的 `next_cursor=null`，用户确认后仅用末页 `preconditions` 提交一次。中间页提交报 `INCOMPLETE_PREVIEW`。旧 Bridge 缺少 `preview_pages` 能力时不得确认截断的内容。
+- 多页预演按首屏时间计算重复任务，每页在原库同一版本上重新模拟并回滚，不跨请求持锁。预演中新建的组显示为 `@new`。超过 15 分钟、修改选择或看板变化会使多页预演失效，遇到 `STALE_PREVIEW` 需重新预演和确认。已成功的同键重试仍返回原提交结果。
 - 示例中“验证”保持 60 分，“上线”等待两个子任务，“部署”等待“验证”，“发布说明”只有双向关联。预演编号不会被保留。正式提交时复用原 `ref` 和 `@ref`，经 `eisenhower_propose_changes` 审核或按授权用 `eisenhower_batch_mutate` 直接写入。预演、批量操作和带关系的审核提交每批最多 100 项，校验失败整批回滚。
 
 ### 审核提案

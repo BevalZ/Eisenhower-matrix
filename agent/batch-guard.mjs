@@ -33,12 +33,51 @@ export function preconditions(db, ops, request) {
   return { request, versions: Object.fromEntries(rows.map(row => [row.label, digest(row.version)])) };
 }
 
-export function verify(expected, actual) {
+// Re-run the same rollback-only projection per page, without holding locks
+// between requests. A guard in versions also makes older writers fail closed.
+const PAGE = "预演分页";
+const stale = () => { throw new Error("STALE_PREVIEW 预演已变化或过期，请从第一页重新预演"); };
+export function previewPage(db, guard, cursor, commit = false) {
+  const { epoch, rev } = db.stmt("SELECT epoch,rev FROM agent_revision").get();
+  const now = Date.now();
+  let started = now;
+  let offset = 0;
+  const ticket = position => {
+    const prefix = [epoch, rev, started, position].join(".");
+    return prefix + "." + digest(prefix + "." + guard.request);
+  };
+  if (cursor != null) {
+    if (typeof cursor !== "string") stale();
+    const parts = cursor.split(".");
+    started = Number(parts[2]);
+    offset = Number(parts[3]);
+    if (!Number.isSafeInteger(started) || started > now || now - started > 900000 ||
+        !Number.isSafeInteger(offset) || (commit ? offset !== 0 : offset <= 0 || offset % 40) ||
+        cursor !== ticket(offset)) stale();
+  }
+  return { started, offset, finish(total) {
+    if (offset && offset >= total) stale();
+    const next = offset + 40 < total ? ticket(offset + 40) : null;
+    if (total > 40) guard.versions[PAGE] = next ? "pending" : ticket(0);
+    return next;
+  }};
+}
+
+export function verify(db, expected, actual) {
   if (expected.request !== actual.request || !expected.versions || Array.isArray(expected.versions)
     || typeof expected.versions !== "object") throw new Error("操作内容已变化，请重新预演并确认");
+  let started;
+  if (Object.hasOwn(expected.versions, PAGE)) {
+    const ticket = expected.versions[PAGE];
+    if (ticket === "pending") throw new Error("INCOMPLETE_PREVIEW 请先查看全部预演页再确认");
+    if (typeof ticket !== "string") stale();
+    started = previewPage(db, actual, ticket, true).started;
+    actual.versions[PAGE] = ticket;
+  }
   const labels = new Set([...Object.keys(expected.versions), ...Object.keys(actual.versions)]);
   const changed = [...labels].filter(key => expected.versions[key] !== actual.versions[key]);
   if (changed.length) throw new Error(changed.slice(0, 8).join("、") + " 已变化，请重新查询状态、日期和关系后预演并确认");
+  return started;
 }
 
 export function lookupReceipt(db, key, request) {

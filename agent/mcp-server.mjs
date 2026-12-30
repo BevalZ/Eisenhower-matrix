@@ -392,8 +392,8 @@ const TOOLS = [
   },
   {
     name: "eisenhower_preview_changes",
-    description: "只读预演新增、更新或批量调整的影响。检查循环，返回变更前后事实（最多 40 项）、影响总数和提交条件 preconditions。预演结束整批回滚。正式提交传原 ops 和 preconditions，不使用 provisional_ids。",
-    inputSchema: batchInput,
+    description: "只读预演新增、更新或批量调整的影响。检查循环，每页最多 40 项。用原 ops 和 next_cursor 作为 cursor 续读，直到 next_cursor 为空且已读数等于 affected_count。确认全部影响后仅提交末页 preconditions 与原 ops，不使用 provisional_ids。",
+    inputSchema: { ...batchInput, properties: { ...batchInput.properties, cursor: { type: "string", description: "上一页的 next_cursor" } } },
     annotations: { readOnlyHint: true },
   },
   {
@@ -842,7 +842,7 @@ export async function executeTool(client, name, args = {}) {
       return await client.call(`/v1/tasks/${Number(args.id)}/events${qs}`);
     }
     case "eisenhower_preview_changes": {
-      return await client.call("/v1/tasks/preview", { method: "POST", body: { ops: args.ops } });
+      return await client.call("/v1/tasks/preview", { method: "POST", body: { ops: args.ops, cursor: args.cursor } });
     }
     case "eisenhower_batch_mutate": {
       return await client.call("/v1/tasks/batch", {

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fingerprint, lookupReceipt, preconditions, verify } from "./batch-guard.mjs";
+import { fingerprint, lookupReceipt, preconditions, previewPage, verify } from "./batch-guard.mjs";
 import { attachPlans, planReader, buildPlans, hasLinks, previewChanges, registerRef, writeLinks } from "./planning.mjs";
 
 import { addAgentNote, applyFields, archiveGroup, createGroup, initFields, isActionable, nextStatus, statuses } from "./workspace.mjs";
@@ -1600,7 +1600,9 @@ export class AgentTaskDb {
         }
       }
       const versions = preview || options.preconditions != null ? preconditions(this, ops, request) : null;
-      if (!preview && options.preconditions != null) verify(options.preconditions, versions);
+      const page = preview ? previewPage(this, versions, options.cursor) : null;
+      const projectedAt = preview ? page.started : options.preconditions != null
+        ? verify(this, options.preconditions, versions) : undefined;
       this.lastStamp = Math.max(this.lastStamp, this.stmt(WATERMARK).get().wm);
       const only = ops.length===1 && ops[0]?.action==="update" && Number.isSafeInteger(ops[0].id)
         && typeof ops[0].priority==="number"
@@ -1740,7 +1742,7 @@ export class AgentTaskDb {
             if (existing.done && !targetDone) {
               this.recordTaskEvent(targetId, "reopened", "1", "0", doneStamp);
             } else if (!existing.done && targetDone && newRec) {
-              const nextDue = nextRecurrenceDueAt(newDue, newRec, doneStamp);
+              const nextDue = nextRecurrenceDueAt(newDue, newRec, projectedAt ?? doneStamp);
               if (nextDue !== null) {
                 const childUid = deterministicRecurrenceUid(row.uid, nextDue);
                 const exists = this.stmt("SELECT 1 AS hit FROM tasks WHERE uid = ? LIMIT 1").get(childUid);
@@ -1817,7 +1819,7 @@ export class AgentTaskDb {
       if (ops.some(hasLinks)) buildPlans(this, true, refs);
       if (preview) {
         const result = previewChanges(before, readAffected(), [...createdIds, ...spawnedTasks.map((t) => t.id)],
-          [...createdIds, ...updatedIds, ...deletedIds, ...restoredIds]);
+          [...createdIds, ...updatedIds, ...deletedIds, ...restoredIds], page, createdGroupIds[0]);
         if (!nested) this.conn.exec("ROLLBACK");
         return { ...result, preconditions: versions };
       }
