@@ -21,6 +21,7 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{oneshot, watch};
 
 mod changes;
+pub(crate) mod handoffs;
 mod history;
 mod reads;
 mod reviews;
@@ -879,6 +880,7 @@ async fn dispatch_bridge(
                 "agent_reads": true,
                 "history_reads": true,
                 "change_feed": true,
+                "handoffs": true,
                 "durable_reviews": true,
                 "popup_visible": popup_visible,
             }))
@@ -901,6 +903,13 @@ async fn dispatch_bridge(
             serde_json::to_value(ctx).map_err(err_500)
         }
 
+        ("GET", "/v1/handoff") => {
+            handoffs::resume(db, req.query.get("group_id").map(String::as_str)).map_err(err_400)
+        }
+        ("POST", "/v1/handoff") => {
+            let input = serde_json::from_slice(&req.body).map_err(err_400)?;
+            handoffs::save(db, input).map_err(err_400)
+        }
         ("GET", "/v1/changes") => {
             reads::snapshot(db, |conn| changes::read(conn, &req.query)).map_err(err_400)
         }

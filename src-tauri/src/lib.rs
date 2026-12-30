@@ -737,6 +737,16 @@ fn open_quick_capture_from_ball(app: tauri::AppHandle) -> Result<(), String> {
 // ---- Agent Bridge & Mini Popup ----
 
 #[tauri::command]
+async fn resume_group_handoff(group_id: String, state: tauri::State<'_,AppState>) -> Result<serde_json::Value, String> {
+    run_db(state, move |db| agent::handoffs::resume(db, Some(&group_id))).await
+}
+
+#[tauri::command]
+async fn save_group_handoff(input: agent::handoffs::Input, state: tauri::State<'_,AppState>) -> Result<serde_json::Value, String> {
+    run_db(state, move |db| agent::handoffs::save(db, input)).await
+}
+
+#[tauri::command]
 fn clear_agent_review_history(state: tauri::State<AppState>) -> Result<usize,String> {
     state.agent.clear_reviews(&state.db)
 }
@@ -1349,6 +1359,8 @@ pub fn run() {
             get_ball_summary,
             open_quick_capture_from_ball,
             get_agent_bridge_status,
+            resume_group_handoff,
+            save_group_handoff,
             clear_agent_review_history,
             set_agent_bridge_enabled,
             open_agent_popup,

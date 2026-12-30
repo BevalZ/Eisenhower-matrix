@@ -212,3 +212,21 @@ CREATE TRIGGER IF NOT EXISTS agent_group_rekey AFTER UPDATE OF uid ON task_group
 WHEN OLD.uid IS NOT NEW.uid BEGIN
   INSERT INTO agent_changes(kind,uid) VALUES ('reset','');
 END;
+
+-- One explicit, local handoff per group. Review and task links are identifiers.
+-- Saving a checkpoint is not a board mutation and never advances its cursor.
+CREATE TABLE IF NOT EXISTS agent_handoffs (
+  group_uid TEXT PRIMARY KEY NOT NULL,
+  version TEXT NOT NULL,
+  saved_at INTEGER NOT NULL,
+  baseline TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_handoffs_latest ON agent_handoffs(saved_at DESC,group_uid);
+CREATE TRIGGER IF NOT EXISTS agent_handoffs_remove AFTER DELETE ON task_groups BEGIN
+  DELETE FROM agent_handoffs WHERE group_uid=OLD.uid;
+END;
+CREATE TRIGGER IF NOT EXISTS agent_handoffs_reset AFTER UPDATE OF epoch ON agent_store
+WHEN NEW.epoch<>OLD.epoch BEGIN
+  DELETE FROM agent_handoffs;
+END;

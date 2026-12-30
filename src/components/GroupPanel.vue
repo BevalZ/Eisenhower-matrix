@@ -8,6 +8,7 @@ import { actionable, archived, groupProgress, stage, statusNames, type TaskGroup
 import type { Task } from "../types";
 const TaskEditDialog = defineAsyncComponent(() => import("./TaskEditDialog.vue"));
 const HistoryDialog = defineAsyncComponent(() => import("./HistoryDialog.vue"));
+const GroupHandoff = defineAsyncComponent(() => import("./GroupHandoff.vue"));
 const props = defineProps<{ initialGroup?: TaskGroup }>();
 const emit = defineEmits<{ board: [group: TaskGroup] }>();
 const { tasks } = useTasks();
@@ -130,6 +131,7 @@ async function created(group?: string) {
         </div>
       </div>
       <p v-if="current?.goal" class="goal">{{ current.goal }}</p>
+      <GroupHandoff v-if="current" :key="current.uid" :group-id="current.uid" />
       <div class="summary" v-if="scope !== 'done' && scope !== 'canceled'">
         <span>{{ progress.total ? progress.done + ' / ' + progress.total + ' 已完成' : '暂无有效任务' }}</span>
         <progress v-if="progress.total" :value="progress.done" :max="progress.total"></progress>

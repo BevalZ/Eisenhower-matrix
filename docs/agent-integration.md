@@ -33,6 +33,8 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 |---|---|
 | `eisenhower_get_context` | 获取面向 LLM 优化的实时四象限上下文（统计、逾期、各象限未完成待办、最近用户消息；默认不含已完成项） |
 | `eisenhower_list_tasks` | 按象限、标签、时间、`blocked` 或 `parent_id` 筛选任务。默认仅返回未完成项，用 `compact=true` 分页，用 `ids` 查详情 |
+| `eisenhower_resume_handoff` | 按组或最近一次交接，只读核对计划、任务、回执和变更 |
+| `eisenhower_save_handoff` | 经用户确认保存或清除本机指定组的交接摘要 |
 | `eisenhower_get_changes` | 从同库位置分页读取任务和任务组的净变化 |
 | `eisenhower_list_groups` | 分页查任务组，包含已归档组 |
 | `eisenhower_list_task_notes` | 按任务编号分页读取明确标为供复用参考的备注 |
@@ -105,6 +107,23 @@ node agent/cli.mjs context --brief
 node agent/cli.mjs list --compact --consistent --limit 20
 node agent/cli.mjs list --compact --limit 20 --cursor "$NEXT_CURSOR"
 ```
+
+## 接续上一次工作
+
+桌面任务组可展开「工作交接」。MCP 和 CLI 可读写同一份本机摘要。每组保留最近一份，不随 WebDAV、对等同步或备份迁移。整库恢复会清除交接。只在用户要求时保存目标、进展、待决定事项、成果引用、下一步，每栏最多 1,000 字。不要粘贴对话、密钥或任务原文。
+
+```text
+eisenhower_resume_handoff(group_id="组 UID")
+eisenhower_save_handoff(group_id="组 UID", change_cursor="刚查询的位置",
+  goal="发布桌面版", progress="已送审", pending="确认部署时间",
+  result="测试报告路径", next="核对签名", task_uids=["任务 UID"], session_ids=["审核会话编号"])
+eisenhower_resume_handoff()
+```
+
+- `GET /v1/handoff` 默认选最近保存的组，可传 `group_id`。首次指定组时 `found=false`，仍会返回简报与当前位置。恢复不会自动保存或写入任务。分别核对上次摘要 `handoff`、引用任务的当前状态 `tasks`、本机审核摘要 `reviews`、变化 `delta` 与最新简报 `brief`。失效或已移出组的引用只返回 UID 和 `unavailable`。审核结果未知时用原会话和原任务核对，不能推断批准。
+- `delta` 最多先给 20 项。续读用 `get_changes(since=handoff.change_cursor, group_id=group.uid, limit=20, cursor=delta.next_cursor)`。查询位置和交接中的旧位置含义不同。若 `delta.reset_required` 为真，按组重新建立基线。
+- `POST /v1/handoff` 使用当前 `change_cursor`。可关联至多 20 个同组任务 UID 及 8 个审核编号。更新时必须另传 `expected_version=handoff.version`，省略的摘要字段将清空。经用户同意清除本组时传 `clear=true` 和相同的版本条件。遇到 `STALE_HANDOFF` 或 `HANDOFF_CONFLICT` 先核对新变化。旧 Bridge 缺少 `handoffs` 能力时无法接续。
+- CLI 可用 `resume --group "$GROUP_UID"`、`handoff --group "$GROUP_UID" --since "$CHANGE_CURSOR" --progress "已送审" --next "核对签名"` 和 `resume`。更新或清除加 `--version "$VERSION"`，多个任务和会话分别用 `--uids`、`--sessions` 和逗号分隔。
 
 ## 本机增量查询
 

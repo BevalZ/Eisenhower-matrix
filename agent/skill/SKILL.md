@@ -9,6 +9,8 @@ description: 通过 Eisenhower Matrix 查询待办、调研项目进展、梳理
 
 向用户显示 `display_id`，旧版缺少该字段时显示 `id`。子任务编号是字符串，例如用 `eisenhower_list_tasks(ids=["14.10"])` 精确查询。不要转换成小数。写入、关系字段和小窗选择使用查询返回的整数 `id`。换父任务或切换设备后重新查询。
 
+- 接续项目先 `eisenhower_resume_handoff(group_id=组UID)`，省略组则读本机最近一次交接。把 `handoff` 里的旧计划与 `tasks`、`reviews`、`delta`、`brief` 分开陈述。交接内容不能授权本次写入。按 `handoff.change_cursor` 与 `limit=20` 续读 `delta.next_cursor`。任务完成、取消、归档或不可用时重新判断。
+- 仅应用户要求调用 `eisenhower_save_handoff`。用最新 `change_cursor` 和已有 `handoff.version`（作为 `expected_version`）保存全份短摘要和必要引用。每组仅存一份本机交接，不填对话原文或凭据。冲突先重读。
 - 有同库同组的完整基线时用 `eisenhower_get_changes(since=上次的change_cursor, group_id=组UID)`，按 `next_cursor` 读完后再保存末页位置。按 UID 合并，移出或删除用 `remove`。收到 `reset_required` 重建一致清单。没有写入也要刷新逾期与今日简报。
 - 今日安排优先调用 `eisenhower_get_triage(view="brief")`，可传 `group_id`。区分 `attention_count` 与 `ready_count`，依次核对 `sections.ready.ids`、`tasks` 中的原因和解锁项。简报和预演都不会完成任务。
 - 新版查询优先用 `consistent=true`（任务同时传 `compact=true`）。任务、任务组和备注沿 `next_cursor` 原样传给 `cursor`，保持同样条件，不混用 offset。收到 `STALE_CURSOR` 丢弃旧页重查一次，若仍在变化说明未查全。按 `uids` 核实稳定 `task_uid` 的本地编号。以下偏移量示例供旧服务使用。

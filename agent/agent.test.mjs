@@ -3572,3 +3572,101 @@ test("migrated reverse links and scoped task plans agree with full graphs throug
     }
   }finally{db.close();fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test("handoffs are local, checked, read-only on resume and separate approval from current task state", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const a = new EisenhowerBridgeClient({ dbPath, preferStandalone:true });
+  const b = new EisenhowerBridgeClient({ dbPath, preferStandalone:true });
+  const tool = (client,name,args) => executeTool(client,"eisenhower_"+name,args);
+  const run = ops => tool(b,"batch_mutate",{ ops });
+  const load = group_id => tool(a,"resume_handoff",{group_id});
+  const save = data => tool(a,"save_handoff",data);
+  try {
+    const group_id = (await run(changeFixture.setup)).created_group_ids[0];
+    const { session_id } = await tool(b,"propose_changes",{proposals:[{action:"complete",task_id:2}],no_browser:true,wait:false});
+    const first = await load(group_id);
+    assert.equal(first.found,false);
+    assert.deepEqual(await load(),{found:false});
+    const {tasks}=await tool(a,"list_tasks",{group_id,compact:true,consistent:true});
+    const task_uids=[2,4].map(id=>tasks.find(t=>t.id===id).task_uid);
+    const input={group_id,change_cursor:first.change_cursor,goal:"完成本轮",progress:"已送审",pending:"核对部署窗口",
+      next:"等待确认",result:"测试报告", task_uids, session_ids:[session_id], extra:"不会被保存"};
+    await assert.rejects(save({...input,task_uids:["unknown"]}),/组内任务/);
+    await assert.rejects(save({...input,task_uids:[...task_uids,...task_uids]}),/无效或重复/);
+    await assert.rejects(save({...input,progress:"字".repeat(1001)}),/1000/);
+    await assert.rejects(save({group_id,change_cursor:first.change_cursor}),/填写交接/);
+    const created=await save(input);
+    assert.ok(created.version);
+    assert.equal(created.change_cursor,first.change_cursor);
+    await assert.rejects(tool(b,"save_handoff",input),/HANDOFF_CONFLICT/);
+    assert.equal((await load()).reviews[0].status,"unknown");
+    const accepted_proposals=[{action:"complete",task_id:2}];
+    const {preconditions}=await b.call("/v1/popup/preview",{method:"POST",body:{accepted_proposals}});
+    await b.call("/v1/popup/submit",{method:"POST",body:{session_id,accepted_proposals,rejected_count:1,
+      note:"私密留言",preconditions,idempotency_key:"handoff-1"}});
+    await run(changeFixture.leave);
+    await run([{action:"update",id:4,title:"外部新标题"}]);
+    await a.close();
+    await b.close();
+    const latest=await load();
+    assert.equal(latest.found,true);
+    assert.equal(latest.handoff.progress,"已送审");
+    assert.equal(latest.handoff.change_cursor,first.change_cursor);
+    assert.equal(latest.handoff.version,created.version);
+    assert.equal(latest.tasks[0].status,"done");
+    assert.equal(latest.tasks[1].unavailable,true);
+    assert.equal(latest.reviews[0].outcome,"applied");
+    assert.equal(latest.reviews[0].rejected_count,1);
+    assert.equal(latest.reviews[0].applied_count,1);
+    assert.ok(latest.delta.changes.some(r=>r.uid===task_uids[1]&&r.action==="remove"));
+    assert.ok(!/私密留言|外部新标题|不会被保存/.test(JSON.stringify(latest)));
+    const db=a.standalone.db;
+    const writes=()=>db.stmt("SELECT total_changes() AS n").get().n;
+    const before=writes();
+    assert.equal((await load(group_id)).change_cursor,latest.change_cursor);
+    assert.equal(writes(),before);
+    const data = {...input,task_uids:[task_uids[0]],expected_version:created.version};
+    await assert.rejects(save(data),/STALE_HANDOFF/);
+    data.change_cursor=latest.change_cursor;
+    const updated=await save(data);
+    assert.notEqual(updated.version,created.version);
+    await assert.rejects(save({...data,clear:true}),/HANDOFF_CONFLICT/);
+    db.conn.exec("UPDATE agent_reviews SET saved_at=0");
+    assert.equal((await load()).reviews[0].status,"expired");
+    assert.equal((await load()).delta.count,0);
+    const {cleared}=await save({...data,clear:true,expected_version:updated.version});
+    assert.ok(cleared);
+    assert.equal((await load()).found,false);
+    assert.ok(db.getTask(2).done);
+    await save({...data,expected_version:undefined});
+    db.conn.exec("UPDATE agent_store SET epoch=lower(hex(randomblob(16)))");
+    assert.deepEqual(await load(),{found:false});
+  } finally { await a.close();await b.close();fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+test("handoff refreshes time without writes, and resumes large change sets through the same next cursor",async()=>{
+  const c=new EisenhowerBridgeClient({dbPath:":memory:",preferStandalone:true});
+  const call=(name,args={})=>executeTool(c,"eisenhower_"+name,args);
+  const now=Date.now;
+  try {
+    const t=now();
+    Date.now=()=>t;
+    const {created_group_ids:[group_id]}=await call("batch_mutate",{ops:[{action:"create_group",title:"交接"},
+      {action:"create",title:"即将到期",due_at:t+60000,group_id:"@new"}]});
+    const {change_cursor}=await call("resume_handoff",{group_id});
+    await call("save_handoff",{group_id,change_cursor,next:"检查到期"});
+    Date.now=()=>t+86400000;
+    const later=await call("resume_handoff");
+    assert.equal(later.brief.sections.overdue.count,1);
+    assert.equal(later.delta.count,0);
+    assert.equal(later.change_cursor,change_cursor);
+    await call("batch_mutate",{ops:Array.from({length:25},(_,i)=>({action:"create",title:"新增"+i,group_id}))});
+    const {delta}=await call("resume_handoff");
+    assert.equal(delta.count,20);
+    assert.equal(delta.change_cursor,null);
+    const tail=await call("get_changes",{group_id,since:change_cursor,limit:20,cursor:delta.next_cursor});
+    assert.equal(tail.count,5);
+    assert.equal(new Set([...delta.changes,...tail.changes].map(r=>r.uid)).size,25);
+    assert.ok(tail.change_cursor);
+  }finally{Date.now=now;await c.close();}
+});
