@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fingerprint, lookupReceipt, preconditions, verify } from "./batch-guard.mjs";
-import { attachPlans, buildPlans, hasLinks, previewChanges, registerRef, writeLinks } from "./planning.mjs";
+import { attachPlans, planReader, buildPlans, hasLinks, previewChanges, registerRef, writeLinks } from "./planning.mjs";
 
 import { addAgentNote, applyFields, archiveGroup, createGroup, initFields, isActionable, nextStatus, statuses } from "./workspace.mjs";
 
@@ -533,7 +533,23 @@ export class AgentTaskDb {
     return attachPlans(this, rows.map(rowToTask));
   }
 
-  filterTasks(query = {}, offset = 0) {
+  // A retained slot can point to a child which has since moved. Check each
+  // live parent declaration, including the root, but allow hidden ancestors.
+  lookupNumber(key) {
+    if (!/^[1-9]\d*(\.[1-9]\d*)*$/.test(key)) return null;
+    const [id,...slots]=key.split(".").map(Number);
+    if (![id,...slots].every(Number.isSafeInteger)) return null;
+    if (!slots.length) return id;
+    let row=this.stmt("SELECT uid,id FROM tasks WHERE id=? AND json_extract(links,'$.parent_uid') IS NULL").get(id);
+    for (const slot of slots) {
+      if (!row) return null;
+      row=this.stmt(`SELECT t.id,t.uid FROM task_child_slots s JOIN tasks t ON t.uid=s.child_uid
+        WHERE s.parent_uid=? AND s.slot=? AND json_extract(t.links,'$.parent_uid')=s.parent_uid`).get(row.uid,slot);
+    }
+    return row?.id ?? null;
+  }
+
+  filterTasks(query = {}, offset = 0, now = Date.now()) {
     const qVal = query.quadrant !== undefined && query.quadrant !== "" ? Number(query.quadrant) : null;
     if (qVal !== null && !Number.isFinite(qVal)) return [];
 
@@ -610,10 +626,7 @@ export class AgentTaskDb {
     const tagFilter = wantedTags.length ? wantedTags : null;
     const rawIds = Array.isArray(query.ids) ? query.ids : String(query.ids ?? "").split(",");
     const keys = rawIds.map(s => String(s).trim().replace(/^#/, "")).filter(Boolean);
-    // Keep the indexed integer lookup for existing callers. A mixed selection
-    // needs the complete paths before applying a limit or pagination offset.
-    const displayIds = keys.some(s => s.includes(".")) ? new Set(keys) : null;
-    const ids = !displayIds && keys.length ? new Set(keys.filter(s => /^[0-9]+$/.test(s)).map(Number)) : null;
+    const ids = keys.length ? new Set(keys.map(key=>this.lookupNumber(key)).filter(id=>id!=null)) : null;
     if (ids && ids.size === 0) return [];
 
     const rawLimit = query.limit ? Number(query.limit) : null;
@@ -621,7 +634,6 @@ export class AgentTaskDb {
     const limitInt = hasPositiveLimit ? Math.floor(rawLimit) : null;
     if (hasPositiveLimit && limitInt === 0) return [];
 
-    const now = Date.now();
     const blocked = parseBool(query.blocked);
     if (deletedOnly && blocked !== null) return [];
     const conditions = deletedOnly
@@ -698,6 +710,12 @@ export class AgentTaskDb {
       params.push(completedBefore);
     }
 
+    if (query.uids !== undefined) {
+      const uids = String(query.uids).split(",").filter(Boolean);
+      if (!uids.length || uids.length>100) throw new Error("uids 需要 1–100 个任务 UID");
+      conditions.push("uid IN (SELECT value FROM json_each(?))");
+      params.push(JSON.stringify(uids));
+    }
     if (ids) {
       const idList = [...ids];
       if (idList.length <= 500) {
@@ -729,7 +747,7 @@ export class AgentTaskDb {
 
     const parent = String(query.parent_id ?? "").trim().replace(/^#/, "");
     const numberQuery = /^#?\d+(\.\d+)*$/.test(kw) ? kw.replace(/^#/, "") : "";
-    const usePlan = blocked !== null || !!parent || actionable !== null || !!displayIds || !!numberQuery;
+    const usePlan = blocked !== null || !!parent || actionable !== null || !!numberQuery;
     const pushLimitToSql = !usePlan && limitInt !== null && !kw && !jsIdFilter && !tagFilter;
     if (pushLimitToSql) {
       sql += " LIMIT ? OFFSET ?";
@@ -737,35 +755,34 @@ export class AgentTaskDb {
     }
 
     const statement = useDynamicSql ? this.conn.prepare(sql) : this.stmt(sql);
-    const rows = statement.all(...params);
-
-    if (!usePlan && !kw && !jsIdFilter && !tagFilter) {
-      return attachPlans(this, rows.map(rowToTask));
+    if (pushLimitToSql || (!usePlan && !kw && !jsIdFilter && !tagFilter)) {
+      return attachPlans(this, statement.all(...params).map(rowToTask));
     }
 
+    // Stream through the ordered rows. A post-filter can match arbitrarily
+    // late, so stop only once the requested number of matches has been seen.
     const out = [];
-    for (const row of rows) {
+    const attach = usePlan ? planReader(this) : null;
+    for (const row of statement.iterate(...params)) {
       if (jsIdFilter && !jsIdFilter.has(Number(row.id))) continue;
       if (tagFilter) {
         const taskTags = extractTags(row.title, row.description ?? "");
-        if (!tagFilter.some((w) => taskTags.includes(w))) continue;
+        if (!tagFilter.some(w => taskTags.includes(w))) continue;
       }
       if (kw && !numberQuery && !`${row.title} ${row.description ?? ""}`.toLowerCase().includes(kw)) continue;
-      if (!usePlan && offset > 0) { offset--; continue; }
-      out.push(rowToTask(row));
-      if (!usePlan && limitInt !== null && out.length >= limitInt) break;
+      const task = rowToTask(row);
+      if (attach) attach(task);
+      if (actionable !== null && isActionable(task) !== actionable) continue;
+      if (numberQuery && task.display_id !== numberQuery &&
+          (kw.startsWith("#") || !`${task.title} ${task.description}`.includes(kw))) continue;
+      if (parent && !(task.plan?.parent_id != null && (String(task.plan.parent_id) === parent ||
+          task.display_id.slice(0, task.display_id.lastIndexOf(".")) === parent))) continue;
+      if (blocked !== null && (task.done || Boolean(task.plan?.blocked_by_ids.length) !== blocked)) continue;
+      if (offset > 0) { offset--; continue; }
+      out.push(task);
+      if (limitInt !== null && out.length >= limitInt) break;
     }
-    attachPlans(this, out);
-    if (!usePlan) return out;
-    const matches = out.filter((task) =>
-      (actionable === null || isActionable(task) === actionable) &&
-      (!displayIds || displayIds.has(task.display_id) || displayIds.has(String(task.id))) &&
-      (!numberQuery || task.display_id === numberQuery ||
-        (!kw.startsWith("#") && `${task.title} ${task.description}`.includes(kw))) &&
-      (!parent || (task.plan?.parent_id != null && (String(task.plan.parent_id) === parent ||
-        task.display_id.slice(0, task.display_id.lastIndexOf(".")) === parent))) &&
-      (blocked === null || (!task.done && Boolean(task.plan?.blocked_by_ids.length) === blocked)));
-    return matches.slice(offset, limitInt === null ? undefined : offset + limitInt);
+    return attach ? out : attachPlans(this,out);
   }
 
   getTask(id) {
@@ -1585,7 +1602,11 @@ export class AgentTaskDb {
       const versions = preview || options.preconditions != null ? preconditions(this, ops, request) : null;
       if (!preview && options.preconditions != null) verify(options.preconditions, versions);
       this.lastStamp = Math.max(this.lastStamp, this.stmt(WATERMARK).get().wm);
-      const before = preview ? this.getTasks() : null;
+      const only = ops.length===1 && ops[0]?.action==="update" && Number.isSafeInteger(ops[0].id)
+        && typeof ops[0].priority==="number"
+        && Object.keys(ops[0]).every(k=>["action","id","priority","expected_updated_at"].includes(k));
+      const readAffected = () => only ? this.getTasksByIds([ops[0].id]) : this.getTasks();
+      const before = preview ? readAffected() : null;
       for (const op of ops) {
         if (op.expected_updated_at != null && this.stmt("SELECT updated_at FROM tasks WHERE id=? AND deleted_at IS NULL")
           .get(op.id ?? op.task_id ?? null)?.updated_at !== op.expected_updated_at) {
@@ -1795,7 +1816,7 @@ export class AgentTaskDb {
       }
       if (ops.some(hasLinks)) buildPlans(this, true, refs);
       if (preview) {
-        const result = previewChanges(before, this.getTasks(), [...createdIds, ...spawnedTasks.map((t) => t.id)],
+        const result = previewChanges(before, readAffected(), [...createdIds, ...spawnedTasks.map((t) => t.id)],
           [...createdIds, ...updatedIds, ...deletedIds, ...restoredIds]);
         this.conn.exec("ROLLBACK");
         return { ...result, preconditions: versions };

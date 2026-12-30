@@ -9,6 +9,9 @@ description: 通过 Eisenhower Matrix 查询待办、调研项目进展、梳理
 
 向用户显示 `display_id`，旧版缺少该字段时显示 `id`。子任务编号是字符串，例如用 `eisenhower_list_tasks(ids=["14.10"])` 精确查询。不要转换成小数。写入、关系字段和小窗选择使用查询返回的整数 `id`。换父任务或切换设备后重新查询。
 
+- 今日安排优先调用 `eisenhower_get_triage(view="brief")`，可传 `group_id`。区分 `attention_count` 与 `ready_count`，依次核对 `sections.ready.ids`、`tasks` 中的原因和解锁项。简报和预演都不会完成任务。
+- 新版查询优先用 `consistent=true`（任务同时传 `compact=true`）。任务、任务组和备注沿 `next_cursor` 原样传给 `cursor`，保持同样条件，不混用 offset。收到 `STALE_CURSOR` 丢弃旧页重查一次，若仍在变化说明未查全。按 `uids` 核实稳定 `task_uid` 的本地编号。以下偏移量示例供旧服务使用。
+
 1. 根据用户的问题限定范围。已知编号直接用 `eisenhower_list_tasks(ids=[...])`。按项目或关键词调研时先用 `eisenhower_list_tasks(compact=true, tag="项目名")` 或 `q`。保持筛选和排序不变，用上一页的 `next_offset` 作为下一页的 `offset`，直到它是 `null`。每页默认 30 条，最多 100 条。概览和单页都可能不完整。
 2. 用 `ids` 合并读取候选任务和相关编号，省略 `compact` 取完整描述。查看任务的 `priority`、`due_at` 和 `plan`。独立任务的 `plan` 为 `null`。其余任务列出父子、前置、后续、关联和 `blocked_by_ids`（尚未完成的直接前置和子任务）。可用 `blocked=true|false`、`parent_id` 缩小范围。按需查 `eisenhower_get_task_history(id=...)` 核实延期、换象限或重开。事件只说明发生了什么，原因需要核实。
 3. 由你结合用户目标、实际期限、等待项和现有排序提出建议。沿等待项查到能推进的环节，注明相关任务编号、证据和待确认点。无等待项只说明没有已记录的阻碍。默认只查询未完成任务，复盘、历史或用户要求查看已完成时才加 `include_done=true`、`done=true` 或完成时间范围。

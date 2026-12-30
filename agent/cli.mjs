@@ -118,6 +118,9 @@ function printHelp() {
   单任务命令支持层级编号，如 update 14.10 --title "复核"。JSON 批量操作使用列表返回的整数 id。
 
 命令:
+  context / triage --brief    精简待办与可推进项，可加 --group UID
+  list --compact --consistent 一致分页，继续时加 --cursor 值。groups 和 notes 同样支持。
+  list --uids UID,UID         用稳定 UID 读取当前编号，--include-uid 也可给普通列表加 UID
   context                     输出给 Agent 消费的结构化四象限上下文（JSON，含学习画像摘要）
   triage                      输出「今日聚焦」摘要（逾期、今日截止、建议升级象限与 Q1 Top 5）
   digest                      输出省 Token 的浓缩日报/周报摘要（--period daily|weekly --days N）
@@ -299,16 +302,18 @@ async function main() {
   try {
     let result;
     switch (cmd) {
+      case "triage":
       case "context": {
+        if (flags.brief || flags.view==="brief") {
+          result=await executeTool(client,"eisenhower_get_"+cmd,{view:"brief",group_id:flags.group,include_done:flags["include-done"]});
+          break;
+        }
+        if (cmd==="triage") { result=await client.call("/v1/triage"); break; }
         const qs = new URLSearchParams();
         if (flags["include-done"] || flags.includeDone) qs.set("include_done", "true");
         if (flags.max) qs.set("max_per_quadrant", String(flags.max));
         const suffix = qs.toString() ? `?${qs}` : "";
         result = await client.call(`/v1/context${suffix}`);
-        break;
-      }
-      case "triage": {
-        result = await client.call("/v1/triage");
         break;
       }
       case "digest": {
@@ -327,7 +332,7 @@ async function main() {
       case "groups":
       case "notes":
         result = await executeTool(client, cmd === "groups" ? "eisenhower_list_groups" : "eisenhower_list_task_notes", {
-          ...(cmd === "notes" ? { id: await taskId(positionals[1]) } : {}), limit: flags.limit, offset: flags.offset,
+          ...(cmd === "notes" ? { id: await taskId(positionals[1]) } : {}), limit: flags.limit, offset: flags.offset, consistent: flags.consistent, cursor: flags.cursor,
         });
         break;
       case "similar":
@@ -347,11 +352,11 @@ async function main() {
         break;
       case "list": {
         const qs = new URLSearchParams();
-        for (const key of ["quadrant", "done", "overdue", "q", "ids", "compact", "offset", "limit", "recurring", "sort", "tag", "tags"]) {
+        for (const key of ["quadrant", "done", "overdue", "q", "ids", "uids", "consistent", "cursor", "compact", "offset", "limit", "recurring", "sort", "tag", "tags"]) {
           if (flags[key] !== undefined) qs.set(key, String(flags[key]));
         }
         const flagMap = [
-          ["has-due", "has_due"],
+          ["include-uid", "include_uid"], ["has-due", "has_due"],
           ["parent", "parent_id"],
           ["blocked", "blocked"], ["status", "status"], ["group", "group_id"], ["actionable", "actionable"], ["archived", "archived"],
           ["due-within-hours", "due_within_hours"],
@@ -582,7 +587,7 @@ async function main() {
       default:
         throw new Error(`未知命令: ${cmd}（运行 help 查看帮助）`);
     }
-    console.log(JSON.stringify(result, null, cmd === "list" && flags.compact ? 0 : 2));
+    console.log(JSON.stringify(result, null, (cmd === "list" && flags.compact) || result?.view==="brief" ? 0 : 2));
   } finally {
     // If standalone popup was opened without wait in CLI mode, keep process alive briefly only
     // when wait=true already waited; otherwise close cleanly.

@@ -20,6 +20,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{oneshot, watch};
 
+mod reads;
+
 use crate::db::Db;
 use crate::models::*;
 
@@ -954,10 +956,14 @@ async fn dispatch_bridge(
                 "compact_tasks": true,
                 "task_workspace": true,
                 "guarded_batches": true,
+                "agent_reads": true,
                 "popup_visible": popup_visible,
             }))
         }
 
+        ("GET", "/v1/context" | "/v1/triage") if req.query.get("view").is_some_and(|s|s=="brief") => {
+            reads::snapshot(db,|conn|reads::brief(conn,&req.query)).map_err(err_400)
+        }
         ("GET", "/v1/context") => {
             let include_done = parse_bool_query(&req.query, "include_done").unwrap_or(false);
             let max_per_quadrant = req
@@ -1062,79 +1068,8 @@ async fn dispatch_bridge(
             serde_json::to_value(res).map_err(err_500)
         }
 
-        ("GET", "/v1/history/notes") => {
-            let (limit,offset)=workspace_page(&req.query).map_err(err_400)?;
-            let mut notes=db.reference_notes(limit as i64+1,offset as i64).map_err(err_500)?;
-            let next=(notes.len()>limit).then_some(offset+limit);
-            notes.truncate(limit);
-            Ok(json!({"notes":notes,"count":notes.len(),"next_offset":next}))
-        }
-        ("GET", "/v1/groups") => {
-            let (limit,offset) = workspace_page(&req.query).map_err(err_400)?;
-            let rows=db.groups().map_err(err_500)?;
-            let groups: Vec<_> = rows.iter().skip(offset).take(limit).collect();
-            Ok(json!({"count":groups.len(),"groups":groups,"next_offset":(rows.len()>offset+limit).then_some(offset+limit)}))
-        }
-        ("GET", "/v1/tasks") => {
-            if req.query.get("status").is_some_and(|s| !crate::workspace::STATUSES.contains(&s.as_str())) {
-                return Err(err_400("无效的任务状态"));
-            }
-            if req.query.get("sort").is_some_and(|s| s == "execution") {
-                return Err(err_400("请由 Agent 决定顺序，用 task_ids 在小窗呈现"));
-            }
-            let compact = parse_bool_query(&req.query, "compact").unwrap_or(false);
-            if !compact && req.query.contains_key("offset") {
-                return Err(err_400("使用 offset 时请设置 compact=true"));
-            }
-            let deleted_only = parse_bool_query(&req.query, "deleted_only").unwrap_or(false);
-            let include_deleted = parse_bool_query(&req.query, "include_deleted").unwrap_or(false);
-            // A hidden task is neither actionable nor waiting.
-            let readiness = parse_bool_query(&req.query, "blocked").is_some() || parse_bool_query(&req.query, "actionable").is_some();
-            let raw_tasks = if readiness && deleted_only {
-                Vec::new()
-            } else if deleted_only {
-                db.get_deleted_tasks().map_err(err_500)?
-            } else if include_deleted && !readiness {
-                db.get_tasks_including_deleted().map_err(err_500)?
-            } else if let Some(raw) = req.query.get("ids").filter(|ids| !ids.contains('.')) {
-                // Detail reads and focused windows need only the requested rows.
-                let mut ids: Vec<i64> = raw.split(',').filter_map(|s| s.trim().trim_start_matches('#').parse().ok()).collect();
-                ids.sort_unstable();
-                ids.dedup();
-                let mut found = db.get_tasks_by_ids(&ids).map_err(err_500)?;
-                found.sort_by(|a, b| a.done.cmp(&b.done)
-                    .then_with(|| b.priority.total_cmp(&a.priority)).then_with(|| a.id.cmp(&b.id)));
-                found
-            } else if effective_done_filter(&req.query) == Some(false) && !req.query.contains_key("status") {
-                db.get_pending_tasks().map_err(err_500)?
-            } else {
-                db.get_tasks().map_err(err_500)?
-            };
-            if compact {
-                let mut query = req.query.clone();
-                let page_number = |s: &str| s.bytes().all(|b| b.is_ascii_digit())
-                    .then(|| s.parse::<usize>().ok()).flatten();
-                let invalid = || err_400("精简查询需要非负整数 offset 和 1–100 的 limit");
-                let offset = page_number(query.get("offset").map_or("0", String::as_str))
-                    .filter(|&n| n as u64 <= 9_007_199_254_740_991).ok_or_else(invalid)?;
-                let limit = page_number(query.get("limit").map_or("30", String::as_str))
-                    .filter(|n| (1..=100).contains(n)).ok_or_else(invalid)?;
-                query.remove("limit");
-                let rows = filter_tasks(raw_tasks, &query);
-                let next = (rows.len() > offset + limit).then_some(offset + limit);
-                let tasks: Vec<_> = rows.iter().skip(offset).take(limit).map(|t| json!({
-                    "id": t.id, "display_id": t.display_id, "title": t.title, "quadrant": t.quadrant, "priority": t.priority,
-                    "done": t.done, "due_at": t.due_at, "status":t.status, "group_id":t.group_id,
-                    "note_count":t.note_count, "archived":t.archived_at.is_some() || t.group_archived_at.is_some(),
-                    "tags": crate::db::extract_tags(&t.title, &t.description), "plan": t.plan,
-                })).collect();
-                return Ok(json!({ "count": tasks.len(), "tasks": tasks, "next_offset": next }));
-            }
-            let tasks = filter_tasks(raw_tasks, &req.query);
-            Ok(json!({
-                "count": tasks.len(),
-                "tasks": tasks,
-            }))
+        ("GET", "/v1/history/notes" | "/v1/groups" | "/v1/tasks") => {
+            reads::snapshot(db,|conn|reads::collection(conn,path,&req.query)).map_err(err_400)
         }
 
         ("POST", "/v1/tasks") => {
@@ -1359,15 +1294,8 @@ async fn dispatch_dynamic_route(
     }
 
     if let Some(rest) = path.strip_prefix("/v1/tasks/") {
-        if let Some(id_str) = rest.strip_suffix("/notes") {
-            if req.method == "GET" {
-                let id = id_str.parse::<i64>().map_err(|_| err_400("任务编号无效"))?;
-                let (limit,offset)=workspace_page(&req.query).map_err(err_400)?;
-                let mut notes = db.notes(id,true,limit as i64+1,offset as i64).map_err(err_500)?;
-                let next = (notes.len()>limit).then_some(offset+limit);
-                notes.truncate(limit);
-                return Ok(json!({"task_id":id,"count":notes.len(),"notes":notes,"next_offset":next}));
-            }
+        if method=="GET" && rest.ends_with("/notes") && rest.matches('/').count()==1 {
+            return reads::snapshot(db,|conn|reads::collection(conn,path,&req.query)).map_err(err_400);
         }
         if let Some(id_str) = rest.strip_suffix("/events") {
             if method == "GET" {
@@ -1468,7 +1396,12 @@ fn effective_done_filter(query: &HashMap<String, String>) -> Option<bool> {
     }
 }
 
+#[cfg(test)]
 fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> {
+    filter_tasks_at(tasks,query,Utc::now().timestamp_millis())
+}
+
+fn filter_tasks_at(tasks: Vec<Task>, query: &HashMap<String, String>,now:i64) -> Vec<Task> {
     let quadrant = query.get("quadrant").and_then(|v| v.parse::<i64>().ok());
     let effective_done = effective_done_filter(query);
     let overdue_only = parse_bool_query(query, "overdue").unwrap_or(false);
@@ -1520,8 +1453,7 @@ fn filter_tasks(tasks: Vec<Task>, query: &HashMap<String, String>) -> Vec<Task> 
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0);
-    let now = Utc::now().timestamp_millis();
-    let due_within_cutoff = due_within_hours.map(|h| now + (h * 3_600_000.0) as i64);
+    let due_within_cutoff = due_within_hours.map(|h| now.saturating_add((h * 3_600_000.0).round() as i64));
 
     let mut out: Vec<Task> = tasks
         .into_iter()

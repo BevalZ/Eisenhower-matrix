@@ -5,7 +5,8 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyAiConfigPatch, classifyWithDb, readAiConfig } from "./ai.mjs";
-import { AgentTaskDb, extractTags } from "./db.mjs";
+import { brief, readCollection, snapshot } from "./reads.mjs";
+import { AgentTaskDb } from "./db.mjs";
 import { hasLinks } from "./planning.mjs";
 import { getDbPath } from "./paths.mjs";
 import { fetchLatestRelease, savePendingUpdateToDb } from "./updater.mjs";
@@ -625,10 +626,14 @@ export class StandaloneAgentServer {
         compact_tasks: true,
         task_workspace: true,
         guarded_batches: true,
+        agent_reads: true,
         url: this.url,
       };
     }
 
+    if (method === "GET" && ["/v1/context","/v1/triage"].includes(pathname) && query.view==="brief") {
+      return snapshot(this.db,()=>brief(this.db,query));
+    }
     if (method === "GET" && pathname === "/v1/context") {
       const includeDone = ["1", "true", "yes"].includes(String(query.include_done || "").toLowerCase());
       const maxPerQuadrant = Math.max(1, Math.min(500, Number(query.max_per_quadrant) || 30));
@@ -699,46 +704,9 @@ export class StandaloneAgentServer {
       return await classifyWithDb(this.db, description);
     }
 
-    if (method === "GET" && (pathname === "/v1/history/notes" || pathname === "/v1/groups" || /^\/v1\/tasks\/\d+\/notes$/.test(pathname))) {
-      const offset = Number(query.offset ?? 0);
-      const limit = Number(query.limit ?? 30);
-      if (!/^\d+$/.test(query.offset ?? "0") || !Number.isSafeInteger(offset)) throw new Error("offset 应为非负整数");
-      if (!/^\d+$/.test(query.limit ?? "30") || limit < 1 || limit > 100) throw new Error("limit 应为 1–100");
-      if (pathname === "/v1/history/notes") {
-        const rows = this.db.referenceNotes(limit + 1, offset);
-        const notes = rows.slice(0, limit);
-        return { notes, count: notes.length, next_offset: rows.length > limit ? offset + limit : null };
-      }
-      if (pathname === "/v1/groups") {
-        const rows = this.db.groups();
-        const groups = rows.slice(offset, offset + limit);
-        return { count: groups.length, groups, next_offset: rows.length > offset + limit ? offset + limit : null };
-      }
-      const task_id = Number(pathname.split("/")[3]);
-      const rows = this.db.notes(task_id, true, limit + 1, offset);
-      const notes = rows.slice(0, limit);
-      return { task_id, count: notes.length, notes, next_offset: rows.length > limit ? offset + limit : null };
-    }
-
-    if (method === "GET" && pathname === "/v1/tasks") {
-      if (query.sort === "execution") throw new Error("请由 Agent 决定顺序，用 task_ids 在小窗呈现");
-      if (["true", "1", "yes"].includes(query.compact?.trim().toLowerCase())) {
-        const offset = Number(query.offset ?? 0);
-        const limit = Number(query.limit ?? 30);
-        if (!/^\d+$/.test(query.offset ?? "0") || !Number.isSafeInteger(offset) ||
-            !/^\d+$/.test(query.limit ?? "30") || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
-          throw new Error("精简查询需要非负整数 offset 和 1–100 的 limit");
-        }
-        const rows = this.db.filterTasks({ ...query, limit: limit + 1 }, offset);
-        const tasks = rows.slice(0, limit).map(({ id, display_id, title, description, quadrant, priority, done, due_at, plan, status, group_id, note_count, archived_at, group_archived_at }) => ({
-          status, group_id, note_count, archived: archived_at != null || group_archived_at != null,
-          id, display_id, title, quadrant, priority, done, due_at, tags: extractTags(title, description), plan,
-        }));
-        return { count: tasks.length, tasks, next_offset: rows.length > limit ? offset + limit : null };
-      }
-      if (query.offset !== undefined) throw new Error("使用 offset 时请设置 compact=true");
-      const tasks = this.db.filterTasks(query);
-      return { count: tasks.length, tasks };
+    if (method === "GET" && (["/v1/tasks","/v1/history/notes","/v1/groups"].includes(pathname)
+        || /^\/v1\/tasks\/\d+\/notes$/.test(pathname))) {
+      return snapshot(this.db,()=>readCollection(this.db,pathname,query));
     }
 
     if (method === "POST" && pathname === "/v1/tasks") {

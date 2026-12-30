@@ -1,0 +1,10 @@
+{
+  "ops": [
+    { "action":"create", "title":"检查安装包", "quadrant":1, "priority":80, "due_at":1700000000000, "ref":"check" },
+    { "action":"create", "title":"部署", "quadrant":1, "priority":95, "due_at":1700000000000, "depends_on_ids":["@check"] },
+    { "action":"create", "title":"等客户确认", "quadrant":1, "priority":90, "due_at":1700000000000, "status":"waiting", "depends_on_ids":["@check"] },
+    { "action":"create", "title":"验收说明", "quadrant":1, "priority":85, "due_at":1700000000000, "status":"in_review" }
+  ],
+  "attention_count":4, "ready_count":1, "blocked_count":2, "waiting_count":1, "in_review_count":1,
+  "ready":[1], "unlocks":[2], "first":[2,3], "second":[4,1]
+}

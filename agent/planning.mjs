@@ -150,15 +150,17 @@ export function buildPlans(db, validate = false, refs, parents) {
   if (ready.length !== nodes.size) throw new Error(cycleMessage(nodes, refs));
 }
 
+export function planReader(db) {
+  const parents = new Map();
+  const nodes = buildPlans(db, false, undefined, parents);
+  return task => {
+    task.plan = nodes.get(task.id)?.plan ?? null;
+    if (parents.has(task.id)) task.display_id = displayId(task.id, parents);
+  };
+}
+
 export function attachPlans(db, tasks) {
-  if (tasks.length) {
-    const parents = new Map();
-    const nodes = buildPlans(db, false, undefined, parents);
-    for (const task of tasks) {
-      task.plan = nodes.get(task.id)?.plan ?? null;
-      if (parents.has(task.id)) task.display_id = displayId(task.id, parents);
-    }
-  }
+  if (tasks.length) tasks.forEach(planReader(db));
   return tasks;
 }
 

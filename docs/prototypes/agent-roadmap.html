@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>四象限 · Agent 工作简报和性能对照</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#192c32;--muted:#526972;--line:#dce5e6;--teal:#00665d;--pale:#e0f4eb;--navy:#153e42;--orange:#964510}
+body{margin:0;background:#f3f6f6;color:var(--ink);font:15px/1.65 system-ui,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,h3,p,ol,figure{margin:0}
+h1{font-size:clamp(27px,4vw,38px);line-height:1.35;letter-spacing:-.04em}
+h2{font-size:22px;letter-spacing:-.02em}
+button,select{font:inherit;font-size:14px;cursor:pointer;min-height:42px;line-height:1.5;border-radius:9px;color:inherit;background:white;border:1px solid #b3c7c8;padding:8px 13px}
+button:hover,select:hover{border-color:#108578}
+:focus-visible{outline:3px solid #397af1;outline-offset:3px}
+header{border-bottom:1px solid var(--line);background:white}
+.wrap{width:min(1032px,92vw);margin:auto}
+.row, .spread{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.spread{justify-content:space-between}
+header .wrap{padding:16px 0}
+.brand{font-weight:700;font-size:16px;gap:10px}
+.logo{display:grid;grid-template-columns:repeat(2,11px);gap:3px;transform:rotate(-6deg)}
+.logo i{height:11px;border-radius:3px;background:#117e70}
+.logo i:nth-child(2){background:#e5796c}.logo i:nth-child(3){background:#97acc1}.logo i:nth-child(4){background:#eeb65f}
+small,.sub,.pill,figcaption,footer{font-size:13px;color:var(--muted)}
+main{padding:36px 0}
+.lead p,.section-title p{margin-top:6px;color:var(--muted);font-size:14px}
+.scene{display:grid;grid-template-columns:1.28fr 1fr;gap:16px;margin-top:20px}
+.card{min-width:0;background:white;border:1px solid var(--line);border-radius:18px;box-shadow:0 3px 9px #142c3204;padding:24px}
+.summary{border-bottom:1px solid var(--line);padding-bottom:14px}
+.pill{background:#f0f4f5;padding:3px 10px;border-radius:7px;font-size:12px;font-weight:600;white-space:nowrap}
+.pill.ready{color:var(--teal);background:var(--pale)}
+.pill.watch{color:var(--orange);background:#fff0d9}
+.pill.review{color:#62429a;background:#f0eafa}
+.item{display:grid;grid-template-columns:32px minmax(0,1fr) auto;gap:9px;align-items:center;padding:12px 0;border-bottom:1px solid #edf1f1}
+.item:last-child{border:none;padding-bottom:0}
+.item strong{font-weight:600}.item small{display:block}
+.code{font:14px ui-monospace,monospace;color:var(--muted)}
+.item.done strong{color:var(--muted);text-decoration:line-through}
+.advice{background:var(--navy);color:white;display:flex;flex-direction:column;justify-content:space-between;gap:16px;border-color:transparent}
+.advice p{font-size:15px;color:#d7e8e8;max-width:42em}
+.advice h2{font-size:25px;margin:17px 0 9px;line-height:1.4}
+.eyebrow{color:#abebd2;font-weight:600;font-size:13px;letter-spacing:.05em}
+.advice .mini{color:#d7e8e8;border:1px solid #608386;font-size:12px;padding:2px 8px;border-radius:7px}
+.advice button{background:#b9f2db;color:#0a3937;font-weight:650;border:0;padding:10px 16px}
+.advice button:hover{background:#defaed}
+.advice small{color:#b3cecc;display:block;margin-top:10px}
+.section-title{margin:36px 0 16px}
+.controls{display:flex;gap:8px;flex-wrap:wrap}
+.switch{display:flex;gap:2px;padding:3px;background:#e1eaea;border-radius:10px}
+.switch button{color:#364e56;background:transparent;border:0;min-height:36px;padding:6px 13px;border-radius:7px}
+.switch [aria-pressed=true]{box-shadow:0 1px 4px #29313618;color:var(--teal);background:#fff;font-weight:700}
+figure{padding:0}
+.metric{display:grid;grid-template-columns:155px minmax(70px,1fr) 100px 105px;gap:16px;align-items:center;padding:8px 0}
+.chart-title{font-size:13px;color:var(--muted);border-bottom:1px solid var(--line);padding:0 0 12px;margin-bottom:6px}
+.metric span:nth-last-child(-n+2){text-align:right}
+.measure{background:#edf2f3;border-radius:4px;height:11px;overflow:hidden}
+.measure b{display:block;height:100%;background:#238778;border-radius:4px}
+.metric:first-child .measure b{background:#bc692c}
+.metric:first-child .size{color:var(--orange);font-weight:650}
+.value,.size{font-size:14px}
+#finding{border-radius:10px;background:#f0f6f6;margin-top:14px;padding:13px 16px;font-size:14px}
+figcaption{margin-top:12px}
+footer{padding:17px 0;margin-top:16px;border-top:1px solid #cfdddd}
+@media(max-width:820px){
+.scene{grid-template-columns:1fr}.card{padding:20px}main{padding:24px 0}
+.metric{grid-template-columns:122px 1fr 78px 93px;gap:10px;font-size:14px}
+}
+@media(max-width:550px){
+.brand{font-size:14px}.lead p{font-size:13px}header .wrap{gap:5px;padding:12px 0}
+.card{padding:16px;border-radius:14px}.item{grid-template-columns:23px minmax(0,1fr) auto;gap:6px;font-size:14px}
+.pill{padding:3px 7px}.summary{gap:5px}.summary strong{font-size:14px}
+.metric{grid-template-columns:minmax(0,1fr) 77px 85px;padding:7px 0;gap:6px;font-size:13px}
+.chart-title{padding-top:0}.chart-title span:nth-child(2){display:none}
+.measure{grid-row:2;grid-column:1/-1;height:7px}
+.value,.size{font-size:12px}.advice h2{font-size:22px}
+.controls{width:100%}select{min-width:0;max-width:100%;flex:1;padding:6px 5px;font-size:13px}.switch button{font-size:13px;padding:6px 9px}
+}
+@media print{body{background:#fff}.scene{grid-template-columns:1fr 1fr}.card{break-inside:avoid}button{display:none}.advice,.measure b{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+</style>
+</head>
+<body>
+<header><div class="wrap spread">
+  <div class="brand row"><span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span>四象限任务管理器</div>
+  <small>Agent 改进提案　·　离线演示</small>
+</div></header>
+<main class="wrap">
+  <div class="lead">
+    <h1>今天，先做哪件事？</h1>
+    <p>试着预演完成一条前置任务，看看建议会怎样变化。所有任务均为虚构示例。</p>
+  </div>
+  <section class="scene" aria-label="拟议的今日简报">
+    <div class="card">
+      <div class="summary spread"><strong>桌面发布准备</strong><div class="row"><small id="attention">4 条逾期</small><span class="pill ready">1 条可推进</span></div></div>
+      <ol id="tasks">
+        <li class="item"><span class="code">#1</span><div><strong>检查安装包</strong><small>没有未完成的前置项</small></div><span class="pill ready">可推进</span></li>
+        <li class="item"><span class="code">#2</span><div><strong>部署到正式环境</strong><small>依赖 #1 检查安装包</small></div><span class="pill watch">受阻</span></li>
+        <li class="item"><span class="code">#3</span><div><strong>等客户确认窗口</strong><small>需要客户回复</small></div><span class="pill">等反馈</span></li>
+        <li class="item"><span class="code">#4</span><div><strong>验收发布说明</strong><small>等待评审人验收</small></div><span class="pill review">待验收</span></li>
+      </ol>
+    </div>
+    <div class="card advice">
+      <div aria-live="polite" aria-atomic="true">
+        <div class="spread"><span class="eyebrow">Agent 建议</span><span class="mini" id="phase">当前状态</span></div>
+        <h2 id="headline">先检查安装包</h2>
+        <p id="reason">4 条逾期任务中，只有 #1 可以立即推进。检查通过后，#2 就能解除阻塞。#3 和 #4 仍需等人回复。</p>
+      </div>
+      <div><button id="try" aria-controls="tasks phase headline reason">预演完成 #1　→</button><small>只在本页模拟，不连接或修改看板。</small></div>
+    </div>
+  </section>
+  <section aria-labelledby="compare">
+    <div class="section-title spread">
+      <div><h2 id="compare">哪些操作最费时？</h2><p>切换任务量和父子关系数，对比当前版本的实测值。</p></div>
+      <div class="controls">
+        <select id="sample" aria-label="样本规模">
+          <option value="0">1 千条 · 250 对关系</option><option value="1">1 万条 · 无关系</option><option value="2" selected>1 万条 · 2,500 对关系</option>
+        </select>
+        <div class="switch" role="group" aria-label="耗时分位数">
+          <button aria-pressed="false" title="中位耗时">P50</button><button aria-pressed="true" title="第 95 百分位耗时">P95</button>
+        </div>
+      </div>
+    </div>
+    <figure class="card">
+      <div class="metric chart-title"><span>操作</span><span>耗时对比 · 固定上限 300 毫秒</span><span id="column">P95 耗时</span><span>返回体积</span></div>
+      <div id="rows"></div>
+      <p id="finding" aria-live="polite"></p>
+      <figcaption>每个样本中 10% 的任务逾期。P50 为中位数，P95 为 31 次计时中从小到大的第 30 次。体积按工具返回文本的 UTF-8 字节数计算。无父子关系时没有层级编号样本。</figcaption>
+    </figure>
+  </section>
+  <footer>基线 01def40　·　Node 22.23.5 独立服务　·　内存 SQLite　·　2026-12-30<br>上方简报为交互设想。下方图表仅展示本机合成测试数据，未计入模型推理或设备渲染时间。</footer>
+</main>
+<script>
+const samples = [
+  {
+    compact30: {"p50":3.09,"p95":3.83,"bytes":8319},
+    by_integer: {"p50":2.47,"p95":2.74,"bytes":1101},
+    by_path: {"p50":9.85,"p95":10.87,"bytes":1101},
+    ready30: {"p50":10.24,"p95":10.96,"bytes":7762},
+    tag30: {"p50":8.38,"p95":13.45,"bytes":8301},
+    overview1: {"p50":11.91,"p95":12.95,"bytes":106106},
+    digest: {"p50":21.56,"p95":25.14,"bytes":3040},
+    preview1: {"p50":20.59,"p95":22.66,"bytes":1503},
+  },
+  {
+    compact30: {"p50":1.71,"p95":2.16,"bytes":6783},
+    by_integer: {"p50":0.9,"p95":1.27,"bytes":930},
+    ready30: {"p50":81.05,"p95":110.25,"bytes":6783},
+    tag30: {"p50":53.41,"p95":62.13,"bytes":6788},
+    overview1: {"p50":97.49,"p95":106.38,"bytes":920435},
+    digest: {"p50":204.77,"p95":224.79,"bytes":3065},
+    preview1: {"p50":172.3,"p95":195.68,"bytes":1046},
+  },
+  {
+    compact30: {"p50":19.21,"p95":26.98,"bytes":8532},
+    by_integer: {"p50":19.27,"p95":25.24,"bytes":1101},
+    by_path: {"p50":102.16,"p95":116.66,"bytes":1101},
+    ready30: {"p50":100.16,"p95":110.13,"bytes":7871},
+    tag30: {"p50":72.2,"p95":77.79,"bytes":8325},
+    overview1: {"p50":122.98,"p95":140.92,"bytes":1007839},
+    digest: {"p50":218.42,"p95":235.83,"bytes":3069},
+    preview1: {"p50":232.59,"p95":259.35,"bytes":1503},
+  },
+];
+const el = id => document.getElementById(id);
+const names = {
+  overview1:'概览 · 每象限 1 条', preview1:'预演 · 改优先级', digest:'日报',
+  by_path:'层级编号查单项', by_integer:'整数 ID 查单项',
+  ready30:'可推进前 30 条', tag30:'标签前 30 条', compact30:'精简列表前 30 条'
+};
+const switches = document.querySelectorAll('.switch button');
+function updateChart() {
+  const sample = samples[el('sample').value];
+  const metric = switches[0].getAttribute('aria-pressed') === 'true' ? 'p50' : 'p95';
+  el('column').textContent = metric.toUpperCase() + ' 耗时';
+  const chart = el('rows');
+  chart.replaceChildren();
+  let slowest = 'overview1';
+  for (const [key,label] of Object.entries(names)) {
+    const point = sample[key];
+    const row = document.createElement('div');
+    row.className = 'metric';
+    row.innerHTML = '<span></span><div class="measure" aria-hidden="true"><b></b></div><span class="value"></span><span class="size"></span>';
+    row.firstChild.textContent = label;
+    row.querySelector('b').style.width = (point ? point[metric] / 3 : 0) + '%';
+    row.querySelector('.value').textContent = point ? point[metric].toFixed(2) + ' ms' : '无样本';
+    row.querySelector('.size').textContent = point ? (point.bytes / 1024).toFixed(1) + ' KiB' : '—';
+    if (point && point[metric] > sample[slowest][metric]) slowest = key;
+    chart.append(row);
+  }
+  const count = el('sample').value === '0' ? '100' : '1,000';
+  el('finding').textContent = '这组数据中，「' + names[slowest] + '」耗时最长。概览的返回体积最大，即使每象限只取 1 条，也附带了全部 ' + count + ' 条逾期明细。';
+}
+el('sample').addEventListener('change',updateChart);
+switches.forEach(button => button.addEventListener('click',()=>{
+  switches.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+  updateChart();
+}));
+updateChart();
+const [check,deploy] = el('tasks').children;
+let preview = false;
+el('try').addEventListener('click',()=>{
+  preview = !preview;
+  check.classList.toggle('done',preview);
+  check.lastElementChild.classList.toggle('ready',!preview);
+  check.lastElementChild.textContent = preview ? '已完成' : '可推进';
+  check.querySelector('small').textContent = preview ? '仅预演本次完成' : '没有未完成的前置项';
+  deploy.lastElementChild.className = preview ? 'pill ready' : 'pill watch';
+  deploy.lastElementChild.textContent = preview ? '可推进' : '受阻';
+  deploy.querySelector('small').textContent = preview ? '前置 #1 已完成' : '依赖 #1 检查安装包';
+  el('attention').textContent = preview ? '3 条逾期' : '4 条逾期';
+  el('phase').textContent = preview ? '预演结果' : '当前状态';
+  el('headline').textContent = preview ? '部署的前置检查已通过' : '先检查安装包';
+  el('reason').textContent = preview
+    ? '假设 #1 已完成，剩余 3 条逾期任务中只有 #2 可推进。#3 和 #4 的状态保持不变。实际部署仍需单独授权。'
+    : '4 条逾期任务中，只有 #1 可以立即推进。检查通过后，#2 就能解除阻塞。#3 和 #4 仍需等人回复。';
+  el('try').textContent = preview ? '←　返回预演前' : '预演完成 #1　→';
+});
+</script>
+</body>
+</html>

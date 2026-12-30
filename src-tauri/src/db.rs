@@ -439,6 +439,9 @@ impl Db {
         let count = backup.tasks.len();
         drop(insert);
         planning::validate(&tx)?;
+        tx.execute_batch("UPDATE agent_store SET epoch=lower(hex(randomblob(16)));
+            DELETE FROM agent_changes;
+            INSERT INTO agent_changes(kind,uid) VALUES ('reset','');").map_err(|e|e.to_string())?;
         tx.execute("DELETE FROM settings WHERE key = 'links_changed_at'", []).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         // The table was replaced wholesale with rows that keep their original `updated_at`,
@@ -1750,7 +1753,20 @@ impl Db {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let preconditions = batch_guard::preconditions(&tx, ops)?;
-        let before = visible_tasks(&tx, None)?;
+        // A pure score patch cannot affect other plans. Keep the full
+        // comparison for any operation which might alter relationships.
+        let only = match ops {
+            [op] if op.action == "update" && op.priority.is_some() && op.done.is_none()
+                && op.workspace.status.is_none() && op.workspace.archived.is_none()
+                && op.workspace.group_id.is_none() && op.workspace.origin_id.is_none()
+                && op.workspace.target_id.is_none() && op.workspace.note.is_none()
+                && op.title.is_none() && op.description.is_none() && op.tags.is_none()
+                && op.quadrant.is_none() && op.importance_score.is_none() && op.urgency_score.is_none()
+                && op.recurrence.is_none() && op.due_at.is_none() && !op.links.changed()
+                && op.links.alias.is_none() => op.id,
+            _ => None,
+        };
+        let before = preview_tasks(&tx,only)?;
         // Rollback covers SQLite, but the real writer's monotonic clock is
         // in memory. Repeated simulations must not advance it.
         let mut stamp = self.last_stamp.load(Ordering::SeqCst);
@@ -1758,7 +1774,7 @@ impl Db {
             stamp = now.max(stamp.saturating_add(1));
             stamp
         })?;
-        let after = visible_tasks(&tx, None)?;
+        let after = preview_tasks(&tx,only)?;
         tx.rollback().map_err(|e| e.to_string())?;
         Ok(planning::preview_changes(before, after, result, preconditions))
     }
@@ -2555,6 +2571,15 @@ impl Db {
         }
         Ok(applied)
     }
+}
+
+fn preview_tasks(conn:&Connection,only:Option<i64>)->Result<Vec<Task>,String>{
+    let Some(id)=only else{return visible_tasks(conn,None)};
+    let mut stmt=conn.prepare_cached(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id=? AND deleted_at IS NULL"))
+        .map_err(|e|e.to_string())?;
+    let mut rows:Vec<_>=stmt.query_row([id],read_task).optional().map_err(|e|e.to_string())?.into_iter().collect();
+    planning::attach(conn,&mut rows)?;
+    Ok(rows)
 }
 
 /// Tasks in board order, optionally only those written after `since`.
@@ -3403,7 +3428,7 @@ fn validate_unit_score(label: &str, value: f64) -> Result<(), String> {
     }
 }
 
-fn local_midnight_ms(date: chrono::NaiveDate) -> Result<i64, String> {
+pub(crate) fn local_midnight_ms(date: chrono::NaiveDate) -> Result<i64, String> {
     let naive = date.and_hms_opt(0, 0, 0).ok_or("无效日期")?;
     Local
         .from_local_datetime(&naive)

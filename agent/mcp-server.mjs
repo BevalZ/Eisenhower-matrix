@@ -44,7 +44,16 @@ const workspaceFields = {
   origin_id: taskId, origin_updated_at: { type: "integer" },
   target_id: taskId, target_updated_at: { type: "integer" },
 };
+const briefOptions = {
+  view: { type:"string", enum:["brief"], description:"优先用 brief。只读待办，返回需关注与可推进计数、原因、可解锁项，省略正文与消息。" },
+  group_id: { type:"string", description:"简报限定任务组 UID" },
+};
+const cursorOptions = {
+  consistent: { type:"boolean", description:"首屏设 true，校验整个分页期间看板未变化，返回 next_cursor 和 change_cursor。" },
+  cursor: { type:"string", minLength:1, description:"用上一页 next_cursor 继续。保持查询条件不变，不要传 offset。STALE_CURSOR 时丢弃旧页后重查。" },
+};
 const paging = {
+  ...cursorOptions,
   limit: { type: "integer", minimum: 1, maximum: 100 },
   offset: { type: "integer", minimum: 0 },
 };
@@ -92,6 +101,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        ...briefOptions,
         include_done: {
           type: "boolean",
           description: "是否包含已完成任务，默认 false。仅在用户明确提到或暗示需要查看已完成项目时才设为 true。",
@@ -108,7 +118,7 @@ const TOOLS = [
     description: "获取「今日聚焦」摘要：已逾期、今日截止、建议升级象限（Q2→Q1 / Q4→Q3）、Q1 焦点。",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: briefOptions,
     },
   },
   {
@@ -140,6 +150,9 @@ const TOOLS = [
         completed_before: { type: "integer", description: "完成时间上界（Unix 毫秒时间戳，含）" },
         deleted_only: { type: "boolean", description: "设为 true 仅查看软删除回收站中的任务" },
         include_deleted: { type: "boolean", description: "设为 true 同时包含已软删除的任务" },
+        ...cursorOptions,
+        include_uid: { type:"boolean", description:"同时返回稳定 task_uid，一致分页自动包含。" },
+        uids: { type:"array", minItems:1, maxItems:100, items:{type:"string",minLength:1},description:"按稳定 task_uid 查当前本机编号，仍需指定完成状态范围。" },
         compact: { type: "boolean", description: "精简分页。返回 id、display_id、title、quadrant、priority、done、due_at、tags、plan，省略描述。每页默认 30 条，最多 100。" },
         offset: { type: "integer", minimum: 0, description: "仅 compact=true 可用。首屏省略，保持相同查询并填上次 next_offset，null 表示已读完。" },
         parent_id: { ...lookupId, description: "按整数 id 或层级编号字符串查直接子任务" },
@@ -718,17 +731,20 @@ async function readPages(client, route, collection) {
 export async function executeTool(client, name, args = {}) {
   switch (name) {
     case "eisenhower_get_triage": {
-      return await client.call("/v1/triage");
+      return await client.call("/v1/triage"+buildQuery({view:args.view,group_id:args.group_id}));
     }
     case "eisenhower_get_context": {
       const qs = buildQuery({
         include_done: args.include_done,
         max_per_quadrant: args.max_per_quadrant,
+        view: args.view, group_id: args.group_id,
       });
       return await client.call(`/v1/context${qs}`);
     }
     case "eisenhower_list_tasks": {
       const query = { ...args };
+      if (query.uids !== undefined && (!Array.isArray(query.uids) || !query.uids.length ||
+          query.uids.some(uid=>typeof uid!=="string" || !uid.trim() || uid.includes(",")))) throw new Error("uids 需要有效的任务 UID");
       if (Array.isArray(query.ids) && !query.ids.length) throw new Error("ids 不能为空，请传入任务编号");
       const hasCompletedRange =
         query.completed_after !== undefined || query.completed_before !== undefined;
@@ -784,7 +800,7 @@ export async function executeTool(client, name, args = {}) {
     case "eisenhower_list_groups":
       return client.call("/v1/groups" + buildQuery(args));
     case "eisenhower_list_task_notes":
-      return client.call(`/v1/tasks/${Number(args.id)}/notes${buildQuery({ limit: args.limit, offset: args.offset })}`);
+      return client.call(`/v1/tasks/${Number(args.id)}/notes${buildQuery({ limit: args.limit, offset: args.offset, consistent:args.consistent, cursor:args.cursor })}`);
     case "eisenhower_get_popup_session": {
       const id = args.session_id?.trim();
       if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("无效的会话编号");
@@ -946,7 +962,7 @@ export async function handleRpcMessage(client, msg) {
         try {
           const data = await executeTool(client, toolName, toolArgs);
           return ok({
-            content: [{ type: "text", text: JSON.stringify(data, null, toolArgs.compact ? 0 : 2) }],
+            content: [{ type: "text", text: JSON.stringify(data, null, toolArgs.compact || toolArgs.view==="brief" ? 0 : 2) }],
           });
         } catch (err) {
           return ok({

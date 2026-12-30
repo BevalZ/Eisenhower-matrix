@@ -93,6 +93,18 @@ node agent/cli.mjs unbind --target claude-code
 
 ---
 
+## 精简简报和一致分页
+
+新版本的 Bridge 在健康检查中声明 `agent_reads`。旧版可继续按原方式使用。优先用 `eisenhower_get_context(view="brief")` 或 `eisenhower_get_triage(view="brief")`，可加 `group_id`。简报排除完成、取消、归档项，省略正文和消息。以本地时间统计逾期、今日截止和 48 小时内需关注的第二或第四象限任务，按任务去重。查 `attention_count` 和其中的 `ready_count`。等待、待验收和阻塞可能重叠。用 `sections.ready.ids` 在 `tasks` 查候选，`unlock_count` 为本范围内能解除最后一项阻塞的任务数。每个分区都标明总数及截断情况，任务字段 `truncated` 指标题或显示编号已缩短，按整数 ID 查详情。
+
+任务列表用 `compact=true, consistent=true`，组和复用备注用 `consistent=true`。保持其余参数相同，把 `next_cursor` 原样传给 `cursor` 直到返回空值，不要混用 `offset`。若收到 `STALE_CURSOR`，丢弃旧页后从头再查一次。持续变化时说明结果不完整，不据此批量操作。一致分页自动包含 `task_uid`，普通任务列表可传 `include_uid=true`。用 `uids` 数组查本机 ID，仍需指定完成状态或回收站范围。
+
+```sh
+node agent/cli.mjs context --brief
+node agent/cli.mjs list --compact --consistent --limit 20
+node agent/cli.mjs list --compact --limit 20 --cursor "$NEXT_CURSOR"
+```
+
 ## 任务组、备注与历史复用
 
 [应用中的操作步骤](task-workspace.md) 与 MCP、CLI 共用同一套状态和历史选择规则。以下编号来自 [工作区测试数据](../agent/fixtures/workspace.json)，实际使用时先查本机编号。

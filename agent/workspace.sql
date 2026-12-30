@@ -95,3 +95,67 @@ CREATE TABLE IF NOT EXISTS batch_receipts (
   result TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+
+-- Agent state belongs to this local database only. SQLite writers (including
+-- sync and older apps) all advance the same revision, even for old timestamps.
+CREATE TABLE IF NOT EXISTS agent_store (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  epoch TEXT NOT NULL
+);
+INSERT OR IGNORE INTO agent_store VALUES(1,lower(hex(randomblob(16))));
+CREATE TABLE IF NOT EXISTS agent_changes (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  uid TEXT NOT NULL,
+  was_group TEXT,
+  in_group TEXT,
+  old_links TEXT
+);
+-- Keep a bounded local invalidation log. Losing a range means re-baselining.
+CREATE TRIGGER IF NOT EXISTS agent_trim AFTER INSERT ON agent_changes
+WHEN NEW.seq % 1024 = 0 BEGIN
+  DELETE FROM agent_changes WHERE seq <= NEW.seq - 50000;
+END;
+CREATE TRIGGER IF NOT EXISTS agent_task_added AFTER INSERT ON tasks BEGIN
+  INSERT INTO agent_changes(kind,uid,in_group) VALUES (CASE WHEN NEW.uid IS NULL THEN 'reset' ELSE 'task' END,coalesce(NEW.uid,''),NEW.group_uid);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_task_changed AFTER UPDATE ON tasks BEGIN
+  INSERT INTO agent_changes(kind,uid,was_group,in_group,old_links)
+    VALUES (CASE WHEN NEW.uid IS OLD.uid THEN 'task' ELSE 'reset' END,coalesce(NEW.uid,''),OLD.group_uid,NEW.group_uid,
+      CASE WHEN NEW.links IS NOT OLD.links THEN OLD.links END);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_task_removed AFTER DELETE ON tasks BEGIN
+  INSERT INTO agent_changes(kind,uid,was_group,old_links) VALUES ('task',coalesce(OLD.uid,''),OLD.group_uid,OLD.links);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_comment_added AFTER INSERT ON task_comments BEGIN
+  INSERT INTO agent_changes(kind,uid) VALUES ('note',NEW.task_uid);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_comment_changed AFTER UPDATE ON task_comments BEGIN
+  INSERT INTO agent_changes(kind,uid) VALUES ('note',NEW.task_uid);
+  INSERT INTO agent_changes(kind,uid) SELECT 'note',OLD.task_uid WHERE NEW.task_uid IS NOT OLD.task_uid;
+END;
+CREATE TRIGGER IF NOT EXISTS agent_comment_removed AFTER DELETE ON task_comments BEGIN
+  INSERT INTO agent_changes(kind,uid) VALUES ('note',OLD.task_uid);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_group_added AFTER INSERT ON task_groups BEGIN
+  INSERT INTO agent_changes(kind,uid) VALUES ('group',NEW.uid);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_group_changed AFTER UPDATE ON task_groups BEGIN
+  INSERT INTO agent_changes(kind,uid) VALUES ('group',NEW.uid);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_group_removed AFTER DELETE ON task_groups BEGIN
+  INSERT INTO agent_changes(kind,uid) VALUES ('group',OLD.uid);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_slot_added AFTER INSERT ON task_child_slots BEGIN
+  INSERT INTO agent_changes(kind,uid) VALUES ('path',NEW.child_uid);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_slot_changed AFTER UPDATE ON task_child_slots BEGIN
+  INSERT INTO agent_changes(kind,uid) VALUES ('path',NEW.child_uid);
+  INSERT INTO agent_changes(kind,uid) SELECT 'path',OLD.child_uid WHERE NEW.child_uid IS NOT OLD.child_uid;
+END;
+CREATE TRIGGER IF NOT EXISTS agent_slot_removed AFTER DELETE ON task_child_slots BEGIN
+  INSERT INTO agent_changes(kind,uid) VALUES ('path',OLD.child_uid);
+END;
+CREATE VIEW IF NOT EXISTS agent_revision AS SELECT epoch,
+  coalesce((SELECT max(seq) FROM agent_changes),0) AS rev,
+  coalesce((SELECT min(seq) FROM agent_changes),1)-1 AS oldest FROM agent_store;

@@ -3117,3 +3117,92 @@ test("the integration guide lists the MCP tools and both distributed skills desc
     }
   } finally { await client.close(); }
 });
+
+const briefing = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures/briefing.json"), "utf8"));
+
+test("brief differentiates actionable work from attention, bounds details and preserves old context", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone:true });
+  const call = (name,args) => executeTool(client, "eisenhower_" + name,args);
+  try {
+    await call("batch_mutate",{ops:briefing.ops});
+    for (const name of ["get_context","get_triage"]) {
+      const view=await call(name,{view:"brief"});
+      for (const key of ["attention_count","ready_count","blocked_count","waiting_count","in_review_count"]) {
+        assert.equal(view[key],briefing[key],key);
+      }
+      assert.deepEqual(view.sections.ready.ids,briefing.ready);
+      assert.deepEqual(view.tasks.find(t=>t.id===1).unlocks,briefing.unlocks);
+      assert.equal(view.tasks.find(t=>t.id===3).blocked_count,1);
+      assert.equal(view.tasks.find(t=>t.id===3).reason,"waiting");
+      assert.equal(view.tasks.length,4);
+      assert.equal((await call(name,{view:"brief",group_id:"empty"})).pending_count,0);
+    }
+    const more=Array.from({length:40},(_,i)=>({action:"create",title:"很长的标题".repeat(100),
+      description:"正文应当省略",quadrant:1+i%4,priority:99,due_at:1680000000000}));
+    await call("batch_mutate",{ops:more});
+    const reply=await handleRpcMessage(client,{jsonrpc:"2.0",id:1,method:"tools/call",
+      params:{name:"eisenhower_get_context",arguments:{view:"brief"}}});
+    const text=reply.result.content[0].text;
+    assert.ok(Buffer.byteLength(text)<=16384);
+    assert.ok(!text.includes("正文应当省略"));
+    const {tasks,sections}=JSON.parse(text);
+    assert.equal(sections.overdue.count,44);
+    assert.equal(sections.overdue.ids.length,5);
+    assert.equal(sections.overdue.truncated,true);
+    assert.equal(sections.ready.ids.length,3);
+    assert.ok(tasks.some(t=>t.truncated));
+    assert.equal((await call("get_context",{max_per_quadrant:1})).overdue.length,44);
+  } finally { await client.close(); }
+});
+
+test("consistent reads survive restart and previews, reject stale task, group or note pages across connections",async()=>{
+  const {dir,dbPath}=tempDbPath();
+  const a=new EisenhowerBridgeClient({dbPath,preferStandalone:true});
+  const b=new EisenhowerBridgeClient({dbPath,preferStandalone:true});
+  const list=(args={})=>executeTool(a,"eisenhower_list_tasks",{compact:true,consistent:true,limit:2,...args});
+  const mutate=ops=>executeTool(b,"eisenhower_batch_mutate",{ops});
+  try {
+    await mutate(briefing.ops);
+    const first=await list();
+    assert.deepEqual(first.tasks.map(t=>t.id),briefing.first);
+    const cursor=first.next_cursor;
+    assert.ok(cursor && first.change_cursor && !("next_offset" in first));
+    const id=first.tasks[0].task_uid;
+    assert.equal((await list({uids:[id]})).tasks[0].id,2);
+    await a.close();
+    const second=await list({cursor});
+    assert.deepEqual(second.tasks.map(t=>t.id),briefing.second);
+    assert.equal(second.next_cursor,null);
+    assert.equal(first.change_cursor,second.change_cursor);
+    for(const args of [{limit:1},{sort:"due_asc"},{tag:"foo"},{group_id:"new"}]) {
+      await assert.rejects(list({...args,cursor}),/STALE_CURSOR/);
+    }
+    await assert.rejects(list({offset:0}),/offset/);
+    const preview=await executeTool(b,"eisenhower_preview_changes",{ops:[{action:"update",id:2,priority:71}]});
+    assert.deepEqual(preview.changes[0].before.plan,first.tasks[0].plan);
+    assert.equal(preview.changes[0].after.priority,71);
+    assert.deepEqual(await list({cursor}),second);
+    await mutate([{action:"complete",id:2}]);
+    await assert.rejects(list({cursor}),/STALE_CURSOR/);
+    const stale=(await list()).next_cursor;
+    await mutate([{action:"update",id:1,priority:100}]);
+    await assert.rejects(list({cursor:stale}),/STALE_CURSOR/);
+    for (let i=0;i<2;i++) {
+      await mutate([{action:"create_group",title:"项目 "+i},{action:"add_note",id:1,note:{body:"资料 "+i,reusable:true}}]);
+    }
+    for (const name of ["eisenhower_list_groups","eisenhower_list_task_notes"]) {
+      const args={consistent:true,limit:1,...(name.endsWith("notes")?{id:1}:{})};
+      const p=await executeTool(a,name,args);
+      assert.ok(p.next_cursor);
+      assert.equal((await executeTool(a,name,{...args,cursor:p.next_cursor})).next_cursor,null);
+      await mutate(name.endsWith("notes") ? [{action:"add_note",id:1,note:{body:"更多资料",reusable:true}}]
+        : [{action:"create_group",title:"另一个项目"}]);
+      await assert.rejects(executeTool(a,name,{...args,cursor:p.next_cursor}),/STALE_CURSOR/);
+    }
+    const prev=await list();
+    b.standalone.db.conn.exec("UPDATE agent_store SET epoch=lower(hex(randomblob(16)))");
+    await assert.rejects(list({cursor:prev.next_cursor}),/STALE_CURSOR/);
+  } finally {
+    await a.close();await b.close();fs.rmSync(dir,{recursive:true,force:true});
+  }
+});
