@@ -1,4 +1,4 @@
-import { stage, actionable } from "./taskWorkspace";
+import { stage, actionable, isBlocked } from "./taskWorkspace";
 import { matchesTaskTerm } from "./taskNumber";
 import type { Quadrant, Task, TaskStatus } from "./types";
 
@@ -59,7 +59,7 @@ export function buildBoardFilterPredicate(
     if (status && stage(task) !== status) return false;
     if (group && (task.group_id ?? "none") !== group) return false;
     if (readiness === "actionable" && !actionable(task)) return false;
-    if ((readiness === "ready" || readiness === "blocked") && (task.done || (readiness === "blocked") !== Boolean(task.plan?.blocked_by_ids.length))) return false;
+    if ((readiness === "ready" || readiness === "blocked") && (task.done || (readiness === "blocked") !== isBlocked(task))) return false;
     if (filter.dueTodayOrOverdue) {
       if (task.done || task.due_at == null || task.due_at > dayEnd) return false;
     }

@@ -27,13 +27,26 @@ pub(super) fn revision(conn: &Connection) -> Result<String, String> {
 }
 
 pub(super) fn duplicate_titles(conn: &Connection, q: &Query) -> Result<Value, String> {
-    let after = q.get("after").map_or(Ok(0), |v| v.parse::<i64>())
-        .ok().filter(|v| *v >= 0).ok_or("无效的查重位置")?;
-    let mut stmt = conn.prepare_cached(include_str!("../../../agent/duplicate-titles.sql"))
+    let after = q
+        .get("after")
+        .map_or(Ok(0), |v| v.parse::<i64>())
+        .ok()
+        .filter(|v| *v >= 0)
+        .ok_or("无效的查重位置")?;
+    let mut stmt = conn
+        .prepare_cached(include_str!("../../../agent/duplicate-titles.sql"))
         .map_err(|e| e.to_string())?;
-    let mut titles = stmt.query_map(params![q.get("group_id"), after], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
-    }).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let mut titles = stmt
+        .query_map(params![q.get("group_id"), after], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
     let next = (titles.len() > 500).then(|| titles[499].0);
     titles.truncate(500);
     Ok(json!({"titles":titles,"change_cursor":revision(conn)?,"next_id":next}))
@@ -461,13 +474,17 @@ mod tests {
     #[test]
     fn duplicate_candidates_are_active_and_in_exactly_one_group() {
         let db = Db::open_in_memory().unwrap();
-        let fixture: Value = serde_json::from_str(include_str!("../../../agent/fixtures/workspace.json")).unwrap();
-        let setup = db.execute_batch_ops(&serde_json::from_value::<Vec<_>>(fixture["setup"].clone()).unwrap()).unwrap();
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../agent/fixtures/workspace.json")).unwrap();
+        let setup = db
+            .execute_batch_ops(&serde_json::from_value::<Vec<_>>(fixture["setup"].clone()).unwrap())
+            .unwrap();
         let q = Query::from([("group_id".into(), setup.created_group_ids[0].clone())]);
-        let read = |query| snapshot(&db, |c| duplicate_titles(c, query)).unwrap();
+        let read = |query: &Query| snapshot(&db, |c| duplicate_titles(c, query)).unwrap();
         assert_eq!(read(&q)["titles"].as_array().unwrap().len(), 4);
         assert_eq!(read(&Query::new())["titles"][0][0], 5);
-        db.execute_batch_ops(&serde_json::from_value::<Vec<_>>(fixture["finish"].clone()).unwrap()).unwrap();
+        db.execute_batch_ops(&serde_json::from_value::<Vec<_>>(fixture["finish"].clone()).unwrap())
+            .unwrap();
         assert_eq!(read(&q)["titles"], json!([]));
     }
 

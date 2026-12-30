@@ -20,9 +20,13 @@ export function onBoard(task: Task) {
   return stage(task) !== "canceled" && !archived(task);
 }
 
+export function isBlocked(task: Task) {
+  return Boolean(task.plan?.blocked_by_ids.length || task.plan?.blocked_outside_scope);
+}
+
 export function actionable(task: Task) {
   const status = stage(task);
-  return (status === "pending" || status === "in_progress") && !archived(task) && !task.plan?.blocked_by_ids.length;
+  return (status === "pending" || status === "in_progress") && !archived(task) && !isBlocked(task);
 }
 
 export function groupProgress(tasks: Task[]) {
@@ -31,7 +35,7 @@ export function groupProgress(tasks: Task[]) {
     if (stage(t) === "canceled") canceled++;
     else if (t.done) done++;
     else if (actionable(t)) ready++;
-    else if (t.plan?.blocked_by_ids.length) blocked++;
+    else if (isBlocked(t)) blocked++;
   }
   return { done, total: tasks.length - canceled, ready, blocked, canceled };
 }

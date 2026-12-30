@@ -193,6 +193,7 @@ export function formatTasksForAgent(tasks: Task[], note = "", index = new Map(ta
       const due = task.due_at ? ` · 截止 ${new Date(task.due_at).toLocaleString("zh-CN")}` : "";
       const plan = task.plan;
       const relations = plan ? [
+        plan.blocked_outside_scope && "范围外有阻塞",
         plan.parent_id && `父任务 #${parentNumber(task)}`,
         ...([["子任务", plan.child_ids], ["前置", plan.depends_on_ids], ["后续", plan.dependent_ids],
           ["关联", plan.related_ids], ["等待", plan.blocked_by_ids]] as const)

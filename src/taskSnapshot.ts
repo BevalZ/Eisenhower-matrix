@@ -11,7 +11,7 @@ export const TASK_FIELDS = Object.keys({
 } satisfies Record<keyof Task, true>) as (keyof Task)[];
 
 const PLAN_FIELDS = Object.keys({
-  parent_id: true, canceled_dependency_ids: true,
+  parent_id: true, canceled_dependency_ids: true, blocked_outside_scope: true,
   child_ids: true, depends_on_ids: true, dependent_ids: true, related_ids: true, blocked_by_ids: true,
 } satisfies Record<keyof TaskPlan, true>) as (keyof TaskPlan)[];
 

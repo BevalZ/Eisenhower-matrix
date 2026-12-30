@@ -1,3 +1,4 @@
+import { reconcileTasks } from "./taskSnapshot";
 import { describe, expect, it } from "vitest";
 import { actionable, archived, groupProgress, onBoard, stage } from "./taskWorkspace";
 import { emptyBoardFilter, matchesBoardFilter } from "./boardFilter";
@@ -34,6 +35,21 @@ describe("task workspace", () => {
     expect(rows.filter(onBoard)).toEqual([blocked, waiting, review, pending, active]);
     expect(archived(task(8, "done", { group_archived_at: 123 }))).toBe(true);
     expect(selectDailyTriage(rows, 2000).overdue).not.toContain(canceled);
+  });
+
+  it("updates the external blocker flag without exposing hidden IDs", () => {
+    const plan = { parent_id: null, child_ids: [], related_ids: [], depends_on_ids: [], dependent_ids: [], blocked_by_ids: [] };
+    const row = task(9, "pending", { plan });
+    const hidden = task(9, "pending", { plan: { ...plan, blocked_outside_scope: true } });
+    const filter = { ...emptyBoardFilter(), readiness: "blocked" as const };
+    expect(actionable(row)).toBe(true);
+    reconcileTasks([row], [hidden]);
+    expect(actionable(row)).toBe(false);
+    expect(matchesBoardFilter(row, filter)).toBe(true);
+    expect(groupProgress([row])).toMatchObject({ ready: 0, blocked: 1 });
+    reconcileTasks([row], [task(9, "pending", { plan })]);
+    expect(actionable(row)).toBe(true);
+    expect(matchesBoardFilter(row, filter)).toBe(false);
   });
 
   it("combines the selected group with status and readiness", () => {
