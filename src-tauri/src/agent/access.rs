@@ -15,6 +15,7 @@ pub(crate) static GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new
 #[derive(Deserialize)]
 pub(crate) struct Settings {
     mode: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     group_ids: Option<Vec<String>>,
     version: String,
 }
@@ -146,10 +147,18 @@ impl Policy {
         if self.groups.is_none() {
             return Ok(());
         }
+        let mut canonical = json!(ops);
+        for op in canonical.as_array_mut().ok_or(DENIED)? {
+            op["action"] = json!(op["action"]
+                .as_str()
+                .ok_or(DENIED)?
+                .trim()
+                .to_ascii_lowercase());
+        }
         let ok: bool = conn
             .query_row(
                 include_str!("../../../agent/access-ops.sql"),
-                [json!(ops).to_string()],
+                [canonical.to_string()],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
@@ -175,6 +184,9 @@ impl Policy {
     pub fn result(&self, conn: &Connection, result: &AgentBatchResult) -> Result<(), String> {
         if self.groups.is_none() {
             return Ok(());
+        }
+        if !result.created_group_ids.is_empty() {
+            return Err(DENIED.into());
         }
         if !result.spawned_tasks.is_empty() {
             return Err("ACCESS_DENIED 周期任务会产生未分组的下一项，请在主看板完成".into());
@@ -210,7 +222,13 @@ impl Policy {
             s.applied_tasks = Db::tasks_by_ids_in(conn, &s.applied_task_ids)?;
             s.selected_task_ids = s.selected_tasks.iter().map(|t| t.id).collect();
             s.applied_task_ids = s.applied_tasks.iter().map(|t| t.id).collect();
-            s.deleted_ids.clear();
+            let mut stmt = conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?)")
+                .map_err(|e| e.to_string())?;
+            s.deleted_ids.retain(|id| {
+                stmt.query_row([*id], |r| r.get::<_, bool>(0))
+                    .unwrap_or(false)
+            });
         }
         Ok(s)
     }
@@ -426,9 +444,21 @@ mod tests {
         )
         .await
         .unwrap();
-        let input=serde_json::from_value(json!({"action":"submitted","session_id":session_id,
+        let input: crate::models::AgentPopupSubmitInput = serde_json::from_value(json!({"action":"submitted","session_id":session_id,
             "selected_task_ids":[2],"accepted_proposals":[proposal],"preconditions":page["preconditions"]})).unwrap();
-        assert_eq!(agent.submit_popup(&db, input).unwrap().applied_count, 1);
+        let approved = agent.submit_popup(&db, input.clone()).unwrap();
+        assert_eq!(approved.applied_count, 1);
+        assert!(
+            approved.selected_tasks[0]
+                .plan
+                .as_ref()
+                .unwrap()
+                .blocked_outside_scope
+        );
+        assert_eq!(
+            agent.submit_popup(&db, input).unwrap().submitted_at,
+            approved.submitted_at
+        );
         let session_path = format!("/v1/popup/session/{session_id}");
         assert_eq!(
             get(&session_path).await.unwrap()["result"]["selected_tasks"][0]["plan"]

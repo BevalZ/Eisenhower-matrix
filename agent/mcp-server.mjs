@@ -964,7 +964,8 @@ export async function executeTool(client, name, args = {}) {
     case "eisenhower_check_update": {
       try {
         return await client.call("/v1/update/check", { timeoutMs: 15_000 });
-      } catch {
+      } catch (error) {
+        if (error?.status === 403) throw error;
         return await fetchLatestRelease();
       }
     }

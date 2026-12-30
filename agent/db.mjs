@@ -838,7 +838,7 @@ export class AgentTaskDb {
     return this.createTasksBatch([raw])[0];
   }
 
-  createTasksBatch(items) {
+  createTasksBatch(items, nested = false) {
     if (!Array.isArray(items) || items.length === 0) return [];
     const normalized = items.map((raw) => normalizeCreateInput(raw));
     const device = this.deviceId();
@@ -850,7 +850,7 @@ export class AgentTaskDb {
     );
     const created = [];
     const refs = new Map();
-    this.conn.exec("BEGIN IMMEDIATE");
+    if (!nested) this.conn.exec("BEGIN IMMEDIATE");
     try {
       for (const input of normalized) {
         const now = this.nextStamp();
@@ -886,10 +886,10 @@ export class AgentTaskDb {
         buildPlans(this, true, refs);
         attachPlans(this, created);
       }
-      this.conn.exec("COMMIT");
+      if (!nested) this.conn.exec("COMMIT");
       return created;
     } catch (err) {
-      this.conn.exec("ROLLBACK");
+      if (!nested) this.conn.exec("ROLLBACK");
       throw err;
     }
   }
@@ -926,9 +926,9 @@ export class AgentTaskDb {
     }));
   }
 
-  patchTaskWithNext(id, patch) {
+  patchTaskWithNext(id, patch, nested = false) {
     if (patch.title !== undefined && !String(patch.title).trim()) throw new Error("任务标题不能为空");
-    const result = this.executeBatchOps([{ ...patch, action: "update", id: Number(id) }]);
+    const result = this.executeBatchOps([{ ...patch, action: "update", id: Number(id) }], false, {}, nested);
     return { task: this.getTask(id), next_task: result.spawned_tasks[0] ?? null };
   }
 
@@ -936,10 +936,10 @@ export class AgentTaskDb {
     return this.patchTaskWithNext(id, patch).task;
   }
 
-  toggleDoneWithNext(id) {
+  toggleDoneWithNext(id, nested = false) {
     const task = this.getTask(id);
     if (!task) throw new Error("任务不存在或已被删除");
-    return this.setDoneWithNext(id, !task.done);
+    return this.patchTaskWithNext(id, {done: !task.done}, nested);
   }
 
   toggleDone(id) {
@@ -964,7 +964,7 @@ export class AgentTaskDb {
     ).run(now, now, device, Number(id));
   }
 
-  restoreTasks(ids) {
+  restoreTasks(ids, nested = false) {
     if (!Array.isArray(ids) || ids.length === 0) return 0;
     const now = this.nextStamp();
     const device = this.deviceId();
@@ -974,7 +974,7 @@ export class AgentTaskDb {
        WHERE id = ? AND deleted_at IS NOT NULL`,
     );
     let restored = 0;
-    this.conn.exec("BEGIN");
+    if (!nested) this.conn.exec("BEGIN");
     try {
       for (const raw of ids) {
         const id = Number(raw);
@@ -982,15 +982,15 @@ export class AgentTaskDb {
         const info = stmt.run(now, device, id);
         restored += Number(info.changes ?? 0);
       }
-      this.conn.exec("COMMIT");
+      if (!nested) this.conn.exec("COMMIT");
       return restored;
     } catch (err) {
-      this.conn.exec("ROLLBACK");
+      if (!nested) this.conn.exec("ROLLBACK");
       throw err;
     }
   }
 
-  reorderTasks(moves) {
+  reorderTasks(moves, nested = false) {
     if (!Array.isArray(moves) || moves.length === 0) return;
     const now = this.nextStamp();
     const device = this.deviceId();
@@ -1000,7 +1000,7 @@ export class AgentTaskDb {
        SET quadrant = ?, priority = ?, updated_at = ?, updated_by = ?
        WHERE id = ? AND deleted_at IS NULL`,
     );
-    this.conn.exec("BEGIN");
+    if (!nested) this.conn.exec("BEGIN");
     try {
       for (const m of moves) {
         const q = validQuadrant(m.quadrant);
@@ -1013,9 +1013,9 @@ export class AgentTaskDb {
           this.recordTaskEvent(Number(m.id), "quadrant_moved", Number(prev.quadrant), q, now);
         }
       }
-      this.conn.exec("COMMIT");
+      if (!nested) this.conn.exec("COMMIT");
     } catch (err) {
-      this.conn.exec("ROLLBACK");
+      if (!nested) this.conn.exec("ROLLBACK");
       throw err;
     }
   }
@@ -1813,7 +1813,7 @@ export class AgentTaskDb {
         writeLinks(this, id, { depends_on_ids }, refs, now, device);
       }
       if (access) checkResult(this, access, {
-        created_ids: createdIds, updated_ids: updatedIds, deleted_ids: deletedIds,
+        created_group_ids: createdGroupIds, created_ids: createdIds, updated_ids: updatedIds, deleted_ids: deletedIds,
         restored_ids: restoredIds, spawned_tasks: spawnedTasks,
       });
       if (ops.some(hasLinks)) buildPlans(this, true, refs);

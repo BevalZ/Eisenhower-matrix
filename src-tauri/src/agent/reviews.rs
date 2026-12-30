@@ -150,12 +150,6 @@ pub(super) fn commit(
             return Err(super::access::DENIED.into());
         }
         access.ids(&tx, &input.selected_task_ids)?;
-        if !ops.is_empty() {
-            if input.preconditions.is_none() || current.proposals.is_empty() {
-                return Err(super::access::DENIED.into());
-            }
-            access.ops(&tx, &ops, true)?;
-        }
     }
     if !valid_epoch(&tx, id)? {
         return Err("REVIEW_UNKNOWN 数据库已恢复，请重新核对任务".into());
@@ -179,6 +173,12 @@ pub(super) fn commit(
         _ => {}
     }
 
+    if access.limited() && !ops.is_empty() {
+        if input.preconditions.is_none() || agent.current_popup().proposals.is_empty() {
+            return Err(super::access::DENIED.into());
+        }
+        access.ops(&tx, &ops, true)?;
+    }
     let linked = input.preconditions.is_some()
         || input.idempotency_key.is_some()
         || ops.iter().any(|p| {

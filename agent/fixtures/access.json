@@ -21,6 +21,7 @@
   "denied": [
     {"action":"create","title":"未分组"},
     {"action":"create_group","title":"其他组"},
+    {"action":"\tCREATE_GROUP\t","title":"不可新建"},
     {"action":"update","id":1,"group_id":null},
     {"action":"update","id":1,"parent_id":7},
     {"action":"update","id":1,"related_ids":[8]},

@@ -1,4 +1,4 @@
-import { policy, checkRoute, checkOps, checkIds, checkSession, describeAccess, deny, restrictReply } from "./access.mjs";
+import { directMutation, policy, checkRoute, checkOps, checkIds, checkSession, describeAccess, deny, restrictReply } from "./access.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -649,12 +649,13 @@ export class StandaloneAgentServer {
     const input = ["POST", "PUT", "PATCH"].includes(method) ? await readJsonBody(req) : {};
     const access = policy(this.db);
     if (browser) {
-      if (browser !== this.approvalToken || !["/v1/popup/state", "/v1/popup/preview",
+      if (!this.currentPopup.session_id.startsWith(access.prefix) || browser !== this.approvalToken || !["/v1/popup/state", "/v1/popup/preview",
           "/v1/popup/submit", "/v1/popup/close", "/v1/tasks"].includes(pathname) ||
           (pathname === "/v1/tasks" && method !== "GET")) deny();
       checkSession(access, this.currentPopup.session_id);
     }
     checkRoute(access, method, pathname, query, browser);
+    const writeDirect = write => directMutation(this.db, write);
     const readSnapshot = read => snapshot(this.db, read, access.version);
     const sessionReply = id => readSnapshot(() => {
       checkSession(access, id);
@@ -684,7 +685,7 @@ export class StandaloneAgentServer {
     }
 
     if (method === "GET" && ["/v1/context","/v1/triage"].includes(pathname) && query.view==="brief") {
-      return readSnapshot(()=>brief(this.db,query));
+      return readSnapshot(() => brief(this.db,query));
     }
     if (method === "GET" && pathname === "/v1/context") {
       const includeDone = ["1", "true", "yes"].includes(String(query.include_done || "").toLowerCase());
@@ -698,19 +699,19 @@ export class StandaloneAgentServer {
 
     if (method === "POST" && ["/v1/history/find", "/v1/history/scope"].includes(pathname)) {
       const read = pathname.endsWith("/find") ? findHistory : historyScope;
-      return readSnapshot( () => read(this.db, input));
+      return readSnapshot(() => read(this.db, input));
     }
     if (method === "GET" && pathname === "/v1/duplicates/titles") {
-      return readSnapshot( () => duplicateTitles(this.db,query));
+      return readSnapshot(() => duplicateTitles(this.db,query));
     }
     if (method === "GET" && pathname === "/v1/handoff") {
-      return readSnapshot( () => resumeHandoff(this.db, query));
+      return readSnapshot(() => resumeHandoff(this.db, query));
     }
     if (method === "POST" && pathname === "/v1/handoff") {
       return saveHandoff(this.db, input, true);
     }
     if (method === "GET" && pathname === "/v1/changes") {
-      return readSnapshot( () => changes(this.db, query));
+      return readSnapshot(() => changes(this.db, query));
     }
     if (method === "GET" && pathname === "/v1/stats") {
       return this.db.getStats();
@@ -719,7 +720,7 @@ export class StandaloneAgentServer {
     if (method === "GET" && pathname === "/v1/analytics") {
       const days = query.days ? Number(query.days) : 30;
       const staleDays = query.stale_days ? Number(query.stale_days) : 7;
-      return readSnapshot( () => this.db.getAnalytics({ days, staleDays }));
+      return readSnapshot(() => this.db.getAnalytics({ days, staleDays }));
     }
 
     if (method === "GET" && pathname === "/v1/learning") {
@@ -729,7 +730,7 @@ export class StandaloneAgentServer {
     if (method === "GET" && pathname === "/v1/digest") {
       const period = query.period || "daily";
       const days = query.days ? Number(query.days) : undefined;
-      return readSnapshot( () => this.db.getDigest({ period, days }));
+      return readSnapshot(() => this.db.getDigest({ period, days }));
     }
 
     if (method === "GET" && pathname === "/v1/triage") {
@@ -774,23 +775,23 @@ export class StandaloneAgentServer {
 
     if (method === "GET" && (["/v1/tasks","/v1/history/notes","/v1/groups"].includes(pathname)
         || /^\/v1\/tasks\/\d+\/notes$/.test(pathname))) {
-      return readSnapshot(()=>readCollection(this.db,pathname,query));
+      return readSnapshot(() => readCollection(this.db,pathname,query));
     }
 
     if (method === "POST" && pathname === "/v1/tasks") {
       const body = input;
       if (Array.isArray(body.tasks)) {
         if (!body.tasks.length) throw new Error("tasks 不能为空");
-        const created = this.db.createTasksBatch(body.tasks);
+        const created = writeDirect(() => this.db.createTasksBatch(body.tasks, true));
         return { created, count: created.length };
       }
-      const task = this.db.createTask(body);
+      const [task] = writeDirect(() => this.db.createTasksBatch([body], true));
       return { task };
     }
 
     if (method === "POST" && pathname === "/v1/tasks/reorder") {
       const body = input;
-      this.db.reorderTasks(body.moves || []);
+      writeDirect(() => this.db.reorderTasks(body.moves || [], true));
       return { ok: true, moved: (body.moves || []).length };
     }
 
@@ -798,9 +799,10 @@ export class StandaloneAgentServer {
       const body = input;
       const ids = Array.isArray(body.ids) ? body.ids : [];
       if (!ids.length) throw new Error("ids 不能为空");
-      const restored = this.db.restoreTasks(ids);
-      const tasks = this.db.getTasksByIds(ids);
-      return { ok: true, restored, tasks };
+      return writeDirect(() => {
+        const restored = this.db.restoreTasks(ids, true);
+        return { ok: true, restored, tasks: this.db.getTasksByIds(ids) };
+      });
     }
 
     if (method === "POST" && ["/v1/tasks/batch", "/v1/tasks/preview"].includes(pathname)) {
@@ -886,7 +888,7 @@ export class StandaloneAgentServer {
         created_at: Date.now(),
       };
 
-      // The launch URL grants access to the whole Bridge. Keep it out of
+      // The launch URL contains a credential. Keep it out of
       // ordinary responses, which may be copied into chat or terminal logs.
       const launch = body.no_browser
         ? { launched: false, launcher: null }
@@ -919,8 +921,11 @@ export class StandaloneAgentServer {
 
     if (method === "POST" && pathname === "/v1/popup/submit") {
       const body = input;
-      const {submission,replay}=commitReview(this,body,Boolean(browser));
-      if (replay) return submission;
+      const decision = commitReview(this,body,Boolean(browser));
+      const submission = access.restricted
+        ? readSnapshot(() => restrictReply(this.db, access, { result: decision.submission }).result)
+        : decision.submission;
+      if (decision.replay) return submission;
       const action=submission.action;
       this.recordSubmission(submission);
 
@@ -971,7 +976,7 @@ export class StandaloneAgentServer {
       }
       if (method === "POST" && rest.endsWith("/toggle")) {
         const id = Number(rest.slice(0, -"/toggle".length));
-        const { task, next_task } = this.db.toggleDoneWithNext(id);
+        const { task, next_task } = writeDirect(() => this.db.toggleDoneWithNext(id, true));
         return { ok: true, task, next_task };
       }
       const id = Number(rest);
@@ -987,11 +992,11 @@ export class StandaloneAgentServer {
         }
         if (method === "PATCH" || method === "PUT") {
           const patch = input;
-          const { task, next_task } = this.db.patchTaskWithNext(id, patch);
+          const { task, next_task } = writeDirect(() => this.db.patchTaskWithNext(id, patch, true));
           return { task, next_task };
         }
         if (method === "DELETE") {
-          this.db.deleteTask(id);
+          writeDirect(() => this.db.deleteTask(id));
           return { ok: true, deleted_id: id };
         }
       }

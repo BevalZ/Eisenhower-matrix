@@ -3855,7 +3855,11 @@ test("read-only denies mutations, and propose requires current UI approval with 
     await assert.rejects(submit(token,{...body,session_id:first.session_id}),/ACCESS_DENIED/);
     await assert.rejects(submit(token,{...body,selected_task_ids:[7]}),/ACCESS_DENIED/);
     assert.deepEqual(db.getTask(1),before);
-    const ok = await submit(token,{...body,selected_task_ids:[2]});
+    const replyBody = {...body,selected_task_ids:[2]};
+    const ok = await submit(token,replyBody);
+    assert.deepEqual(await submit(token,replyBody),ok);
+    assert.deepEqual(ok.selected_tasks[0].plan.depends_on_ids,[]);
+    assert.equal(ok.selected_tasks[0].plan.blocked_outside_scope,true);
     assert.equal(ok.applied_count,1);
     assert.equal(db.getTask(1).title,"核对交付");
     const status = () => client.call("/v1/popup/session/"+session_id);
@@ -3892,4 +3896,31 @@ test("scoped writes validate every reference and mixed batch, including recurren
     await assert.rejects(post("tasks/batch",request),/ACCESS_DENIED/);
     assert.equal(db.getTasks().length,10);
   } finally {await client.close();}
+});
+
+test("a permission change before the SQLite writer lock also stops a legacy Bridge update", async () => {
+  const {dir, dbPath} = tempDbPath();
+  const {client, db} = await setupAccess(dbPath);
+  const owner = new AgentTaskDb(dbPath);
+  const execute = db.conn.exec.bind(db.conn);
+  let switched = false;
+  try {
+    db.conn.exec = sql => {
+      if (!switched && sql === "BEGIN IMMEDIATE") {
+        switched = true;
+        setTestAccess(owner,"read_only");
+      }
+      return execute(sql);
+    };
+    await assert.rejects(client.call("/v1/tasks/1",{method:"PATCH",body:{title:"不能写入"}}), /ACCESS_DENIED/);
+    assert.ok(switched);
+    assert.equal(owner.getTask(1).title,"准备交付");
+    setTestAccess(owner,"direct");
+    assert.equal((await client.call("/v1/tasks/1",{method:"PATCH",body:{title:"再次授权"}})).task.title,"再次授权");
+  } finally {
+    db.conn.exec = execute;
+    owner.close();
+    await client.close();
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
 });

@@ -353,7 +353,12 @@ impl AgentControl {
     pub fn submit_popup(&self, db: &Db, mut input: AgentPopupSubmitInput) -> Result<AgentPopupSubmission, String> {
         let _writer = self.submit_lock.lock().map_err(|e|e.to_string())?;
         if input.session_id.trim().is_empty(){input.session_id=self.current_popup().session_id;}
-        let (submission,replay)=reviews::commit(self,db,&input)?;
+        let (mut submission,replay)=reviews::commit(self,db,&input)?;
+        let policy=access::Policy::current(db)?;
+        if policy.limited() {
+            policy.session(&submission.session_id)?;
+            submission=access::read(db, |conn| policy.filter_reply(conn,submission))?;
+        }
         if replay {return Ok(submission);}
         if submission.applied_count>0 {notify_tasks_changed();}
 

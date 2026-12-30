@@ -57,7 +57,8 @@ export function checkOps(db, access, ops, review = false) {
   if (!access.restricted) return;
   if (!Array.isArray(ops) || ops.some(op => !op || typeof op.action !== "string" ||
       [op.id, op.task_id, op.origin_id, op.target_id].some(id => id != null && !Number.isSafeInteger(id)))) deny();
-  if (!db.stmt(opsSql).get(JSON.stringify(ops)).ok) deny("操作或关联超出授权组，请在主看板核对");
+  const canonical = ops.map(op => ({ ...op, action: op.action.trim().toLowerCase() }));
+  if (!db.stmt(opsSql).get(JSON.stringify(canonical)).ok) deny("操作或关联超出授权组，请在主看板核对");
 }
 
 export function checkGroup(access, group) {
@@ -76,8 +77,24 @@ export function checkIds(db, access, ids) {
 // requests. In particular, completing a recurrence can spawn an ungrouped row.
 export function checkResult(db, access, result) {
   if (!access.restricted) return;
+  if (result.created_group_ids?.length) deny();
   if (result.spawned_tasks?.length) deny("周期任务会产生未分组的下一项，请在主看板完成");
   checkIds(db, access, [...result.created_ids, ...result.updated_ids, ...result.deleted_ids, ...result.restored_ids]);
+}
+
+// A desktop change can commit while an independent service is waiting for
+// the writer lock. Check legacy routes under the same lock as the mutations.
+export function directMutation(db, write) {
+  db.conn.exec("BEGIN IMMEDIATE");
+  try {
+    if (policy(db).limited) deny();
+    const value = write();
+    db.conn.exec("COMMIT");
+    return value;
+  } catch (error) {
+    db.conn.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 export function checkSession(access, id) {
@@ -95,6 +112,6 @@ export function restrictReply(db, access, reply) {
     result[idKey] = tasks.map(t => t.id);
     result[key + "_tasks"] = tasks;
   }
-  result.deleted_ids = [];
+  result.deleted_ids = (result.deleted_ids ?? []).filter(id => db.stmt("SELECT 1 FROM tasks WHERE id=?").get(id));
   return { ...reply, result };
 }

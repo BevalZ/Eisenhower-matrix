@@ -54,10 +54,6 @@ export function commitReview(server,body,browser = false) {
       checkSession(access, id);
       if (id !== server.currentPopup.session_id || (!browser && action !== "cancelled")) deny();
       checkIds(db, access, selected);
-      if (accepted.length) {
-        if (!body.preconditions || !server.currentPopup.proposals.length) deny();
-        checkOps(db, access, db.proposalOps(accepted), true);
-      }
     }
     if (!validEpoch(db,id)) throw new Error("REVIEW_UNKNOWN 数据库已恢复，请重新核对任务");
     const prior=id && stored(db,id);
@@ -71,6 +67,10 @@ export function commitReview(server,body,browser = false) {
       };
       db.conn.exec("COMMIT");
       return {submission,replay:true};
+    }
+    if (access.limited && accepted.length) {
+      if (!body.preconditions || !server.currentPopup.proposals.length) deny();
+      checkOps(db, access, db.proposalOps(accepted), true);
     }
     const applied_tasks=[],created_group_ids=[],deleted_ids=[],errors=[],failed_indices=[];
     let applied_count=0;
