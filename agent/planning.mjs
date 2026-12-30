@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { isActionable } from "./workspace.mjs";
 
+const SCOPED_EDGES = fs.readFileSync(new URL("./scoped-edges.sql", import.meta.url), "utf8");
 const EDGES = fs.readFileSync(new URL("./task-edges.sql", import.meta.url), "utf8");
 
 export function hasLinks(input) {
@@ -90,7 +91,7 @@ function cycleMessage(nodes, refs) {
 
 // Read only direct relationships, including IDs outside the current result page.
 // A full cycle check is needed only when writing links, including hidden ones.
-export function buildPlans(db, validate = false, refs, parents) {
+export function buildPlans(db, validate = false, refs, parents, ids) {
   const nodes = new Map();
   function node(id) {
     if (!nodes.has(id)) {
@@ -103,7 +104,8 @@ export function buildPlans(db, validate = false, refs, parents) {
     }
     return nodes.get(id).plan;
   }
-  for (const edge of db.stmt(EDGES).iterate()) {
+  const edges = ids && !validate ? db.stmt(SCOPED_EDGES).iterate(JSON.stringify(ids)) : db.stmt(EDGES).iterate();
+  for (const edge of edges) {
     // Hidden edges reserve the same number for the recycle bin and restore.
     if (parents && edge.child_slot != null) {
       parents.set(edge.source_id, { id: edge.target_id, slot: edge.child_slot });
@@ -150,9 +152,9 @@ export function buildPlans(db, validate = false, refs, parents) {
   if (ready.length !== nodes.size) throw new Error(cycleMessage(nodes, refs));
 }
 
-export function planReader(db) {
+export function planReader(db, ids) {
   const parents = new Map();
-  const nodes = buildPlans(db, false, undefined, parents);
+  const nodes = buildPlans(db, false, undefined, parents, ids);
   return task => {
     task.plan = nodes.get(task.id)?.plan ?? null;
     if (parents.has(task.id)) task.display_id = displayId(task.id, parents);
@@ -160,7 +162,7 @@ export function planReader(db) {
 }
 
 export function attachPlans(db, tasks) {
-  if (tasks.length) tasks.forEach(planReader(db));
+  if (tasks.length) tasks.forEach(planReader(db, tasks.length <= 100 ? tasks.map(t => t.id) : undefined));
   return tasks;
 }
 

@@ -172,3 +172,43 @@ CREATE TABLE IF NOT EXISTS agent_reviews (
 CREATE INDEX IF NOT EXISTS idx_agent_reviews_active ON agent_reviews(saved_at) WHERE summary IS NOT NULL;
 UPDATE agent_reviews SET summary=NULL,fingerprint=NULL,request_key=NULL
   WHERE summary IS NOT NULL AND saved_at <= (unixepoch()-2592000)*1000;
+
+-- Local reverse index for incremental readers. Keep links to deleted or
+-- missing targets so a later restore/import also invalidates their sources.
+CREATE TABLE IF NOT EXISTS agent_links (
+  source TEXT NOT NULL,
+  target TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  PRIMARY KEY(source,target,kind)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_agent_target ON agent_links(target,kind,source);
+CREATE TABLE IF NOT EXISTS agent_migrations (name TEXT PRIMARY KEY NOT NULL);
+INSERT OR IGNORE INTO agent_links(source,target,kind)
+SELECT t.uid, j.value, e.key FROM tasks t INDEXED BY idx_tasks_links
+CROSS JOIN json_each(t.links) e
+CROSS JOIN json_each(CASE WHEN e.type='array' THEN e.value ELSE json_array(e.value) END) j
+WHERE t.links IS NOT NULL AND j.type='text' AND t.uid IS NOT NULL
+  AND NOT EXISTS(SELECT 1 FROM agent_migrations WHERE name='links-v1');
+INSERT OR IGNORE INTO agent_migrations VALUES('links-v1');
+CREATE TRIGGER IF NOT EXISTS agent_links_insert AFTER INSERT ON tasks
+WHEN NEW.uid IS NOT NULL AND NEW.links IS NOT NULL BEGIN
+  INSERT OR IGNORE INTO agent_links(source,target,kind)
+    SELECT NEW.uid,j.value,e.key FROM json_each(NEW.links) e
+    CROSS JOIN json_each(CASE WHEN e.type='array' THEN e.value ELSE json_array(e.value) END) j
+    WHERE j.type='text';
+END;
+CREATE TRIGGER IF NOT EXISTS agent_links_update AFTER UPDATE OF links,uid ON tasks
+WHEN OLD.uid IS NOT NEW.uid OR OLD.links IS NOT NEW.links BEGIN
+  DELETE FROM agent_links WHERE source=OLD.uid;
+  INSERT OR IGNORE INTO agent_links(source,target,kind)
+    SELECT NEW.uid,j.value,e.key FROM json_each(NEW.links) e
+    CROSS JOIN json_each(CASE WHEN e.type='array' THEN e.value ELSE json_array(e.value) END) j
+    WHERE NEW.uid IS NOT NULL AND j.type='text';
+END;
+CREATE TRIGGER IF NOT EXISTS agent_links_delete AFTER DELETE ON tasks BEGIN
+  DELETE FROM agent_links WHERE source=OLD.uid;
+END;
+CREATE TRIGGER IF NOT EXISTS agent_group_rekey AFTER UPDATE OF uid ON task_groups
+WHEN OLD.uid IS NOT NEW.uid BEGIN
+  INSERT INTO agent_changes(kind,uid) VALUES ('reset','');
+END;

@@ -33,6 +33,7 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 |---|---|
 | `eisenhower_get_context` | 获取面向 LLM 优化的实时四象限上下文（统计、逾期、各象限未完成待办、最近用户消息；默认不含已完成项） |
 | `eisenhower_list_tasks` | 按象限、标签、时间、`blocked` 或 `parent_id` 筛选任务。默认仅返回未完成项，用 `compact=true` 分页，用 `ids` 查详情 |
+| `eisenhower_get_changes` | 从同库位置分页读取任务和任务组的净变化 |
 | `eisenhower_list_groups` | 分页查任务组，包含已归档组 |
 | `eisenhower_list_task_notes` | 按任务编号分页读取明确标为供复用参考的备注 |
 | `eisenhower_find_similar_completed` | 按当前任务或关键词查至多三个已完成案例和匹配依据 |
@@ -103,6 +104,20 @@ node agent/cli.mjs unbind --target claude-code
 node agent/cli.mjs context --brief
 node agent/cli.mjs list --compact --consistent --limit 20
 node agent/cli.mjs list --compact --limit 20 --cursor "$NEXT_CURSOR"
+```
+
+## 本机增量查询
+
+`eisenhower_get_changes`、`GET /v1/changes` 和 CLI `changes` 读取本机 SQLite 的净变化。需要 Bridge 报告 `change_feed=true`。它与小窗消息、操作历史分开保存，不依赖各设备的时钟。
+
+1. 用 `list_tasks(compact=true, consistent=true, include_done=true, group_id=…)` 读完整个范围，把每个 `task_uid` 映射到任务并保存这轮的 `change_cursor`。不同组各自保存位置。简报也给出当前位置，只能用作从现在开始观察的起点，不能把简报当作完整清单。
+2. 调 `eisenhower_get_changes(since=位置, group_id=…, limit=30)`。保留原参数，按 `next_cursor` 传 `cursor` 续页。按 `kind` 与 `uid` 合并。移出当前组、移入回收站或已删除的记录为 `remove`，其余为 `upsert`。同一实体只给最终状态。间接受影响的任务标记 `direct=false`。如原清单不含已取消项，收到 `status="canceled"` 也要从清单移除。按原筛选条件重新判断成员和次序。
+3. `notes_changed` 提醒重新查询允许复用的备注，增量不含备注正文。`refresh_time_filters=true` 表示即使没有写入，也要按新时间重算逾期或重读简报。每页共享同一个查询时刻。只有末页给出新的 `change_cursor`，整轮核对成功才替换旧位置。
+4. 换库、整库恢复、记录清理、游标与条件不符或翻页期间发生写入会返回 `reset_required=true`。丢弃本轮临时结果，重新建基线。变更记录约保留最近 5 万条，单个批次可能产生多条记录。
+
+```bash
+node agent/cli.mjs changes --since "$CHANGE_CURSOR" --group "$GROUP_UID" --limit 30
+node agent/cli.mjs changes --since "$CHANGE_CURSOR" --group "$GROUP_UID" --limit 30 --cursor "$NEXT_CURSOR"
 ```
 
 ## 任务组、备注与历史复用

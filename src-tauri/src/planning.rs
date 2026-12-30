@@ -240,11 +240,14 @@ fn graph(
     conn: &Connection,
     validate: bool,
     refs: Option<&HashMap<String, i64>>,
+    ids: Option<&[i64]>,
 ) -> Result<Graph, String> {
     let mut nodes = HashMap::<i64, Node>::new();
     let mut parents = HashMap::new();
-    let mut stmt = conn.prepare_cached(EDGES).map_err(|e| e.to_string())?;
-    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let sql = if ids.is_some() { include_str!("../../agent/scoped-edges.sql") } else { EDGES };
+    let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
+    let params = ids.map(|v| serde_json::json!(v).to_string());
+    let mut rows = stmt.query(rusqlite::params_from_iter(params)).map_err(|e| e.to_string())?;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let from = row.get::<_, i64>(0).map_err(|e| e.to_string())?;
         let to = row.get::<_, i64>(1).map_err(|e| e.to_string())?;
@@ -331,11 +334,11 @@ fn graph(
 }
 
 pub fn validate(conn: &Connection) -> Result<(), String> {
-    graph(conn, true, None).map(|_| ())
+    graph(conn, true, None, None).map(|_| ())
 }
 
 pub fn validate_batch(conn: &Connection, refs: &HashMap<String, i64>) -> Result<(), String> {
-    graph(conn, true, Some(refs)).map(|_| ())
+    graph(conn, true, Some(refs), None).map(|_| ())
 }
 
 pub fn attach<'a>(
@@ -346,7 +349,14 @@ pub fn attach<'a>(
     if tasks.peek().is_none() {
         return Ok(());
     }
-    let fill = plan_reader(conn)?;
+    if tasks.size_hint().1.is_some_and(|n| n <= 100) {
+        let selected: Vec<_> = tasks.collect();
+        let ids: Vec<_> = selected.iter().map(|task| task.id).collect();
+        let fill = plan_reader(conn, Some(&ids))?;
+        for task in selected { fill(task)?; }
+        return Ok(());
+    }
+    let fill = plan_reader(conn, None)?;
     for task in tasks {
         fill(task)?;
     }
@@ -354,8 +364,8 @@ pub fn attach<'a>(
 }
 
 /// Resolve one graph per read snapshot, even when filters need several batches.
-pub(crate) fn plan_reader(conn: &Connection) -> Result<impl Fn(&mut Task) -> Result<(), String>, String> {
-    let plans = graph(conn, false, None)?;
+pub(crate) fn plan_reader(conn: &Connection, ids: Option<&[i64]>) -> Result<impl Fn(&mut Task) -> Result<(), String>, String> {
+    let plans = graph(conn, false, None, ids)?;
     Ok(move |task: &mut Task| {
         task.plan = plans.nodes.get(&task.id).map(|node| node.plan.clone());
         if plans.parents.contains_key(&task.id) {

@@ -16,6 +16,9 @@ mod desktop {
 
     const BUNDLED_FILES: &[(&str, &str)] = &[
         ("paths.mjs", include_str!("../../agent/paths.mjs")),
+        ("changes.mjs", include_str!("../../agent/changes.mjs")),
+        ("changes.sql", include_str!("../../agent/changes.sql")),
+        ("scoped-edges.sql", include_str!("../../agent/scoped-edges.sql")),
         ("digest.sql", include_str!("../../agent/digest.sql")),
         ("brief.sql", include_str!("../../agent/brief.sql")),
         ("reviews.mjs", include_str!("../../agent/reviews.mjs")),

@@ -287,6 +287,16 @@ fn query_tasks(
     };
     let mut query = q.clone();
     query.remove("limit");
+    if push_page {
+        let mut selected = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        planning::attach(conn, &mut selected)?;
+        let mut selected = filter_tasks_at(selected, &query, now);
+        let more = selected.len() > p.limit;
+        selected.truncate(p.limit);
+        return Ok((selected, more));
+    }
     let mut skip = if push_page { 0 } else { p.offset };
     let mut out = Vec::with_capacity(p.limit);
     let mut fill = None;
@@ -302,7 +312,7 @@ fn query_tasks(
             return Ok((out, false));
         }
         if fill.is_none() {
-            fill = Some(planning::plan_reader(conn)?);
+            fill = Some(planning::plan_reader(conn, None)?);
         }
         if let Some(attach) = &fill {
             for t in &mut chunk {

@@ -10,7 +10,7 @@ function capabilities(health) {
   return {
     taskPlanning: health.task_planning, compactTasks: health.compact_tasks, taskWorkspace: health.task_workspace,
     agentReads: health.agent_reads, previewPages: health.preview_pages, guardedBatches: health.guarded_batches,
-    historyReads: health.history_reads,
+    historyReads: health.history_reads, changeFeed: health.change_feed,
   };
 }
 
@@ -19,6 +19,9 @@ function capabilities(health) {
 function checkBridgeSupport(endpoint, path, body) {
   const [route, search] = path.split("?");
   const query = new URLSearchParams(search);
+  if (!endpoint.changeFeed && route === "/v1/changes") {
+    throw new Error("UNSUPPORTED 当前 Bridge 不支持增量查询，请升级或按原范围重新查询。");
+  }
   if (!endpoint.agentReads && (query.get("view") === "brief" ||
       ["consistent", "cursor", "uids", "include_uid"].some(k=>query.has(k)))) {
     throw new Error("UNSUPPORTED 当前 Bridge 不支持简报、稳定编号或一致分页，请升级并重启。");
@@ -276,6 +279,7 @@ export class EisenhowerBridgeClient {
       agentReads: true,
       previewPages: true,
       historyReads: true,
+      changeFeed: true,
     };
     this.endpointVerifiedAt = Date.now();
     return this.endpoint;

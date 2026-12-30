@@ -328,6 +328,14 @@ const TOOLS = [
     inputSchema: { type: "object", required: ["id"], properties: { id: taskId, ...paging } },
   },
   {
+    name: "eisenhower_get_changes",
+    description: "从同库 change_cursor 读取任务和组的净变化，包括移出、归档、备注和关系两端。保持 since 和 group_id 不变，逐页读完后才保存新位置。reset_required 时重新建基线，日期条件每次重算。",
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: "object", required: ["since"], properties: {
+      since: { type: "string", minLength: 1 }, group_id: { type: "string" }, cursor: cursorOptions.cursor, limit: paging.limit,
+    } },
+  },
+  {
     name: "eisenhower_list_groups",
     description: "列出跨象限任务组，含已归档组。用返回的 uid 作为 list_tasks 的 group_id。",
     inputSchema: { type: "object", properties: paging },
@@ -797,6 +805,8 @@ export async function executeTool(client, name, args = {}) {
       });
       return await client.call(`/v1/digest${qs}`);
     }
+    case "eisenhower_get_changes":
+      return client.call("/v1/changes" + buildQuery({ since: args.since, group_id: args.group_id, cursor: args.cursor, limit: args.limit }));
     case "eisenhower_list_groups":
       return client.call("/v1/groups" + buildQuery(args));
     case "eisenhower_list_task_notes":

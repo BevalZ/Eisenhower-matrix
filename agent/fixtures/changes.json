@@ -1,0 +1,20 @@
+{
+  "setup": [
+    {"action":"create_group","title":"上架"},
+    {"action":"create","title":"准备","group_id":"@new","ref":"root"},
+    {"action":"create","title":"校验","group_id":"@new","parent_id":"@root","ref":"check"},
+    {"action":"create","title":"签名","group_id":"@new","parent_id":"@check"},
+    {"action":"create","title":"部署","depends_on_ids":["@check"],"group_id":"@new"},
+    {"action":"create","title":"外部","related_ids":["@check"]},
+    {"action":"create","title":"收尾","group_id":"@new"}
+  ],
+  "move": [{"action":"update","id":2,"parent_id":5}],
+  "after_move": "5.1.1",
+  "complete": [{"action":"complete","id":2}],
+  "note": [{"action":"add_note","id":4,"note":{"body":"内部细节","reusable":false}}],
+  "remove": [{"action":"delete","id":2}],
+  "restore": [{"action":"restore","id":2}],
+  "unlink": [{"action":"update","id":4,"depends_on_ids":[]}],
+  "leave": [{"action":"move_to_group","id":4,"group_id":null}],
+  "finish": [{"action":"complete","id":1},{"action":"complete","id":3},{"action":"complete","id":6}]
+}

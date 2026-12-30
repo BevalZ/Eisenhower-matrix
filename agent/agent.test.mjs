@@ -3441,3 +3441,134 @@ test("digest limits detail reads while preserving triage priorities, ties, recur
     }
   } finally { db.close(); }
 });
+
+const changeFixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures/changes.json"), "utf8"));
+
+test("group deltas spanning restarts match full snapshots for links, paths, notes, moves, restores and archives", async () => {
+  const { dir, dbPath } = tempDbPath();
+  const a = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  const b = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
+  const run = ops => executeTool(b, "eisenhower_batch_mutate", { ops });
+  const delta = args => executeTool(a, "eisenhower_get_changes", args);
+  try {
+    const group_id = (await run(changeFixture.setup)).created_group_ids[0];
+    const snapshot = () => executeTool(a, "eisenhower_list_tasks", { group_id, compact: true, consistent: true, include_done: true });
+    const first = await snapshot();
+    let since = first.change_cursor;
+    const cache = new Map(first.tasks.map(task => [task.task_uid, task]));
+    const removed = first.tasks.find(t => t.id === 4).task_uid;
+    const collect = async () => {
+      let cursor;
+      const all = [];
+      do {
+        const page = await delta({ group_id, since, limit: 2, cursor });
+        assert.equal(page.reset_required, false);
+        assert.ok(!JSON.stringify(page).includes("内部细节"));
+        assert.ok(!JSON.stringify(page).includes("外部"));
+        all.push(...page.changes);
+        cursor = page.next_cursor;
+        if (cursor) {
+          assert.equal(page.change_cursor, null);
+          await a.close();
+        } else since = page.change_cursor;
+      } while (cursor);
+      assert.equal(new Set(all.map(r => r.uid)).size, all.length);
+      for (const r of all) {
+        if (r.kind === "group") continue;
+        if (r.action === "remove") cache.delete(r.uid);
+        else {
+          const { updated_at, ...task } = r.task;
+          assert.equal(typeof updated_at, "number");
+          cache.set(r.uid, task);
+        }
+      }
+      const fresh = await snapshot();
+      assert.equal(fresh.change_cursor, since);
+      assert.deepEqual(cache, new Map(fresh.tasks.map(t => [t.task_uid,t])));
+      return all;
+    };
+    assert.deepEqual(await collect(), []);
+    await executeTool(b, "eisenhower_preview_changes", { ops: changeFixture.move });
+    assert.deepEqual(await collect(), []);
+    for (const name of ["move","complete","note","remove","restore","unlink","leave","finish"]) {
+      await run(changeFixture[name]);
+      const changes = await collect();
+      if (name === "move") assert.equal(changes.find(c => c.task?.id === 3).task.display_id, changeFixture.after_move);
+      if (name === "complete") assert.deepEqual(changes.find(c => c.task?.id === 4).task.plan.blocked_by_ids, []);
+      if (name === "note") assert.equal(changes.find(c => c.task?.id === 4).notes_changed, true);
+      if (name === "unlink") assert.ok(changes.some(c => c.task?.id === 2));
+      if (name === "leave") assert.deepEqual(changes, [{ kind: "task", uid: removed, action: "remove" }]);
+    }
+    await run([{ action:"archive_group",group_id }]);
+    const archived = await collect();
+    assert.equal(archived[0].kind, "group");
+    assert.ok(archived[0].group.archived_at);
+    assert.ok([...cache.values()].every(t => t.archived));
+    b.standalone.db.conn.exec("UPDATE tasks SET title='旧时间合入',updated_at=1 WHERE id=6");
+    const one = await collect();
+    assert.equal(one.length, 1);
+    assert.equal(one[0].task.updated_at, 1);
+    assert.equal(one[0].task.title, "旧时间合入");
+    b.standalone.db.conn.exec("UPDATE task_comments SET reusable=1");
+    const outside = await delta({ since,group_id });
+    assert.equal(outside.count, 0);
+    assert.notEqual(outside.change_cursor, since);
+    const global = await delta({ since });
+    assert.ok(global.changes.some(c => c.notes_changed));
+    assert.ok(!JSON.stringify(global).includes("内部细节"));
+    assert.equal((await collect()).length, 0);
+    const before = since;
+    await run([{ action:"archive_group",group_id,archived:false }]);
+    const page = await delta({ since,group_id,limit:1 });
+    assert.ok(page.next_cursor);
+    assert.equal((await delta({since,limit:1,cursor:page.next_cursor})).reset_required,true);
+    await run([{ action:"update",id:6,priority:5 }]);
+    assert.equal((await delta({since,group_id,limit:1,cursor:page.next_cursor})).reset_required,true);
+    await collect();
+    const conn=b.standalone.db.conn;
+    conn.exec("DELETE FROM agent_changes WHERE seq=(SELECT max(seq)-1 FROM agent_changes)");
+    assert.equal((await delta({since:before})).reset_required,true);
+    conn.exec("UPDATE agent_store SET epoch=lower(hex(randomblob(16)))");
+    assert.equal((await delta({since})).reset_required,true);
+  } finally { await a.close(); await b.close(); fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+test("change feed handles log retention, empty reads, reset events and cross-database cursors",async()=>{
+  const a=new EisenhowerBridgeClient({dbPath:":memory:",preferStandalone:true});
+  const b=new EisenhowerBridgeClient({dbPath:":memory:",preferStandalone:true});
+  try {
+    const { change_cursor: since }=await executeTool(a,"eisenhower_get_context",{view:"brief"});
+    const delta=client=>executeTool(client,"eisenhower_get_changes",{since});
+    assert.equal((await delta(b)).reset_required,true);
+    assert.equal((await delta(a)).refresh_time_filters,true);
+    assert.equal((await delta(a)).change_cursor,since);
+    const db=a.standalone.db;
+    db.conn.exec("INSERT INTO agent_changes(kind,uid) VALUES('reset','')");
+    assert.equal((await delta(a)).reset_required,true);
+    const fresh=(await executeTool(a,"eisenhower_get_context",{view:"brief"})).change_cursor;
+    db.conn.exec("WITH RECURSIVE src(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM src WHERE i<52000) INSERT INTO agent_changes(kind,uid) SELECT 'task','test' FROM src");
+    const lost=await executeTool(a,"eisenhower_get_changes",{since:fresh});
+    assert.equal(lost.code,"RESET_REQUIRED");
+    assert.equal(lost.change_cursor,null);
+    await assert.rejects(executeTool(a,"eisenhower_get_changes",{}),/since/);
+  }finally{await a.close();await b.close();}
+});
+
+test("migrated reverse links and scoped task plans agree with full graphs through moves and tombstones", async () => {
+  const {dir,dbPath}=tempDbPath();
+  let db=new AgentTaskDb(dbPath);
+  try {
+    db.executeBatchOps(changeFixture.setup);
+    db.conn.exec("DROP TRIGGER agent_links_insert; DROP TRIGGER agent_links_update; DROP TRIGGER agent_links_delete; DROP TABLE agent_links; DROP TABLE agent_migrations");
+    db.close();
+    db=new AgentTaskDb(dbPath);
+    for(const ops of [[],changeFixture.move,changeFixture.complete,changeFixture.remove,changeFixture.restore,changeFixture.unlink]){
+      if(ops.length) db.executeBatchOps(ops);
+      const expected=db.getTasks();
+      for(const task of expected) assert.deepEqual(db.getTasksByIds([task.id]),[task]);
+      const graph=db.stmt("SELECT count(*) AS count FROM agent_links").get().count;
+      db.executeBatchOps([{action:"create",title:"预演",depends_on_ids:[1]}],true);
+      assert.equal(db.stmt("SELECT count(*) AS count FROM agent_links").get().count,graph);
+    }
+  }finally{db.close();fs.rmSync(dir,{recursive:true,force:true});}
+});

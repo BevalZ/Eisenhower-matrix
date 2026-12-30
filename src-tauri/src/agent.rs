@@ -20,6 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{oneshot, watch};
 
+mod changes;
 mod history;
 mod reads;
 mod reviews;
@@ -877,6 +878,7 @@ async fn dispatch_bridge(
                 "preview_pages": true,
                 "agent_reads": true,
                 "history_reads": true,
+                "change_feed": true,
                 "durable_reviews": true,
                 "popup_visible": popup_visible,
             }))
@@ -899,6 +901,9 @@ async fn dispatch_bridge(
             serde_json::to_value(ctx).map_err(err_500)
         }
 
+        ("GET", "/v1/changes") => {
+            reads::snapshot(db, |conn| changes::read(conn, &req.query)).map_err(err_400)
+        }
         ("GET", "/v1/stats") => {
             let stats = db.get_stats().map_err(err_500)?;
             serde_json::to_value(stats).map_err(err_500)

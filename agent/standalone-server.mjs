@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyAiConfigPatch, classifyWithDb, readAiConfig } from "./ai.mjs";
 import { findHistory, historyScope } from "./history-reads.mjs";
+import { changes } from "./changes.mjs";
 import { brief, readCollection, snapshot } from "./reads.mjs";
 import { AgentTaskDb } from "./db.mjs";
 import { commitReview, freshSession, sessionStatus } from "./reviews.mjs";
@@ -640,6 +641,7 @@ export class StandaloneAgentServer {
         guarded_batches: true,
         preview_pages: true,
         history_reads: true,
+        change_feed: true,
         agent_reads: true,
         durable_reviews: true,
         url: this.url,
@@ -663,6 +665,9 @@ export class StandaloneAgentServer {
       const input = await readJsonBody(req);
       const read = pathname.endsWith("/find") ? findHistory : historyScope;
       return snapshot(this.db, () => read(this.db, input));
+    }
+    if (method === "GET" && pathname === "/v1/changes") {
+      return snapshot(this.db, () => changes(this.db, query));
     }
     if (method === "GET" && pathname === "/v1/stats") {
       return this.db.getStats();

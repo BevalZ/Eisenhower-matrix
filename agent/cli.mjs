@@ -125,6 +125,7 @@ function printHelp() {
   triage                      输出「今日聚焦」摘要（逾期、今日截止、建议升级象限与 Q1 Top 5）
   digest                      输出省 Token 的浓缩日报/周报摘要（--period daily|weekly --days N）
   list                        查询任务（默认仅未完成；--quadrant 1..4 --done true|false|all --include-done --overdue --has-due true|false --recurring true|false --tag <标签> --due-within-hours N --due-after/--due-before/--created-after/--created-before/--completed-after/--completed-before <ISO|ms> --deleted --include-deleted --blocked true|false --parent ID --sort priority|due_asc|created_desc|created_asc|completed_desc --q 关键词 --ids ID,ID --limit N）
+  changes --since <位置>      只读增量，支持 --group UID、--limit、--cursor，整轮读完才保存 change_cursor
   groups                      查看任务组（--limit / --offset）
   notes <id>                  查看供复用参考的备注（--limit / --offset）
   similar [关键词]             查相似历史（--task ID / --group UID / --completed-after 与 --completed-before ISO|ms）
@@ -327,6 +328,11 @@ async function main() {
       case "session":
         result = await executeTool(client, "eisenhower_get_popup_session", {
           session_id: positionals[1], wait: flags.wait === true, timeout_ms: flags["timeout-ms"],
+        });
+        break;
+      case "changes":
+        result = await executeTool(client, "eisenhower_get_changes", {
+          since: flags.since, group_id: flags.group, limit: flags.limit, cursor: flags.cursor,
         });
         break;
       case "groups":
