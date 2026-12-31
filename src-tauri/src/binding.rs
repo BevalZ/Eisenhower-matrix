@@ -417,6 +417,20 @@ mod desktop {
         use super::*;
 
         #[test]
+        fn bundled_agent_includes_runtime_scripts_and_queries() {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent");
+            for entry in std::fs::read_dir(source).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap();
+                if name.ends_with(".sql") || (name.ends_with(".mjs") && !name.ends_with(".test.mjs")) {
+                    let bundled = BUNDLED_FILES.iter().find(|(file, _)| *file == name);
+                    let (_, content) = bundled.unwrap_or_else(|| panic!("Missing Agent file: {name}"));
+                    assert_eq!(*content, std::fs::read_to_string(&path).unwrap(), "{name}");
+                }
+            }
+        }
+
+        #[test]
         fn bind_and_unbind_preserves_existing_mcp_servers() {
             let root = std::env::temp_dir().join(format!(
                 "eisenhower-binding-test-{}",
