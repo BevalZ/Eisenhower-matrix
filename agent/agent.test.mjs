@@ -3059,12 +3059,32 @@ test("moving a task rechecks reserved child numbers and the destination path", (
     assert.throws(() => commit(first), /已变化/);
     const second = preview();
     assert.equal(second.changes[0].after.display_id, "3.1.2");
-    db.executeBatchOps([{ action: "update", id: 3, parent_id: 2 }]);
+    db.executeBatchOps([{ action: "delete", id: 3 }]);
+    const hidden = preview();
+    assert.equal(hidden.changes.find(c => c.id === 4).after.plan.parent_id, null);
     assert.throws(() => commit(second), /已变化/);
+    db.executeBatchOps([{ action: "restore", id: 3 }]);
+    assert.throws(() => commit(hidden), /已变化/);
+    const visible = preview();
+    db.executeBatchOps([{ action: "update", id: 3, parent_id: 2 }]);
+    assert.throws(() => commit(visible), /已变化/);
     assert.equal(db.getTask(1).display_id, "1");
     commit(preview());
     assert.equal(db.getTask(1).display_id, "2.1.1.2");
   } finally { db.close(); }
+});
+
+test("deletion needs fresh approval after a new note, even when it is private", t => {
+  const db = new AgentTaskDb(":memory:");
+  t.after(() => db.close());
+  db.executeBatchOps([{ action: "create", title: "上线决策" }]);
+  const ops = [{ action: "delete", id: 1 }];
+  const preview = db.executeBatchOps(ops, true);
+  db.executeBatchOps([{ action: "add_note", id: 1, note: { body: "还有问题待处理", kind: "decision" } }]);
+  assert.throws(() => db.executeBatchOps(ops, false, preview), /已变化/);
+  assert.equal(db.getTask(1).note_count, 1);
+  db.executeBatchOps(ops, false, db.executeBatchOps(ops, true));
+  assert.equal(db.getTask(1), null);
 });
 
 test("deleting or restoring a history source previews all copies and guards new ones", async () => {
@@ -3271,6 +3291,8 @@ test("a split ignores unrelated manual grandchildren but rejects a concurrent ne
       target_updated_at: db.getTask(5).updated_at, origin_id: 2, origin_updated_at: db.getTask(2).updated_at }];
     const page = db.executeBatchOps(ops, true);
     db.executeBatchOps([{ action: "update", id: 7, title: "不影响本次拆分" }]);
+    db.executeBatchOps([{ action: "complete", id: 7 }]);
+    assert.deepEqual(db.executeBatchOps(ops, true).changes, page.changes);
     db.executeBatchOps(ops, false, page);
     const next = [{ ...ops[0], title: "签名", origin_id: 3, origin_updated_at: db.getTask(3).updated_at }];
     const second = db.executeBatchOps(next, true);
