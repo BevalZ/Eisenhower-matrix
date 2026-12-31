@@ -57,7 +57,7 @@
 
 ## 功能特性
 
-> **[桌面版 v3.13.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.0)**　按层级编号查找子任务，在[任务组](docs/task-workspace.md)里接续上次的工作。可限制 Agent 的接入范围，逐页预演后再确认。
+**[桌面版 v3.13.1](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.1)** 修复了审核小窗把恢复提案显示为「新增」的问题。现在可以[从回收站恢复原任务](docs/agent-integration.md#从回收站恢复任务)，逐页核对受影响的任务和历史副本后再确认。
 
 | 功能 | 说明 |
 |------|------|
