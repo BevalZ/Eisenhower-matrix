@@ -11,7 +11,7 @@
 
 ## 0. 当前状态
 
-**main 未发布 · WebDAV 自动同步阶段 1**　[上次成功时间](https://github.com/BevalZ/Eisenhower-matrix/commit/15fb49faed702d20667eb471f29359e1afda6447)已接入设置页。WebDAV 仍为手动合并，外部每小时同步和应用内 Tailscale 定时同步保持原状。下一步先区分冲突、失败和待上传状态。Android 真机与签名工作、全仓精简已暂停。
+**main 未发布 · WebDAV 自动同步**　设置 → WebDAV 可查看本机上次成功时间、当前状态和重试入口。保存服务器配置后可按需开启自动同步，默认关闭，间隔默认 60 分钟。启动和本机变更各有独立开关。应用退出后停止，外部每小时同步与 Tailscale 定时器未改动。见第 7 节的 10 步提交和 CI 记录。
 
 **[桌面版 v3.14.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.14.0) 新增 CLI 阅读视图，独立小窗与桌面 Agent 共用样式和审核规则。** 远端附注标签、CI 和 Release 均指向 [`067bceb`](https://github.com/BevalZ/Eisenhower-matrix/commit/067bceb3272529f0c4dde42beb87f9687c76ddab)。在终端查看简报可用 `node agent/cli.mjs triage --brief --pretty`。脚本继续使用默认 JSON。
 
@@ -149,7 +149,7 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 | `planning.rs` / [`agent/planning.mjs`](agent/planning.mjs) | 关系、等待项、循环校验与预演差异。两端共用 [`task-edges.sql`](agent/task-edges.sql) 和 [关联任务测试数据](agent/fixtures/linked-tasks.json) |
 | `binding.rs` | 把 Node 运行时和 Skill 嵌入桌面应用。新增运行时模块或 SQL 文件时同时更新嵌入清单 |
 | `sync.rs` | Tailscale 状态读取、TCP 同步服务（`POST /v1/sync`，Bearer 密钥）、HTTP 请求解析 |
-| [`webdav.rs`](src-tauri/src/webdav.rs) | 单文件下载、合并、条件写入、冲突重试与本机同步时间，入口在 `lib.rs` 的 `sync_to_webdav` |
+| [webdav/schedule.rs](src-tauri/src/webdav/schedule.rs) | 运行期调度与退避。应用启动只注册一次，手动和自动共用 `webdav::run` 与 `AppState.webdav_lock` |
 | `agent.rs`、[agent/](src-tauri/src/agent/) | 本地回环 Agent Bridge、审核小窗与事件队列。子模块分管读取、历史、增量、交接、审核结果和权限，独立服务中的对应模块见 [Agent 交接](AGENT_HANDOFF.md) |
 | [webdav.rs](src-tauri/src/webdav.rs) | WebDAV 下载、条件写入、冲突重试及进度缓存。见 [HTTP 回归测试](src-tauri/src/webdav/tests.rs) |
 | `jevai.rs` / `openai.rs` | 两家 AI 的分类调用与解析（共用 `classification()` 做偏置校准） |
@@ -161,9 +161,10 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 - **数据目录**：桌面沿用 `dirs` 的历史路径（老数据不能丢），手机用 `app_data_dir`；改这里等于迁移用户数据，先想清楚。
 - **迁移顺序**：`ensure_sync_columns` 里先补 uid/时间列 → 修重复 uid → 再建唯一索引；索引建失败会让 `Db::open` panic。
 - **同步合并**　`merge_workspace` 对普通任务按每 2000 条一个事务处理。带关系、任务组或备注的载荷在同一事务内合并。`remote_schema < 1` 时保留本地 `due_at`。
-- **WebDAV 并发**　新文件用 `If-None-Match: *`，已有文件用本轮下载的强 ETag 作为 `If-Match`。遇到 412 只重试一次，每次都重新下载并合并。首次读取没有 ETag 的已有文件时，`If-Match: *` 只能检查文件仍存在。冲突后缺少版本号、版本号无效或再次遇到 412 时停止上传。
-- **WebDAV 进度**　`webdav_cursor_v2` 只记录已上传或与远端逐项核对过的快照。任务、删除记录、备注、组和时间戳在同一 SQLite 读事务中获取。导入或合并旧时间戳的记录时，在写事务内更新 `webdav_revision`。上传后读到的新版本只能用于提示用户再次同步。旧版 `webdav_last_*` 记录不再用于跳过下载。
-- **WebDAV 时间**　`webdav_last_success_at` 仅供本机显示，按毫秒记录单轮成功时间。上传期间的新修改仍可能待发，判断进度要看游标和本机版本。切换地址或账号时一并清空时间。写时间失败只追加提示，避免重复上传。
+- **WebDAV 并发**　首次创建用 `If-None-Match: *`，自动替换已有文件必须使用本轮下载的强 ETag。手动同步首次遇到无 ETag 的已有文件仍用 `If-Match: *`，这只能验证文件存在，需避免并发写入。412 后重新下载、合并并重试一次。缺少安全版本或再次冲突时停止上传。
+- **WebDAV 进度**　`webdav_cursor_v2` 只记录已上传或与远端逐项核对过的快照。任务、删除记录、备注、组和时间戳在同一 SQLite 读事务中获取。导入或合并旧时间戳的记录时，在写事务内更新 `webdav_revision`。上传后读到的新版本仅用于标记待上传和安排补传。只有匹配的强 ETag 游标能发起条件下载。
+- **WebDAV 状态**　`webdav_last_success_at` 表示本机上次成功时间。`webdav_last_version` 记录当时核对过的版本，和当前任务、备注、组及 AI 配置的版本比较以识别待上传。`webdav_last_error` 只保存错误类别。切换地址或账号时清空本机状态并关闭自动同步。覆盖恢复始终单独手动确认。
+- **WebDAV 重试**　启用后间隔可设 1 至 1440 分钟。启动触发延迟 3 秒。启用变更触发后，每 2 秒采样一次已提交版本，观察到变化后静默 5 秒再合并。暂时性网络错误和 HTTP 408、429、500、502 至 504 最多追加 3 次自动重试，分别等待 15、60、300 秒。等待时释放锁，每次重读远端。手动同步和改设置会中断等待。
 - **任务关系**。API 使用本地数字 ID，`tasks.links` 和同步协议 v3 使用稳定 UID。旧协议更新普通字段时保留关系。关系或被引用任务变化可触发全量刷新，详见 [性能报告](docs/performance.md)。
 - **子任务编号**　`display_id` 按字符串处理，`14.10` 和 `14.1` 是两个任务。备份查询可能走优先级索引，不能按返回行顺序重新编号。整库恢复时在同一事务中清空 `task_child_slots`、预留备份里的序号，再插入任务。合并时只给版本较新的记录预留空闲号，原有映射优先，缺号或冲突交给 [共享触发器](agent/workspace.sql) 续号。
 - **Agent 查询**　看板内部的 `get_tasks_delta` 与 Agent 的 `get_changes` 各有自己的位置。后者由 [SQLite 触发器](agent/workspace.sql)记录本机变更，按稳定 UID 合并。分页期间遇到 `STALE_CURSOR` 丢弃旧页，增量遇到 `reset_required` 重建基线。即使没有写入，跨日也须重新计算到期项。指定任务组的概览自动使用简报。
@@ -198,17 +199,20 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 
 ## 7. 待办与已知问题
 
-**当前优先应用内 WebDAV 自动同步，已完成第 1 步。** 后续建议按以下顺序分步短验，优先复用[回环测试](src-tauri/src/webdav/tests.rs)。覆盖恢复保留手动确认。
+**WebDAV 自动同步清单已完成 10 步。** 真实双设备 WebDAV 尚未验证。Android 真机、签名与全仓精简继续暂停。
 
-2. 为 WebDAV 返回结构化结果，区分冲突、失败和仍待上传的修改。
-3. 设置页显示最近结果、冲突提示和重试入口。
-4. 保存本机自动同步开关与间隔，默认关闭。
-5. 已有文件缺少强 ETag 时阻止自动覆盖。
-6. 手动和自动合并共用后端执行入口，合并后通知窗口刷新。上传失败时也可能已提交下载内容。
-7. 接入可取消的间隔定时器。
-8. 接入启动同步。
-9. 对本机已提交的版本变化做防抖，保留同步中产生的修改并补跑。
-10. 为暂时性失败加有限退避重试，保留待上传版本。
+| 步骤 | 改动 | 提交 | CI |
+|---|---|---|---|
+| 1 | 上次成功时间，随交接 a45352f 推送 | [`15fb49f`](https://github.com/BevalZ/Eisenhower-matrix/commit/15fb49faed702d20667eb471f29359e1afda6447) | [52932892124](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52932892124) |
+| 2 | 结构化状态及上传期间的新修改 | [`4baab1e`](https://github.com/BevalZ/Eisenhower-matrix/commit/4baab1e485e15ea6e2fa1c3222b2c8954f15d780) | [52933543231](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52933543231) |
+| 3 | 设置页显示状态和合并重试入口 | [`2d51f3a`](https://github.com/BevalZ/Eisenhower-matrix/commit/2d51f3a87ac25f3d12915c744f2f8b375a9d3a88) | [52933794887](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52933794887) |
+| 4 | 保存在本机的开关、间隔与触发偏好 | [`89204ce`](https://github.com/BevalZ/Eisenhower-matrix/commit/89204ceffa0605beb6762196a35ddb29771a79d6) | [52934011238](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52934011238) |
+| 5 | 自动写入已有文件需要强 ETag | [`cbd7b69`](https://github.com/BevalZ/Eisenhower-matrix/commit/cbd7b69eb238e6e9a7f606ae1af2a4054a181e3f) | [52934465045](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52934465045) |
+| 6 | 统一合并入口与窗口刷新 | [`6988898`](https://github.com/BevalZ/Eisenhower-matrix/commit/6988898b3a1d72d210c80fce2c93645e71b941bf) | [52934745796](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52934745796) |
+| 7 | 可取消的间隔计时 | [`a538427`](https://github.com/BevalZ/Eisenhower-matrix/commit/a538427a518e270dbe71f05e39a4ce7ea03448f2) | [52935016008](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52935016008) |
+| 8 | 启动触发 | [`689067c`](https://github.com/BevalZ/Eisenhower-matrix/commit/689067c22721578036ae51be892fb6bcc60fc531) | [52935287889](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52935287889) |
+| 9 | 已提交变更防抖及补传 | [`51cd90b`](https://github.com/BevalZ/Eisenhower-matrix/commit/51cd90b626c5fe42cd9177875416217b2033467f) | [52935600918](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52935600918) |
+| 10 | 暂时性错误的有限退避重试 | [`6fa9809`](https://github.com/BevalZ/Eisenhower-matrix/commit/6fa980973d3d2ed2d5bfc032dd31ce939851c429) | [52935847719](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52935847719) |
 
 | 领域 | 当前边界及后续验证 |
 |---|---|
@@ -218,7 +222,7 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 | Agent 入口 | `--pretty` 供阅读，省略提交条件。自动化使用默认 JSON，按[预演与确认规则](docs/agent-integration.md#确认冲突与迟到的回复)核对末页 `preconditions`。独立页面支持勾选、查重和确认。要编辑单条提案的标题、象限或优先级，请用桌面小窗。 |
 | 层级编号 | 两台设备离线时分别给同一父任务添加子项，恢复连接并双向同步。检查各自原有编号不变、同库内无重号、按编号能找到正确任务。旧备份无法还原未记录的历史序号。 |
 | 实机回归 | 在目标平台安装桌面包，检查中文输入、跨页选取历史步骤、版本冲突后重新预演和多选移组。Android 本轮未构建，仍需检查冷启动、触屏拖拽、横屏、移动网络下的 AI 和 WebDAV。 |
-| 工作区同步 | 用独立测试文件和虚构任务确认服务端返回强 ETag、拒绝过期条件写入。两台设备分别新增子项和备注，检查重试、归档组恢复和删除撤销。没有 ETag 的服务需轮流同步。 |
+| 工作区同步 | 用独立测试文件和虚构任务确认服务端返回强 ETag、拒绝过期条件写入。两台设备分别新增子项和备注，检查重试、归档组恢复和删除撤销。没有强 ETag 的已有文件不会自动上传。无 ETag 时如需手动同步，应先确认其他写入方已停。 |
 | 隐私与备份 | `sync_ai_key` 默认开启时，AI 密钥可随同步写入 WebDAV 明文文件。可在设置里关闭发送。Android 凭据仍存应用私有数据库，后续评估系统密钥库。正式签名备份应单独保管，历史说明见第 6 轮。 |
 | 同步与历史 | 桌面对等同步已有按设备水位增量和全量回退，`sync_all_peers` 仍串行。全量传输要关注 16 MiB 限制与已完成墓碑增长。WebDAV 整库恢复可能重排本地 ID，恢复后重新查询再操作。 |
 | 启动失败 | 桌面启动在创建 WebView 前预注册 `AppState`，首次打开数据库失败会在 `setup` 重试。两次均失败时仍需设计可恢复的错误提示，保留启动顺序以免重现窗口抢跑。 |
@@ -228,6 +232,11 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 ---
 
 ## 8. 变更日志（新的一轮追加在最上面）
+
+### 第 24 轮 · 2026-12-31 · WebDAV 自动调度与状态
+
+- `4baab1e` 至 `6fa9809` 完成第 2 至 10 步。入口见[设置页](src/components/SettingsDialog.vue)，后端见[同步](src-tauri/src/webdav.rs)和[调度](src-tauri/src/webdav/schedule.rs)。原有 Tailscale 监听开启后约 3 秒开始，随后每轮间隔 45 秒，独立运行。
+- 本地定向验证了 5 种显示状态、重试绑定、6 个间隔边界和窗口事件绑定。10 步的 main CI 均通过前端和 Rust 检查，见第 7 节。测试覆盖 [WebDAV 回环服务](src-tauri/src/webdav/tests.rs)、调度单测和[状态文案测试](src/webdavStatus.test.ts)。未启动真实网盘同步或发版，未改版本和标签。
 
 ### 第 23 轮 · 2026-12-31 · WebDAV 本机上次成功时间
 
