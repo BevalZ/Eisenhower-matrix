@@ -665,7 +665,7 @@ async function doRestore() {
         <button v-if="!isMobile" class="tab" :class="{ active: activeTab === 'agent' }" @click="openAgentTab">Agent</button>
       </div>
 
-      <div class="tab-content">
+      <div :key="activeTab" class="tab-content">
         <div v-if="activeTab === 'general'" class="pane">
           <p v-if="settings.secrets_stored_in_plaintext" class="plaintext-warn" role="alert">
             ⚠ 系统凭据库不可用，API Key 与 WebDAV 密码目前以明文保存在本机数据库中，请勿在公共电脑上使用。
