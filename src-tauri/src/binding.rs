@@ -40,6 +40,7 @@ mod desktop {
         ("task-columns.sql", include_str!("../../agent/task-columns.sql")),
         ("history-reads.mjs", include_str!("../../agent/history-reads.mjs")),
         ("history-candidates.sql", include_str!("../../agent/history-candidates.sql")),
+        ("history-duplicate.sql", include_str!("../../agent/history-duplicate.sql")),
         ("history-labels.sql", include_str!("../../agent/history-labels.sql")),
         ("history-scope.sql", include_str!("../../agent/history-scope.sql")),
         ("history.mjs", include_str!("../../agent/history.mjs")),

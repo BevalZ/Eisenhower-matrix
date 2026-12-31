@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+const duplicateSql = readFileSync(new URL("./history-duplicate.sql", import.meta.url), "utf8");
 
 export const statuses = ["pending", "in_progress", "waiting", "in_review", "done", "canceled"];
 
@@ -82,12 +85,7 @@ export function applyFields(db, id, op, status, newGroup, stamp, device) {
     if (!origin) throw new Error("来源任务已变化，请重新预演");
   }
   if (origin || op.target_id != null) {
-    const duplicate = db.stmt(`SELECT 1 FROM tasks t JOIN tasks other ON t.id=?
-      WHERE other.id<>t.id AND other.deleted_at IS NULL AND other.status<>'canceled'
-      AND lower(trim(other.title))=lower(trim(t.title))
-      AND ((? IS NOT NULL AND json_extract(other.links,'$.parent_uid')=(SELECT uid FROM tasks WHERE id=?))
-        OR (? IS NULL AND ? IS NOT NULL AND other.group_uid=?)) LIMIT 1`)
-      .get(id, op.target_id ?? null, op.target_id ?? null, op.target_id ?? null, group, group);
+    const { duplicate } = db.stmt(duplicateSql).get(id, op.target_id ?? null, group);
     if (duplicate) throw new Error("目标中已有同名步骤，请重新预演");
   }
   if (old.group_uid !== group || old.archived_at !== archived || origin) {

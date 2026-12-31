@@ -206,13 +206,11 @@ pub fn apply_fields(
         None => None,
     };
     if origin.is_some() || patch.target_id.is_some() {
-        let duplicate = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks t JOIN tasks other ON t.id=?1
-             WHERE other.id<>t.id AND other.deleted_at IS NULL AND other.status<>'canceled'
-             AND lower(trim(other.title))=lower(trim(t.title))
-             AND ((?2 IS NOT NULL AND json_extract(other.links,'$.parent_uid')=(SELECT uid FROM tasks WHERE id=?2))
-               OR (?2 IS NULL AND ?3 IS NOT NULL AND other.group_uid=?3)))",
-            params![id,patch.target_id,group],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())?;
+        let duplicate: bool = conn
+            .prepare_cached(include_str!("../../agent/history-duplicate.sql"))
+            .map_err(|e| e.to_string())?
+            .query_row(params![id, patch.target_id, group], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
         if duplicate { return Err("目标中已有同名步骤，请重新预演".into()); }
     }
     if old_group.as_deref() != group || archived_at != old_archive || origin.is_some() {
