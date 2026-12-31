@@ -1597,7 +1597,7 @@ export class AgentTaskDb {
       }
       const versions = preview || options.preconditions != null ? preconditions(this, ops, request) : null;
       const page = preview ? previewPage(this, versions, options.cursor) : null;
-      const projectedAt = preview ? page.started : options.preconditions != null
+      const projectedAt = !preview && options.preconditions != null
         ? verify(this, options.preconditions, versions) : undefined;
       this.lastStamp = Math.max(this.lastStamp, this.stmt(WATERMARK).get().wm);
       const only = ops.length===1 && ops[0]?.action==="update" && Number.isSafeInteger(ops[0].id)
@@ -1738,7 +1738,7 @@ export class AgentTaskDb {
             if (existing.done && !targetDone) {
               this.recordTaskEvent(targetId, "reopened", "1", "0", doneStamp);
             } else if (!existing.done && targetDone && newRec) {
-              const nextDue = nextRecurrenceDueAt(newDue, newRec, projectedAt ?? doneStamp);
+              const nextDue = nextRecurrenceDueAt(newDue, newRec, page?.recurrenceTime() ?? projectedAt ?? doneStamp);
               if (nextDue !== null) {
                 const childUid = deterministicRecurrenceUid(row.uid, nextDue);
                 const exists = this.stmt("SELECT 1 AS hit FROM tasks WHERE uid = ? LIMIT 1").get(childUid);

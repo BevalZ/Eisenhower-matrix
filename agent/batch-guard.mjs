@@ -58,10 +58,16 @@ export function previewPage(db, guard, cursor, commit = false) {
         !Number.isSafeInteger(offset) || (commit ? offset !== 0 : offset <= 0 || offset % 40) ||
         cursor !== ticket(offset)) stale();
   }
-  return { started, offset, finish(total) {
+  // Even a single page can depend on the clock. Re-completing a task may
+  // find an existing occurrence now but spawn a different one after midnight.
+  let usedClock = false;
+  return { started, offset, recurrenceTime() {
+    usedClock = true;
+    return started;
+  }, finish(total) {
     if (offset && offset >= total) stale();
     const next = offset + 40 < total ? ticket(offset + 40) : null;
-    if (total > 40) guard.versions[PAGE] = next ? "pending" : ticket(0);
+    if (total > 40 || usedClock) guard.versions[PAGE] = next ? "pending" : ticket(0);
     return next;
   }};
 }

@@ -91,7 +91,8 @@ const STALE: &str = "STALE_PREVIEW 预演已变化或过期，请从第一页重
 /// unchanged. Use a versions entry so old bridges also reject incomplete pages.
 pub struct PreviewPage {
     mark: String,
-    pub started: i64,
+    started: i64,
+    used_clock: bool,
     pub offset: usize,
 }
 
@@ -111,6 +112,7 @@ impl PreviewPage {
         let mut page = Self {
             mark,
             started: now,
+            used_clock: false,
             offset: 0,
         };
         if let Some(cursor) = cursor {
@@ -136,6 +138,12 @@ impl PreviewPage {
         )
     }
 
+    // Pin the projection even when the next occurrence already exists.
+    pub fn recurrence_time(&mut self) -> i64 {
+        self.used_clock = true;
+        self.started
+    }
+
     pub fn finish(
         &self,
         guard: &mut Preconditions,
@@ -145,7 +153,7 @@ impl PreviewPage {
             return Err(STALE.into());
         }
         let next = (self.offset + 40 < total).then(|| self.ticket(guard, self.offset + 40));
-        if total > 40 {
+        if total > 40 || self.used_clock {
             let value = if next.is_some() {
                 "pending".into()
             } else {

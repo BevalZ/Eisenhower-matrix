@@ -706,7 +706,7 @@ impl Db {
         let op = AgentBatchOp { action:"complete".into(), id:Some(id),
             done:Some(explicit_target.unwrap_or(!done)), ..Default::default() };
         self.reseed_stamp(&tx)?;
-        let result = Self::stage_ops(&tx,self.device_id_with_conn(&tx)?,&[op],None,|now|self.next_stamp(now))?;
+        let result = Self::stage_ops(&tx, self.device_id_with_conn(&tx)?, &[op], |now| now, |now| self.next_stamp(now))?;
         tx.commit().map_err(|e|e.to_string())?;
         Ok(result.spawned_tasks.into_iter().next())
     }
@@ -1739,7 +1739,7 @@ impl Db {
         } else { None };
         let device = self.device_id_with_conn(&tx)?;
         self.reseed_stamp(&tx)?;
-        let result = Self::stage_ops(&tx, device, ops, projected_at, |now| self.next_stamp(now))?;
+        let result = Self::stage_ops(&tx, device, ops, |now| projected_at.unwrap_or(now), |now| self.next_stamp(now))?;
         if let Some((key, request)) = receipt {
             batch_guard::remember(tx, key, &request, &result)?;
         }
@@ -1768,7 +1768,7 @@ impl Db {
         access: Option<&crate::agent::access::Policy>) -> Result<planning::Preview, String> {
         if let Some(policy) = access { policy.ops(tx, ops, true)?; }
         let preconditions = batch_guard::preconditions(tx, ops)?;
-        let page = batch_guard::PreviewPage::new(&tx, &preconditions, cursor, false)?;
+        let mut page = batch_guard::PreviewPage::new(&tx, &preconditions, cursor, false)?;
         // A pure score patch cannot affect other plans. Keep the full
         // comparison for any operation which might alter relationships.
         let only = match ops {
@@ -1785,7 +1785,7 @@ impl Db {
         let before = preview_tasks(&tx,only)?;
         // Rollback covers SQLite, but the real writer's monotonic clock is
         // in memory. Repeated simulations must not advance it.
-        let result = Self::stage_ops(&tx, "preview", ops, Some(page.started), |now| {
+        let result = Self::stage_ops(&tx, "preview", ops, |_| page.recurrence_time(), |now| {
             stamp = now.max(stamp.saturating_add(1));
             stamp
         })?;
@@ -1798,7 +1798,7 @@ impl Db {
         tx: &Connection,
         device: &str,
         ops: &[AgentBatchOp],
-        projected_at: Option<i64>,
+        mut recurrence_time: impl FnMut(i64) -> i64,
         mut stamp: impl FnMut(i64) -> i64,
     ) -> Result<AgentBatchResult, String> {
         if ops.is_empty() {
@@ -2045,7 +2045,7 @@ impl Db {
                                 let _ = record_task_event(tx, id, "reopened", Some("1"), Some("0"), done_stamp);
                             } else if !cur_done && done_flag {
                                 if let Ok(Some(rec)) = normalize_recurrence(new_rec.as_deref()) {
-                                    if let Some(next_due_at) = next_recurrence_due_at(new_due, &rec, projected_at.unwrap_or(wall_now)) {
+                                    if let Some(next_due_at) = next_recurrence_due_at(new_due, &rec, recurrence_time(wall_now)) {
                                         let next_uid = deterministic_recurrence_uid(&existing.7, next_due_at);
                                         let exists: Option<i64> = tx
                                             .query_row(
