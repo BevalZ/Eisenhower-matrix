@@ -539,6 +539,91 @@ async fn two_offline_boards_keep_their_numbers_notes_and_deletion_history() {
 }
 
 #[tokio::test]
+async fn two_disk_boards_resume_a_failed_automatic_upload_after_restart() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let open = |side: &str| Db::open(sandbox.path().join(side).join("tasks.db")).unwrap();
+    let mut dav = Dav::new().await;
+    let (a, b) = (open("a"), open("b"));
+    for db in [&a, &b] {
+        db.set_sync_ai_key(false).unwrap();
+        save_target(db, &dav.url(), "").unwrap();
+    }
+    let b_device = b.device_id().unwrap();
+    assert_ne!(a.device_id().unwrap(), b_device);
+
+    let root = add(&a, "root", None);
+    dav.run(&a, Mode::Automatic, |_, _| {}).await.unwrap();
+    dav.run(&b, Mode::Automatic, |_, _| {}).await.unwrap();
+    let other = task(&b, "root");
+    assert_eq!(add(&a, "left", Some(root.id)).display_id, "1.1");
+    assert_eq!(add(&b, "right", Some(other.id)).display_id, "1.1");
+    note(&a, root.id, "from A");
+    note(&b, other.id, "from B");
+
+    // Record identities before the two offline branches meet. Local row numbers can differ.
+    let identities = |db: &Db| {
+        db.sync_snapshot()
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.title, row.uid))
+            .collect::<HashSet<_>>()
+    };
+    let mut expected = identities(&a);
+    expected.extend(identities(&b));
+    assert_eq!(expected.len(), 3);
+    dav.run(&a, Mode::Automatic, |_, _| {}).await.unwrap();
+    let cursor = b.get_setting(CURSOR).unwrap().unwrap();
+    dav.reject_upload = true;
+    let error = dav.run(&b, Mode::Automatic, |_, _| {}).await.unwrap_err();
+    assert!(error.contains("503"));
+    assert_eq!(dav.titles(), ["left", "root"]);
+    drop(b);
+
+    // Reopen without saving the target again, which would invalidate the cursor.
+    let b = open("b");
+    assert_eq!(b.device_id().unwrap(), b_device);
+    assert!(!b.sync_ai_key_enabled().unwrap());
+    assert_eq!(b.get_setting(CURSOR).unwrap(), Some(cursor));
+    assert_eq!(
+        crate::read_settings(&b).unwrap().webdav_status,
+        Some(Status::Failed)
+    );
+    assert_eq!(identities(&b), expected);
+    assert_eq!(task(&b, "root").note_count, 2);
+
+    dav.reject_upload = false;
+    dav.run(&b, Mode::Automatic, |_, _| {}).await.unwrap();
+    assert_eq!(dav.requests, [Get(None), Replace("\"v2\"".into())]);
+    dav.run(&a, Mode::Automatic, |_, _| {}).await.unwrap();
+    assert_eq!(dav.titles(), ["left", "right", "root"]);
+    assert_eq!(dav.file().workspace.comments.len(), 2);
+    drop((a, b));
+
+    for (side, local, incoming) in [("a", "left", "right"), ("b", "right", "left")] {
+        let db = open(side);
+        assert_eq!(identities(&db), expected);
+        assert_eq!(task(&db, local).display_id, "1.1");
+        assert_eq!(task(&db, incoming).display_id, "1.2");
+        let mut notes: Vec<_> = db
+            .notes(task(&db, "root").id, false, -1, 0)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.body)
+            .collect();
+        notes.sort();
+        assert_eq!(notes, ["from A", "from B"]);
+        assert_eq!(
+            crate::read_settings(&db).unwrap().webdav_status,
+            Some(Status::Synced)
+        );
+        dav.run(&db, Mode::Automatic, |_, _| {}).await.unwrap();
+        assert_eq!(dav.requests, [Get(Some("\"v3\"".into()))]);
+    }
+    assert_eq!(dav.version, 3);
+    sandbox.close().unwrap();
+}
+
+#[tokio::test]
 async fn automatic_sync_never_replaces_an_unversioned_file() {
     let mut dav = Dav::new().await;
     let a = Db::open_in_memory().unwrap();
