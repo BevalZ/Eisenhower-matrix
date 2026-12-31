@@ -28,6 +28,7 @@ struct AppState {
     db: Arc<Db>,
     sync: Arc<SyncControl>,
     webdav_lock: tokio::sync::Mutex<()>,
+    webdav_wake: tokio::sync::Notify,
     agent: Arc<AgentControl>,
     data_dir: PathBuf,
 }
@@ -551,7 +552,7 @@ async fn save_webdav(
     let username = config.username.trim().to_string();
     let password = config.password;
     let _guard = state.webdav_lock.lock().await;
-    run_db(state.clone(), move |db| {
+    let result = run_db(state.clone(), move |db| {
         webdav::save_target(db, &url, &username)?;
         // An empty password field means "keep the saved one", so re-saving the URL does not wipe it.
         if password.is_empty() {
@@ -559,7 +560,9 @@ async fn save_webdav(
         }
         secrets::set(db, secrets::WEBDAV_PASSWORD, &password)
     })
-    .await
+    .await;
+    state.webdav_wake.notify_one();
+    result
 }
 
 #[tauri::command]
@@ -568,7 +571,9 @@ async fn set_webdav_auto_sync(
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let _guard = state.webdav_lock.lock().await;
-    run_db(state.clone(), move |db| schedule.save(db)).await
+    run_db(state.clone(), move |db| schedule.save(db)).await?;
+    state.webdav_wake.notify_one();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1354,6 +1359,7 @@ pub fn run() {
                 let agent_ctrl = Arc::new(AgentControl::new(dir.clone()));
                 builder = builder.manage(AppState {
                     webdav_lock: Default::default(),
+                    webdav_wake: Default::default(),
                     db,
                     sync,
                     agent: agent_ctrl,
@@ -1459,6 +1465,7 @@ pub fn run() {
                 let agent_ctrl = Arc::new(AgentControl::new(dir.clone()));
                 app.manage(AppState {
                     webdav_lock: Default::default(),
+                    webdav_wake: Default::default(),
                     db: Arc::clone(&db),
                     sync: Arc::clone(&sync),
                     agent: Arc::clone(&agent_ctrl),
@@ -1515,6 +1522,7 @@ pub fn run() {
             // Moving old plaintext secrets may wait on the OS keyring; keep it off the UI thread.
             let migrate_db = Arc::clone(&db);
             std::thread::spawn(move || secrets::migrate(&migrate_db));
+            tauri::async_runtime::spawn(webdav::schedule::run(app.handle().clone()));
             let enabled = db.get_setting("sync_listen").unwrap_or(None);
             if enabled.as_deref() == Some("1") {
                 let listen_db = Arc::clone(&db);

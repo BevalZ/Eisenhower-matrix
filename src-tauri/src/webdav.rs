@@ -352,7 +352,14 @@ pub async fn run(app: &tauri::AppHandle, mode: Mode) -> Result<SyncResult, Failu
     use tauri::{Emitter, Manager};
     let state = app.state::<crate::AppState>();
     // Resolve the saved target only after imports, restores and previous runs have finished.
-    let _guard = state.webdav_lock.lock().await;
+    let _guard = match mode {
+        Mode::Manual => state.webdav_lock.lock().await,
+        Mode::Automatic => tokio::select! {
+            biased;
+            _ = state.webdav_wake.notified() => return Err(Failure::Failed("同步计划已更新".into())),
+            guard = state.webdav_lock.lock() => guard,
+        },
+    };
     let db = &state.db;
     if mode == Mode::Automatic && !schedule::Schedule::load(db)?.enabled {
         return Err(Failure::Failed("自动同步已关闭".into()));
@@ -372,6 +379,8 @@ pub async fn run(app: &tauri::AppHandle, mode: Mode) -> Result<SyncResult, Failu
     }
     if mode == Mode::Automatic {
         let _ = app.emit("webdav-status-changed", ());
+    } else {
+        state.webdav_wake.notify_one();
     }
     result
 }

@@ -1,5 +1,9 @@
 use crate::db::Db;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tauri::Manager;
+use tokio::sync::Notify;
+use tokio::time::{sleep_until, Instant};
 
 pub const KEY: &str = "webdav_auto_sync";
 
@@ -23,6 +27,11 @@ impl Default for Schedule {
 }
 
 impl Schedule {
+    fn deadline(self, now: Instant) -> Option<Instant> {
+        self.enabled
+            .then(|| now + Duration::from_secs(u64::from(self.interval_minutes) * 60))
+    }
+
     pub fn load(db: &Db) -> Result<Self, String> {
         Ok(Self::parse(db.get_setting(KEY)?.as_ref()))
     }
@@ -48,10 +57,57 @@ impl Schedule {
     }
 }
 
+// A saved preference or manual round invalidates a pending timer, never an active transfer.
+async fn wait_until(wake: &Notify, deadline: Option<Instant>) -> bool {
+    let Some(deadline) = deadline else {
+        wake.notified().await;
+        return false;
+    };
+    tokio::select! {
+        biased;
+        _ = wake.notified() => false,
+        _ = sleep_until(deadline) => true,
+    }
+}
+
+pub async fn run(app: tauri::AppHandle) {
+    let state = app.state::<crate::AppState>();
+    loop {
+        let Ok(schedule) = Schedule::load(&state.db) else {
+            wait_until(
+                &state.webdav_wake,
+                Some(Instant::now() + Duration::from_secs(60)),
+            )
+            .await;
+            continue;
+        };
+        if wait_until(&state.webdav_wake, schedule.deadline(Instant::now())).await {
+            // Start the next interval after completion, without queueing missed ticks.
+            let _ = super::run(&app, super::Mode::Automatic).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::webdav::save_target;
+
+    #[tokio::test]
+    async fn disabled_schedules_sleep_and_setting_changes_win_over_expired_timers() {
+        let wake = Notify::new();
+        let now = Instant::now();
+        let mut schedule = Schedule::default();
+        assert_eq!(schedule.deadline(now), None);
+        wake.notify_one();
+        assert!(!wait_until(&wake, None).await);
+        schedule.enabled = true;
+        schedule.interval_minutes = 7;
+        assert_eq!(schedule.deadline(now), Some(now + Duration::from_secs(420)));
+        wake.notify_one();
+        assert!(!wait_until(&wake, Some(now)).await);
+        assert!(wait_until(&wake, Some(now)).await);
+    }
 
     #[test]
     fn schedule_requires_a_target_and_stays_local_to_it() {
