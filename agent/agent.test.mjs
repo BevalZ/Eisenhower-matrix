@@ -28,6 +28,7 @@ import {
   normalizeRecurrence,
 } from "./db.mjs";
 import { executeTool, handleRpcMessage } from "./mcp-server.mjs";
+import { draftHistory } from "./history.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
 import {
   computeSha256,
@@ -3216,28 +3217,89 @@ test("split ignores canceled, deleted or unrelated copies and same titles on oth
   } finally { await client.close(); }
 });
 
-test("a renamed nested dependency can be suggested but still requires explicit replacement", async () => {
+async function splitFixture(t) {
   const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
-  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
-  const run = ops => tool("batch_mutate", { ops });
-  const draft = extra => tool("draft_history", { mode: "split", source_id: 1, target_task_id: 5, ...extra });
-  try {
-    await run([
-      { action: "create", title: "上次发布", ref: "root" },
-      { action: "create", title: "验收", ref: "check", parent_id: "@root" },
-      { action: "create", title: "签名", ref: "sign", parent_id: "@check" },
-      { action: "create", title: "安装", parent_id: "@check", depends_on_ids: ["@sign"] },
-      { action: "create", title: "本次发布" },
-    ]);
-    await run([3, 4, 2, 1].map(id => ({ action: "complete", id })));
-    await run((await draft({ source_ids: [2, 3], title_overrides: { 3: "校验签名" } })).ops);
-    const gap = await draft({ source_ids: [4] });
-    assert.deepEqual(gap.ops, []);
-    assert.equal(gap.missing[0].existing_id, 7);
-    const linked = await draft({ source_ids: [4], dependency_map: { 3: 7 } });
-    assert.deepEqual(linked.ops[0].depends_on_ids, [7]);
-    assert.equal(linked.ops[0].parent_id, 6);
-  } finally { await client.close(); }
+  t.after(() => client.close());
+  const run = ops => executeTool(client, "eisenhower_batch_mutate", { ops });
+  const { created_group_ids: [group] } = await run([
+    { action: "create_group", title: "发布" },
+    { action: "create", title: "上次发布", ref: "root" },
+    { action: "create", title: "验收", parent_id: "@root", ref: "check", group_id: "@new" },
+    { action: "create", title: "签名", parent_id: "@check", ref: "sign", group_id: "@new" },
+    { action: "create", title: "安装", parent_id: "@check", depends_on_ids: ["@sign"] },
+    { action: "create", title: "本次发布", group_id: "@new" },
+  ]);
+  await run([3, 4, 2, 1].map(id => ({ action: "complete", id })));
+  const options = { mode: "split", source_id: 1, target_task_id: 5 };
+  const draft = async extra => {
+    const args = { ...options, ...extra };
+    const result = await executeTool(client, "eisenhower_draft_history", args);
+    const legacy = { call: client.call.bind(client) };
+    assert.deepEqual(result, await executeTool(legacy, "eisenhower_draft_history", args));
+    const { preview, ...plan } = result;
+    assert.deepEqual(plan, draftHistory(client.standalone.db.getTasks(), args));
+    return result;
+  };
+  await run((await draft({ source_ids: [2, 3], title_overrides: { 3: "校验签名" } })).ops);
+  return { run, draft, group, scope: () => client.call("/v1/history/scope", { method: "POST", body: options }) };
+}
+
+test("a renamed nested dependency can be suggested but still requires explicit replacement", async t => {
+  const { draft } = await splitFixture(t);
+  const gap = await draft({ source_ids: [4] });
+  assert.deepEqual(gap.ops, []);
+  assert.equal(gap.missing[0].existing_id, 7);
+  const linked = await draft({ source_ids: [4], dependency_map: { 3: 7 } });
+  assert.deepEqual(linked.ops[0].depends_on_ids, [7]);
+  assert.equal(linked.ops[0].parent_id, 6);
+});
+
+test("split retains pending copies below consecutive canceled parents", async t => {
+  const { run, draft } = await splitFixture(t);
+  await run([
+    { action: "create", title: "上一阶段", parent_id: 5, ref: "outer" },
+    { action: "create", title: "原计划", parent_id: "@outer", ref: "inner" },
+    { action: "update", id: 6, parent_id: "@inner" },
+    { action: "set_status", id: 9, status: "canceled" },
+    { action: "set_status", id: 8, status: "canceled" },
+  ]);
+  const repeated = await draft({ source_ids: [2, 3] });
+  assert.deepEqual(repeated.ops, []);
+  assert.deepEqual(repeated.skipped.map(s => s.existing_id), [6, 7]);
+});
+
+test("split keeps completed copies in the source group from becoming new steps", async t => {
+  const { run, draft, group } = await splitFixture(t);
+  await run([7, 6].map(id => ({ action: "complete", id })));
+  const repeated = await draft({ source_id: undefined, source_group_id: group });
+  assert.deepEqual(repeated.ops, []);
+  assert.ok(repeated.skipped.some(s => s.id === 7 && s.existing_id === 7));
+});
+
+test("split checks same-title siblings under a copied parent without loading unrelated branches", async t => {
+  const { run, draft, scope } = await splitFixture(t);
+  await run([
+    { action: "create", title: "其他阶段", parent_id: 5, ref: "other" },
+    { action: "create", title: "安装", parent_id: "@other" },
+    { action: "create", title: "安装", parent_id: 6 },
+    { action: "create", title: "与拆分无关", parent_id: 7 },
+  ]);
+  const result = await draft({ source_ids: [4] });
+  assert.deepEqual(result.skipped.map(s => s.existing_id), [10]);
+  assert.deepEqual(result.missing, []);
+  assert.ok(!(await scope()).tasks.some(t => t.id === 9 || t.id === 11));
+});
+
+test("split only suggests an eligible replacement for a copied dependency", async t => {
+  const { run, draft } = await splitFixture(t);
+  await run([{ action: "complete", id: 7 }]);
+  const choice = { source_ids: [4] };
+  assert.equal((await draft(choice)).missing[0].existing_id, 7);
+  await run([{ action: "update", id: 7, archived: true }]);
+  const gap = await draft(choice);
+  assert.deepEqual(gap.ops, []);
+  assert.equal(gap.missing[0].existing_id, undefined);
+  await assert.rejects(draft({ ...choice, dependency_map: { 3: 7 } }), /本轮可用/);
 });
 
 test("restoring a copy rechecks its source's visibility, not edits to the source title", () => {
