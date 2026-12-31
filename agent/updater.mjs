@@ -27,9 +27,9 @@ export function getCurrentVersion() {
     /* A packaged Agent is installed without the source checkout. */
   }
   try {
-    // The desktop writes "<app version>-agent-<bundle revision>" next to this file.
+    // Desktop bundles use a SHA-256 digest, older bundles a numeric revision.
     const marker = fs.readFileSync(path.join(__dirname, ".bundle-version"), "utf8").trim();
-    const version = marker.replace(/-agent-\d+$/, "");
+    const version = marker.replace(/-agent-(?:\d+|[0-9a-f]{64})$/, "");
     if (/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) return version;
   } catch {
     /* Older standalone copies may have no version marker. */

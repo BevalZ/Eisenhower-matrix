@@ -1232,12 +1232,16 @@ test("bundled MCP and update checks use the desktop version without a source che
     }
   }
   const version = getCurrentVersion();
-  fs.writeFileSync(path.join(installed, ".bundle-version"), `${version}-agent-3\n`);
   const updater = await import(pathToFileURL(path.join(installed, "updater.mjs")));
+  const marker = path.join(installed, ".bundle-version");
+  fs.writeFileSync(marker, `${version}-agent-3\n`);
+  assert.equal(updater.getCurrentVersion(), version);
+  fs.writeFileSync(marker, `${version}-agent-${computeSha256("bundled scripts")}\n`);
   const mcp = await import(pathToFileURL(path.join(installed, "mcp-server.mjs")));
   const init = await mcp.handleRpcMessage(null, { jsonrpc: "2.0", id: 1, method: "initialize" });
   assert.equal(updater.getCurrentVersion(), version);
   assert.equal(init.result.serverInfo.version, version);
+  assert.equal(updater.isNewerVersion(version, init.result.serverInfo.version), false);
 });
 
 test("downloadPlatformPackage verifies SHA256SUMS.txt, rejects tampering, and scripts/release.mjs syncs 4 version files", async () => {

@@ -47,6 +47,7 @@ env:
 
     - 修复同步期间的本机修改可能漏传的问题。支持强 ETag 和条件写入的服务器发生版本冲突时，应用会重新下载、合并并重试一次。若提示仍有修改待上传，请再次同步。
     - 同步前请核对「设置 → WebDAV」中的密钥发送开关。默认开启时，当前 AI 密钥会以明文写入 WebDAV 文件。
+    - 修复内置 Agent 误读桌面版本号、重复提示升级到同一版本的问题。
     - 建议各设备一起升级，并更新和重启外部 Agent 与独立 Bridge。跨设备请重新查询任务编号。详见[任务工作区](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.13.0/docs/task-workspace.md)和[Agent 接入指南](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.13.0/docs/agent-integration.md)。
 
     ## 桌面版下载
