@@ -21,13 +21,11 @@ evidence(uid,split) AS (
     WHERE e.split AND l.kind='parent_uid'
 ),
 -- Number paths survive the recycle bin. Walk through deleted intermediates.
-subtrees(uid) AS (
-  SELECT uid FROM tasks WHERE id IN (
-    SELECT id FROM ops WHERE json_type(op,'$.parent_id') IS NOT NULL
-    UNION SELECT target FROM ops
-  )
+subtrees(uid,moving) AS (
+  SELECT uid,1 FROM tasks WHERE id IN (SELECT id FROM ops WHERE json_type(op,'$.parent_id') IS NOT NULL)
+  UNION SELECT uid,0 FROM tasks WHERE id IN (SELECT target FROM ops)
   UNION
-  SELECT l.source FROM subtrees s JOIN agent_links l ON l.target=s.uid AND l.kind='parent_uid'
+  SELECT l.source,s.moving FROM subtrees s JOIN agent_links l ON l.target=s.uid AND l.kind='parent_uid'
 ),
 neighbors(uid) AS (
   SELECT source FROM agent_links WHERE target IN roots
@@ -36,8 +34,15 @@ neighbors(uid) AS (
 watched(id) AS (
   SELECT id FROM tasks WHERE uid IN roots
   UNION SELECT id FROM tasks WHERE uid IN (SELECT uid FROM evidence)
-  UNION SELECT id FROM tasks WHERE uid IN subtrees
+  UNION SELECT id FROM tasks WHERE uid IN (SELECT uid FROM subtrees WHERE moving)
+  UNION SELECT id FROM tasks WHERE uid IN (SELECT uid FROM subtrees WHERE NOT moving)
+    AND origin_uid IN (SELECT uid FROM evidence) AND deleted_at IS NULL AND status<>'canceled'
   UNION SELECT id FROM tasks WHERE uid IN neighbors AND deleted_at IS NULL
+  UNION SELECT id FROM tasks WHERE uid IN (
+    SELECT source FROM agent_links WHERE kind='related_uids' AND target IN (
+      SELECT uid FROM tasks WHERE id IN (SELECT id FROM ops WHERE json_type(op,'$.related_ids') IS NOT NULL)
+    )
+  )
   UNION SELECT id FROM tasks WHERE deleted_at IS NULL AND origin_uid IN (
     SELECT uid FROM tasks WHERE id IN (SELECT id FROM ops WHERE action IN ('delete','restore'))
   )
@@ -47,25 +52,43 @@ watched(id) AS (
   UNION SELECT id FROM tasks WHERE deleted_at IS NULL AND group_uid IN
     (SELECT json_extract(op,'$.group_id') FROM ops WHERE action='archive_group')
 ),
-tracked AS (SELECT id,uid,updated_at,updated_by,deleted_at,group_uid FROM tasks WHERE id IN watched),
+tracked AS MATERIALIZED (
+  SELECT id,uid,updated_at,updated_by,deleted_at,group_uid,origin_uid FROM tasks WHERE id IN watched
+),
+-- Completing another prerequisite can change a dependent's plan without
+-- touching the dependent's own timestamp.
+prerequisites(id,kind,other_id,done,canceled) AS (
+  SELECT t.id,l.kind,p.id,p.done,p.status='canceled'
+  FROM tracked t CROSS JOIN agent_links l ON l.source=t.uid AND l.kind='depends_on_uids'
+    JOIN tasks p ON p.uid=l.target WHERE p.deleted_at IS NULL
+  UNION ALL
+  SELECT t.id,l.kind,c.id,c.done,c.status='canceled'
+  FROM tracked t CROSS JOIN agent_links l ON l.target=t.uid AND l.kind='parent_uid'
+    JOIN tasks c ON c.uid=l.source WHERE c.deleted_at IS NULL
+),
 paths(uid) AS (
   SELECT uid FROM tracked
   UNION SELECT l.target FROM paths p JOIN agent_links l ON l.source=p.uid AND l.kind='parent_uid'
 )
-SELECT '任务 #' || id AS label, json_array(uid,updated_at,updated_by,deleted_at) AS version FROM tracked
+SELECT '任务 #' || t.id AS label, json_array(t.uid,t.updated_at,t.updated_by,t.deleted_at,o.id) AS version
+FROM tracked t LEFT JOIN tasks o ON o.uid=t.origin_uid AND o.deleted_at IS NULL
+UNION ALL
+SELECT '前置关系 #' || id, json_group_array(json_array(kind,other_id,done,canceled) ORDER BY kind,other_id)
+FROM prerequisites GROUP BY id
 UNION ALL
 SELECT '层级编号 #' || c.id, json_array(p.id,p.uid,s.slot)
-FROM paths a JOIN agent_links l ON l.source=a.uid AND l.kind='parent_uid'
+FROM paths a CROSS JOIN agent_links l ON l.source=a.uid AND l.kind='parent_uid'
 JOIN tasks c ON c.uid=l.source JOIN tasks p ON p.uid=l.target
 JOIN task_child_slots s ON s.parent_uid=p.uid AND s.child_uid=c.uid
 UNION ALL
--- A child moved in and back out still reserves its number.
-SELECT '子任务编号 #' || p.id, json_array(
-  (SELECT max(slot) FROM task_child_slots WHERE parent_uid=p.uid),
-  (SELECT json_group_array(json_array(c.id,s.slot) ORDER BY c.id)
-     FROM ops o JOIN tasks c ON c.id=o.id
-     JOIN task_child_slots s ON s.parent_uid=p.uid AND s.child_uid=c.uid WHERE o.parent=p.id)
-) FROM tasks p WHERE p.id IN (SELECT parent FROM ops)
+-- Only a new slot depends on the highest number ever reserved.
+SELECT '子任务编号 #' || p.id, json_group_array(json_array(c.id,s.slot,
+  CASE WHEN s.slot IS NULL THEN (SELECT max(slot) FROM task_child_slots WHERE parent_uid=p.uid) END
+) ORDER BY c.id)
+FROM ops o JOIN tasks p ON p.id=o.parent
+LEFT JOIN tasks c ON o.action<>'create' AND c.id=o.id
+LEFT JOIN task_child_slots s ON s.parent_uid=p.uid AND s.child_uid=c.uid
+GROUP BY p.id
 UNION ALL
 SELECT '任务组 ' || uid, json_array(updated_at,updated_by) FROM task_groups WHERE uid IN (
   SELECT group_uid FROM tracked UNION SELECT json_extract(op,'$.group_id') FROM ops
