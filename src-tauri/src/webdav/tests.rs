@@ -216,6 +216,37 @@ async fn simultaneous_creation_reloads_the_winning_file_before_writing() {
 }
 
 #[tokio::test]
+async fn last_success_tracks_upload_read_only_and_not_modified_rounds() {
+    let mut dav = Dav::new().await;
+    let db = Db::open_in_memory().unwrap();
+    let last_success = || crate::read_settings(&db).unwrap().webdav_last_success_at;
+    save_target(&db, &dav.url(), "").unwrap();
+    assert_eq!(last_success(), None);
+    add(&db, "local", None);
+    dav.round(&db).await;
+    assert!(last_success().is_some());
+
+    // Seed an earlier value so even rounds in the same millisecond are distinguishable.
+    db.set_setting(LAST_SUCCESS_AT, "1").unwrap();
+    dav.round(&db).await;
+    assert!(matches!(dav.requests.as_slice(), [Get(Some(_))]));
+    assert!(last_success().unwrap() > 1);
+
+    db.set_setting(LAST_SUCCESS_AT, "1").unwrap();
+    save_target(&db, &dav.url(), "").unwrap();
+    assert_eq!(last_success(), Some(1));
+    dav.round(&db).await;
+    assert_eq!(dav.requests, [Get(None)]);
+    assert!(last_success().unwrap() > 1);
+
+    save_target(&db, &dav.url(), "another-user").unwrap();
+    assert_eq!(last_success(), None);
+    db.set_setting(LAST_SUCCESS_AT, "1").unwrap();
+    save_target(&db, "https://example.invalid/other.json", "another-user").unwrap();
+    assert_eq!(last_success(), None);
+}
+
+#[tokio::test]
 async fn retry_uses_fresh_etag_and_stops_on_a_second_conflict() {
     let mut dav = Dav::new().await;
     let a = Db::open_in_memory().unwrap();
@@ -224,6 +255,7 @@ async fn retry_uses_fresh_etag_and_stops_on_a_second_conflict() {
     dav.round(&a).await;
     dav.round(&b).await;
     let previous = a.get_setting(CURSOR).unwrap();
+    a.set_setting(LAST_SUCCESS_AT, "1").unwrap();
     add(&a, "local", None);
     let err = dav
         .interleave(&a, |srv, req| {
@@ -246,6 +278,10 @@ async fn retry_uses_fresh_etag_and_stops_on_a_second_conflict() {
     );
     assert_eq!(dav.titles(), ["base", "peer1", "peer2"]);
     assert_eq!(a.get_setting(CURSOR).unwrap(), previous);
+    assert_eq!(
+        crate::read_settings(&a).unwrap().webdav_last_success_at,
+        Some(1)
+    );
     assert_eq!(a.get_tasks().unwrap().len(), 3);
     assert_eq!(dav.round(&a).await.task_count, 1);
     assert_eq!(dav.titles(), ["base", "local", "peer1", "peer2"]);
@@ -542,6 +578,10 @@ async fn upgrade_rechecks_a_falsely_clean_legacy_cursor_and_recovers_after_503()
     assert!(err.contains("503"));
     assert_eq!(dav.requests, [Get(None), Replace("\"v1\"".into())]);
     assert!(db.get_setting(CURSOR).unwrap().is_none());
+    assert_eq!(
+        crate::read_settings(&db).unwrap().webdav_last_success_at,
+        None
+    );
     assert_eq!(dav.titles(), ["already uploaded"]);
     dav.reject_upload = false;
     dav.round(&db).await;

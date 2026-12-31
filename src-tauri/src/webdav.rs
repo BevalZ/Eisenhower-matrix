@@ -7,14 +7,20 @@ const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 // Recheck the full file once after upgrading. Earlier cursors could include
 // edits made during GET that were never part of an upload.
 const CURSOR: &str = "webdav_cursor_v2";
+pub(crate) const LAST_SUCCESS_AT: &str = "webdav_last_success_at";
 
 pub fn save_target(db: &Db, url: &str, username: &str) -> Result<(), String> {
     // ETags are local to the resource. Even unrelated files can share a tag.
-    db.set_settings_batch(&[
+    let mut updates = vec![
         ("webdav_url", url),
         ("webdav_username", username),
         (CURSOR, ""),
-    ])
+    ];
+    let previous_user = db.get_setting("webdav_username")?.unwrap_or_default();
+    if db.get_setting("webdav_url")?.as_deref() != Some(url) || previous_user != username {
+        updates.push((LAST_SUCCESS_AT, ""));
+    }
+    db.set_settings_batch(&updates)
 }
 
 pub fn validate_url(url: &str) -> Result<(), String> {
@@ -219,6 +225,19 @@ fn covers_snapshot(tasks: &[SyncTask], workspace: &WorkspaceData, local: &SyncEn
     })
 }
 
+fn completed(db: &Db, mut message: String, task_count: usize) -> SyncResult {
+    // A status write failure must not turn a completed transfer into a retry.
+    let now = chrono::Utc::now().timestamp_millis();
+    if db.set_setting(LAST_SUCCESS_AT, &now.to_string()).is_err() {
+        message.push_str("。本机未能保存本次同步时间");
+    }
+    SyncResult {
+        success: true,
+        message,
+        task_count,
+    }
+}
+
 pub async fn sync(
     db: &Db,
     url: &str,
@@ -254,11 +273,7 @@ pub async fn sync(
                         continue;
                     }
                 }
-                return Ok(SyncResult {
-                    success: true,
-                    message: "WebDAV 已是最新，无需传输".into(),
-                    task_count: 0,
-                });
+                return Ok(completed(db, "WebDAV 已是最新，无需传输".into(), 0));
             }
             WebdavDownload::NotFound => (None, None),
             WebdavDownload::Found { body, etag } => (Some(body), etag),
@@ -292,15 +307,12 @@ pub async fn sync(
             || !covers_snapshot(&incoming, &workspace, &snapshot);
         if !needs_upload {
             version.save(db, remote_etag)?;
-            return Ok(SyncResult {
-                success: true,
-                message: if applied == 0 && !ai_changed {
-                    "WebDAV 已是最新，无需上传".into()
-                } else {
-                    format!("同步完成，本机更新了 {applied} 条{ai_note}，远端无需重写")
-                },
-                task_count: applied,
-            });
+            let message = if applied == 0 && !ai_changed {
+                "WebDAV 已是最新，无需上传".into()
+            } else {
+                format!("同步完成，本机更新了 {applied} 条{ai_note}，远端无需重写")
+            };
+            return Ok(completed(db, message, applied));
         }
         drop((incoming, workspace));
         let condition = match (missing, remote_etag.as_deref()) {
@@ -347,11 +359,7 @@ pub async fn sync(
                 if !version.current(db)? {
                     message.push_str("。上传期间本机有新修改，请再次同步");
                 }
-                return Ok(SyncResult {
-                    success: true,
-                    message,
-                    task_count: applied,
-                });
+                return Ok(completed(db, message, applied));
             }
         }
     }

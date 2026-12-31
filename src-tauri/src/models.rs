@@ -149,6 +149,7 @@ pub struct Settings {
     pub api_key_configured: bool,
     pub theme: String,
     pub webdav_configured: bool,
+    pub webdav_last_success_at: Option<i64>,
     /// "openai" (OpenAI-compatible / Ollama / local port), "anthropic", or "jevai" (SystemOne).
     pub ai_provider: String,
     pub ai_base_url: String,

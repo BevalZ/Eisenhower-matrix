@@ -152,6 +152,10 @@ fn read_settings(db: &Db) -> Result<Settings, String> {
         api_key_configured: view.configured,
         theme,
         webdav_configured,
+        webdav_last_success_at: map
+            .get(webdav::LAST_SUCCESS_AT)
+            .and_then(|value| value.parse().ok())
+            .filter(|&ms| ms > 0),
         ai_provider: view.provider,
         ai_base_url: view.base_url,
         ai_model: view.model,

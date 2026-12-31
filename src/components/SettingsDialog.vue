@@ -834,6 +834,11 @@ async function doRestore() {
           </div>
           <div class="section">
             <label class="section-label">同步操作</label>
+            <p v-if="settings.webdav_configured" class="hint" role="status">
+              {{ settings.webdav_last_success_at
+                ? "本机上次同步成功时间 " + new Date(settings.webdav_last_success_at).toLocaleString("zh-CN")
+                : "本机暂无成功同步记录" }}
+            </p>
             <div class="sync-row">
               <button class="btn btn-ghost" :disabled="syncing" @click="doSync">
                 {{ syncing ? "同步中…" : "⇅ 与 WebDAV 同步" }}
