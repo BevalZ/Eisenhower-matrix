@@ -901,9 +901,18 @@ export async function executeTool(client, name, args = {}) {
       return { count: matches.length, matches, ...(matches.length ? {} : { message: "未找到历史依据" }) };
     }
     case "eisenhower_draft_history": {
-      const { tasks, change_cursor } = (await client.ensureConnected?.())?.historyReads
+      const scoped = (await client.ensureConnected?.())?.historyReads;
+      const { tasks, change_cursor } = scoped
         ? await client.call("/v1/history/scope", { method: "POST", body: args })
         : await client.call("/v1/tasks?include_done=true");
+      if (!scoped && args.mode === "split") {
+        // Legacy lists omit canceled parents even when their children are live.
+        const ids = new Set(tasks.map(t => t.id));
+        if (tasks.some(t => t.plan?.parent_id != null && !ids.has(t.plan.parent_id))) {
+          const canceled = await client.call("/v1/tasks?status=canceled");
+          for (const task of canceled.tasks) if (!ids.has(task.id)) tasks.push(task);
+        }
+      }
       const draft = draftHistory(tasks, args);
       if (args.mode === "split" && args.source_id && args.source_ids === undefined &&
           !draft.ops.length && !draft.skipped.length && !draft.missing.length) {

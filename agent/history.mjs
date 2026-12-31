@@ -129,16 +129,18 @@ function idMap(value, field) {
   }));
 }
 
-// A copy can be renamed or nested below another copied step. Match origins
-// only within this target, leaving the title check local to direct children.
+// A renamed copy still identifies its source. Canceled parents can lead to
+// live descendants, and a completed descendant can be a source group member.
 function splitCopies(index, target, steps) {
   const copies = new Map();
   const descendants = new Set(target?.plan?.child_ids);
   for (const id of descendants) {
     const task = index.get(id);
-    if (!task || task.deleted_at || task.status === "canceled") continue;
-    if (steps.has(task.origin_id) && !copies.has(task.origin_id)) copies.set(task.origin_id, id);
+    if (!task || task.deleted_at) continue;
     for (const child of task.plan?.child_ids ?? []) descendants.add(child);
+    if (task.status === "canceled") continue;
+    if (steps.has(id)) copies.set(id, id);
+    if (steps.has(task.origin_id) && !copies.has(task.origin_id)) copies.set(task.origin_id, id);
   }
   return copies;
 }
@@ -174,19 +176,27 @@ export function draftHistory(tasks, options) {
   const makeGroup = !target && !target_group_id;
   const group = target ? target.group_id ?? null : target_group_id ?? "@new";
   const existing = new Map();
+  const children = new Map();
+  for (const id of copies.values()) children.set(id, new Map());
   for (const task of tasks) {
-    const inScope = target ? task.plan?.parent_id === target.id : !makeGroup && task.group_id === group;
-    if (inScope && task.status !== "canceled" && !task.deleted_at) existing.set(task.title.trim().toLowerCase(), task.id);
+    if (task.status === "canceled" || task.deleted_at) continue;
+    const parent = task.plan?.parent_id;
+    const inScope = target ? parent === target.id : !makeGroup && task.group_id === group;
+    const siblings = inScope ? existing : children.get(parent);
+    siblings?.set(task.title.trim().toLowerCase(), task.id);
   }
+  const matchStep = (task, key) => copies.get(task.id)
+    ?? children.get(copies.get(task.plan?.parent_id))?.get(key)
+    ?? existing.get(key);
   const skipped = [];
   const kept = new Map();
   const usedTitles = new Map();
   for (const t of sources) {
     const title = (titles.get(t.id) ?? t.title).trim();
     const key = title.toLowerCase();
-    const match = copies.get(t.id) ?? existing.get(key);
-    if (match != null || target?.plan?.child_ids.includes(t.id)) {
-      skipped.push({ id: t.id, title, existing_id: match ?? t.id });
+    const match = matchStep(t, key);
+    if (match != null) {
+      skipped.push({ id: t.id, title, existing_id: match });
       continue;
     }
     if (usedTitles.has(key)) {
@@ -202,17 +212,23 @@ export function draftHistory(tasks, options) {
       if (kept.has(dep)) continue;
       missingIds.add(dep);
       const original = index.get(dep);
-      const match = copies.get(dep) ?? existing.get(original?.title.trim().toLowerCase());
       missing.push({ id, dependency_id: dep, title: original?.title ?? "原记录不可用",
-        ...(match && match !== dep ? { existing_id: match } : {}),
         ...(replacements.has(dep) ? { replacement_id: replacements.get(dep) } : {}) });
     }
   }
+  const canReplace = id => {
+    const current = index.get(id);
+    return current && !current.deleted_at && current.status !== "canceled" && current.archived_at == null &&
+      current.group_archived_at == null && id !== target?.id && !missingIds.has(id) && !sourceIds.has(id);
+  };
+  for (const gap of missing) {
+    const original = index.get(gap.dependency_id);
+    const match = original && matchStep(original, original.title.trim().toLowerCase());
+    if (canReplace(match)) gap.existing_id = match;
+  }
   for (const [dep, id] of replacements) {
     if (!missingIds.has(dep)) throw new Error("前置 #" + number(dep) + " 不需要替换，请重新核对选择");
-    const current = index.get(id);
-    if (!current || current.deleted_at || current.status === "canceled" || current.archived_at != null ||
-        current.group_archived_at != null || id === target?.id || missingIds.has(id) || sourceIds.has(id)) {
+    if (!canReplace(id)) {
       throw new Error("前置 #" + number(dep) + " 需要指定本轮可用的任务编号");
     }
   }
