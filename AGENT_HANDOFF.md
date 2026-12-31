@@ -1,12 +1,14 @@
 # Eisenhower Matrix · Agent 开发交接
 
-**[桌面版 v3.13.1](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.1) 修复了小窗把恢复提案误作新增的问题。** 标签指向 `d5a36e9`。先查回收站，再按[恢复提案示例](docs/agent-integration.md#从回收站恢复任务)传入原任务的整数 `task_id`。预演若显示「新增」，请取消并升级、重启桌面应用和相关 Agent 服务。发布验证见 [HANDOFF.md](HANDOFF.md) 第 21 轮。
+**[桌面版 v3.14.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.14.0) 新增终端阅读视图，独立小窗与桌面 Agent 共用样式和审核规则。** 标签指向 `067bceb`。见[命令示例](docs/agent-integration.md#终端阅读视图)、[小窗截图](docs/agent-integration.md#独立小窗)和[需求术语速查表](docs/requesting-changes.md)。发布验证见 [HANDOFF.md](HANDOFF.md) 第 22 轮。
+
+v3.13.1 修复了小窗把恢复提案误作新增的问题。先查回收站，再按[恢复提案示例](docs/agent-integration.md#从回收站恢复任务)传入原任务的整数 `task_id`。预演若显示「新增」，请取消并升级、重启桌面应用和相关 Agent 服务。
 
 v3.13.0 新增[层级编号](docs/agent-integration.md#层级编号)。界面和 Agent 展示字符串 `display_id`，查询 `14.10` 时保留末尾的零。批量操作与小窗选择继续传本地整数 `id`。旧版 Bridge 缺少 `display_id` 时回退到 `id`。
 
 ## 0. 接手先做什么
 
-[终端阅读视图](docs/agent-integration.md#终端阅读视图)由 [terminal.mjs](agent/terminal.mjs) 格式化。脚本继续用默认 JSON。Vue 桌面小窗和[独立页面](agent/standalone-popup.html)共用[基础样式](agent/ui-base.css)、[小窗样式](agent/popup.css)和[审核规则](agent/popup-review.mjs)。独立服务优先使用已有的 `dist/`。测试内置页面时需使用空目录作为 `distDir`。
+在终端阅读结果时加 `--pretty`，格式由 [terminal.mjs](agent/terminal.mjs) 控制。脚本使用默认 JSON，保留提交所需的 `preconditions`。Vue 桌面小窗和[独立页面](agent/standalone-popup.html)共用[基础样式](agent/ui-base.css)、[小窗样式](agent/popup.css)和[审核规则](agent/popup-review.mjs)。独立服务优先使用已有的 `dist/index.html`。测试内置页面时需使用空目录作为 `distDir`。
 
 **只在 GitHub Actions 编译。** 本地可运行 `npm run check:secrets` 和 `npm run test:agent`。`npm run test:secrets` 会用 Vite 构建临时 WebView 测试页，和前端测试、Rust 检查一起交给 [CI](.github/workflows/ci.yml)。
 
@@ -18,7 +20,9 @@ v3.13.0 新增[层级编号](docs/agent-integration.md#层级编号)。界面和
 node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","title":"验证"},{"action":"create","title":"部署","depends_on_ids":["@qa"]}]'
 ```
 
-预期 `preview=true`、`affected_count=2`。“验证”为 `ready`，“部署”为 `blocked`，其 `blocked_by_ids` 包含“验证”的临时编号。跨命令测试请让每次调用的 `--db` 指向同一份临时 SQLite 文件。正在等待的小窗依赖原 Bridge 进程，已提交的结果可在同库重启后查询。
+预期 `preview=true`、`affected_count=2`。在 `changes` 中核对两条记录的 `after.state`。“验证”为 `ready`，“部署”为 `blocked`。后者的 `after.plan.blocked_by_ids` 包含“验证”的临时编号。给同一条命令加上 `--pretty`，应看到“等待 #1 验证”和“仅预演，未写入”。
+
+跨命令测试请让每次调用的 `--db` 指向同一份临时 SQLite 文件。正在等待的小窗依赖原 Bridge 进程，已提交的结果可在同库重启后查询。
 
 ## 下一步开发建议
 
@@ -41,7 +45,13 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 2. 用两台支持层级编号的设备和独立 WebDAV 测试文件复核[自动化场景](src-tauri/src/webdav/tests.rs)。先关闭测试设备的 AI 密钥发送开关，再使用虚构任务。离线添加同号子项和不同备注，轮流同步后检查双方旧号不变、冲突项续号、备注齐全。按 UID 核实同一任务，再查本机编号。若提示有待上传修改，请再次同步，避免使用覆盖恢复。
 3. Linux 已验证同库升级后续读游标和同组交接。下一步在原生审核期间切到「仅提案」并限制任务组，核实旧审核失效、组外阻塞解除后可推进状态刷新。整库恢复后重新建基线，核实旧交接已清除。
 
-### 本轮验证记录
+### v3.14.0 验证记录
+
+- `067bceb` 的 [CI 52895446951](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52895446951) 通过 349 项测试，跳过 1 项手动性能基准。[Release 52895786218](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52895786218) 的六个桌面包均通过摘要、版本和架构校验。[内置文件](src-tauri/src/binding.rs)由 41 份增至 46 份，新增终端格式化模块、独立页面、两份样式和审核模块。
+- Linux deb 主程序和 AppImage 均用随包 CLI 验证了 `list`、`context`、`triage`、`preview`、`access`、`popup` 和 `session` 的 `--pretty` 输出。两种原生小窗和 Chromium 内置页面均在取消被引用的前置时禁用确认。41 条改选为 40 条后，重新预演并确认只写入 40 条。
+- 两个 Linux 包均能读取 v3.13.1 的审核回执和组内交接。恢复子任务 `#1.10` 后，沿旧游标查询的增量在桌面和独立服务中一致。随包 MCP 恢复历史来源时，小窗分三页列出 83 项影响。
+
+### 以往验证记录
 
 - 发布提交 `d5a36e9` 的 [CI 52886208454](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886208454) 通过前端 121 项、Agent 91 项、凭据扫描器 9 项和 Rust 126 项，另有 1 项手动基准跳过。[Release 52886486855](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886486855) 补发 Apple Silicon 包后，六个包均通过摘要和架构校验，均含新增的 [proposal-actions.json](agent/proposal-actions.json) 等 41 份内置文件。
 - Linux deb 主程序和 AppImage 均用随包 MCP 提交带标题的恢复提案。原生小窗显示原任务 `#42.1` 和原标题，三页列出 83 项影响，81 份副本均恢复来源。确认后 `applied_task_ids` 仅含原任务的整数 ID，未新增任务。无标题提案取消后仍在回收站。桌面和独立服务可互读提交、取消回执。
@@ -62,7 +72,8 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 Agent → MCP / CLI → bridge-client.mjs
                      ├─ 桌面 Bridge      → agent.rs → db.rs + planning.rs
                      └─ 独立 HTTP 服务   → standalone-server.mjs → db.mjs + planning.mjs
-审核小窗 → AgentPopup.vue → agentBridge.ts → Tauri IPC 或本机 HTTP
+桌面或 dist 小窗 → AgentPopup.vue → agentBridge.ts → Tauri IPC 或本机 HTTP
+无 dist 的独立小窗 → standalone-popup.html → 本机 HTTP → standalone-server.mjs
 ```
 
 - 默认共用 `tasks.db`。通过 [bridge-client.mjs](agent/bridge-client.mjs) 发现桌面服务，必要时启用独立服务。先核对 `/v1/health` 的能力标记，特别是 `agent_reads`、`preview_pages`、`durable_reviews`、`history_reads`、`change_feed`、`handoffs`、`duplicate_titles` 和 `access_policy`。恢复提案还需 `restore_proposals=true`。若收到 `UNSUPPORTED`，保留原会话，不要删参数重试或自动改走直接写入。
@@ -95,7 +106,7 @@ Agent → MCP / CLI → bridge-client.mjs
 
 ## 4. 兼容性与工程约束
 
-1. 新增非首屏功能优先懒加载。[v3.13.1 CI](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886208454) 实测主窗 JS/CSS 为 137,971 / 18,484 B，悬浮球为 105,960 / 7,981 B。预算见 [check-bundle.mjs](scripts/check-bundle.mjs)。
+1. 新增非首屏功能优先懒加载。[v3.14.0 CI](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52895446951) 实测主窗 JS/CSS 为 137,971 / 18,484 B，悬浮球为 105,960 / 7,981 B。四项均与 v3.13.1 相同。预算见 [check-bundle.mjs](scripts/check-bundle.mjs)。
 2. 两端对齐字段、默认值、错误与事务语义。任务默认查未完成。任务关系对外用本地 ID，存储和同步用稳定 UID。迁移要可重复，旧客户端省略新字段时保留现有数据。
 3. 普通弹窗结果不含连接凭据。`serve` 的启动输出和发现文件含凭据，勿提交或转发。`sync_ai_key` 默认开启时当前 AI 密钥可随同步写入 WebDAV 明文文件。
 4. 两份 Skill 路径为 `agent/skill/SKILL.md` 和 `.claude/skills/eisenhower-matrix/SKILL.md`，保持内容一致。新增提示词需更新 `agent/agent.test.mjs` 中 `prompts.length` 的断言。

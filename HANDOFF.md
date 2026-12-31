@@ -11,15 +11,15 @@
 
 ## 0. 当前状态
 
-**[桌面版 v3.13.1](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.1) 修复了审核小窗把恢复提案误作新增的问题。** 远端附注标签、CI 和 Release 均指向 [`d5a36e9`](https://github.com/BevalZ/Eisenhower-matrix/commit/d5a36e90197b272a5f2a8292ed0c9df80c9a9c87)。按[恢复提案示例](docs/agent-integration.md#从回收站恢复任务)提交原任务编号，预演核对原任务和受影响的副本，确认后恢复原记录。
+**[桌面版 v3.14.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.14.0) 新增 CLI 阅读视图，独立小窗与桌面 Agent 共用样式和审核规则。** 远端附注标签、CI 和 Release 均指向 [`067bceb`](https://github.com/BevalZ/Eisenhower-matrix/commit/067bceb3272529f0c4dde42beb87f9687c76ddab)。在终端查看简报可用 `node agent/cli.mjs triage --brief --pretty`。脚本继续使用默认 JSON。
 
-本版验证见第 21 轮。v3.13.0 的子任务层级编号、备份恢复、[WebDAV 并发修复](README.md#webdav-同步)和 [Agent 接续、审核与历史拆分](docs/agent-roadmap.md#实施与验收结果)见第 15 至 20 轮及[性能对照](docs/performance.md#审核与历史拆分复测)。
+本版验证见第 22 轮。操作示例见[终端阅读视图](docs/agent-integration.md#终端阅读视图)和[独立小窗截图](docs/agent-integration.md#独立小窗)。[恢复提案](docs/agent-integration.md#从回收站恢复任务)与旧版兼容性见第 21 轮，审核和历史拆分见第 19 轮及[性能对照](docs/performance.md#审核与历史拆分复测)。
 
 | 核对项 | 结果 |
 |---|---|
-| [CI 52886208454](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886208454) | 前端 121 项、Agent 91 项、凭据扫描器 9 项、Rust 126 项，共 347 项通过。1 项手动性能基准按设计跳过。凭据扫描、类型检查、生产构建、首屏预算和 `cargo check` 均通过。 |
-| [Release 52886486855](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886486855) | 2026-12-31 03:07:45 UTC 完成。[单独重跑 macOS ARM 构建](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886486855/job/163740077990) 后，构建计划、4 个平台构建和校验任务全部成功。 |
-| [SHA256SUMS.txt](https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.13.1/SHA256SUMS.txt) | Windows x64 安装版和便携版、macOS arm64 和 x64 的 DMG、Linux amd64 的 AppImage 和 deb 共 6 个包均通过 SHA-256 校验。含清单在内的 7 个文件，大小和摘要均与 GitHub 记录一致。 |
+| [CI 52895446951](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52895446951) | 前端 121 项、Agent 93 项、凭据扫描器 9 项、Rust 126 项，共 349 项通过。1 项手动性能基准按设计跳过。凭据扫描、类型检查、生产构建、首屏预算和 `cargo check` 均通过。 |
+| [Release 52895786218](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52895786218) | 2026-12-31 03:55:41 UTC 完成。构建计划、4 个平台构建和校验任务首次运行均成功。 |
+| [SHA256SUMS.txt](https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.14.0/SHA256SUMS.txt) | Windows x64 安装版和便携版、macOS arm64 和 x64 的 DMG、Linux amd64 的 AppImage 和 deb 共 6 个包均通过 SHA-256 校验。含清单在内的 7 个文件，大小和摘要均与 GitHub 记录一致。 |
 
 **所有编译仅在 GitHub Actions 上运行。** Linux 两种包已在隔离的虚拟显示器下通过原生小窗审核和旧库升级测试。未在系统中安装应用。Windows 和 macOS 仅做静态检查。Android 本轮未构建，双设备同步仍待实测。
 
@@ -76,14 +76,18 @@
 **先区分 CI、标签和发布资产。** 推送 `main` 跑 CI，本地标签还需要单独推送才能触发 Release。以下命令可只读复核本次发布。换版本时先查该标签对应的运行编号，手动补跑还要核对所用的 `tag` 输入。
 
 ```bash
-git rev-parse 'v3.13.1^{commit}'
-git ls-remote origin 'refs/tags/v3.13.1*'
-gh run list --workflow release.yml --branch v3.13.1
-gh run view 52886486855 --json attempt,status,conclusion,headSha,jobs
-gh release view v3.13.1 --json tagName,isDraft,isPrerelease,assets,url
+git rev-parse 'v3.14.0^{commit}'
+git ls-remote origin 'refs/tags/v3.14.0*'
+git show v3.14.0:src-tauri/src/binding.rs | grep -Fc 'include_str!("../../agent/'
+gh run view 52895446951 --log
+gh run list --workflow release.yml --branch v3.14.0
+gh run view 52895786218 --json attempt,status,conclusion,headSha,jobs
+gh release view v3.14.0 --json tagName,isDraft,isPrerelease,assets,url
 ```
 
-**发布页和校验清单都可能提前出现。** v3.13.1 在 02:36:28 UTC 开放下载。[首次构建](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886486855/attempts/1) 时 GitHub 未能分配 macOS ARM 运行器，该任务被取消。`checksums` 仍成功上传了只有 5 项的清单。缺少可下载资产时，该步骤也可能跳过上传。交接前逐项确认 4 个构建任务、6 个桌面包和清单里的 6 个文件名，再逐包核对摘要。单独补跑见 [Agent 开发手册](AGENT_HANDOFF.md#5-验证和发布)。
+**发布页和校验清单都可能提前出现。** v3.14.0 发布页于 03:47:55 UTC 公开，最后一个 DMG 于 03:54:37 上传，校验清单于 03:55:39 上传。交接前逐项确认 4 个构建任务、6 个桌面包和清单里的 6 个文件名，再逐包核对摘要。
+
+v3.13.1 [首次构建](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886486855/attempts/1)时，GitHub 未能分配 macOS ARM 运行器，该任务被取消。`checksums` 仍成功上传了只有 5 项的清单。[单独重跑 macOS ARM 构建](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886486855/job/163740077990)后，清单才包含六个包。补跑步骤见 [Agent 开发手册](AGENT_HANDOFF.md#5-验证和发布)。
 
 没有 `gh` CLI，就用这个（只用标准库 + git 已保存凭据 + 代理）：
 
@@ -123,7 +127,8 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 
 坑：
 - **恢复提案**　桌面小窗、独立服务和 MCP 共用 [提案动作表](agent/proposal-actions.json)。只有省略 `action` 时才默认新增。未知动作和带 `task_id` 的新增必须拒绝。恢复提案传原任务的整数 `task_id`，预演展示原任务的标题和层级编号。提案附带的标题只供识别。
-- **审核展示**　桌面 [BatchPreview.vue](src/components/BatchPreview.vue) 和 [独立小窗](agent/standalone-server.mjs) 共用 [preview-labels.mjs](agent/preview-labels.mjs)。独立页直接嵌入整个模块，保持模块无外部导入。删除来源用预演前的编号，恢复用预演后的编号。来源可能在前一页，查找时要保留已读页。
+- **小窗入口**　[独立服务](agent/standalone-server.mjs)优先加载 `dist/index.html`。要复测[内置页面](agent/standalone-popup.html)，把测试实例的 `distDir` 指向空目录。独立服务启动时会把样式和审核模块嵌入页面，修改后需重启服务。
+- **审核展示**　桌面和独立小窗共用 [popup-review.mjs](agent/popup-review.mjs) 和 [preview-labels.mjs](agent/preview-labels.mjs)。这两个模块需保持无外部导入。改选后清除旧预演。删除来源用预演前的编号，恢复用预演后的编号。来源可能在前一页，查找时要保留已读页。
 - `useTasks().tasksByQuadrant(q)` 返回的是**内部数组**（只读，别原地改）；象限分组只在数据变化时算一次，别再在模板里反复 filter。
 - **增量游标**：`get_tasks_delta` 的水位是「表内最大 `updated_at`」，前端只在启动、每 20 次增量、以及批量命令（导入/恢复/同步/清除已完成）后取全量；新写入路径走 `Db::next_stamp` 取严格递增的戳——**不要再把写入时间戳改回 `max(updated_at+1, now)` 或裸墙钟**，同一毫秒内的连续写入会因此被增量查询漏掉。批量重写整表或带入对端时间戳的路径（`import_backup`、`merge_remote`）必须 `bump_generation()` + `reseed_stamp()`。
 - **虚拟列表**：阈值在 `virtualRows.ts` 的 `WINDOW_FROM`（每象限 200 行）。`LIST_PADDING`/`CARD_GAP` 与 `.q-body` 的 padding、`.task-card` 的 margin-bottom 是硬耦合，改 CSS 必须同步改常量；`.q-list` 不能设 `position: relative`，否则卡片 `offsetTop` 的基准变了，全量模式的 DOM 落点会整体偏一个 padding。行高靠已挂载卡片实测 + 未挂载行估算，窗口尺寸变化时清空实测缓存。
@@ -159,8 +164,8 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 - **子任务编号**　`display_id` 按字符串处理，`14.10` 和 `14.1` 是两个任务。备份查询可能走优先级索引，不能按返回行顺序重新编号。整库恢复时在同一事务中清空 `task_child_slots`、预留备份里的序号，再插入任务。合并时只给版本较新的记录预留空闲号，原有映射优先，缺号或冲突交给 [共享触发器](agent/workspace.sql) 续号。
 - **Agent 查询**　看板内部的 `get_tasks_delta` 与 Agent 的 `get_changes` 各有自己的位置。后者由 [SQLite 触发器](agent/workspace.sql)记录本机变更，按稳定 UID 合并。分页期间遇到 `STALE_CURSOR` 丢弃旧页，增量遇到 `reset_required` 重建基线。即使没有写入，跨日也须重新计算到期项。指定任务组的概览自动使用简报。
 - **预演和审核**　单批最多 100 条操作。每页最多 40 项影响，预演回滚。用同一选择沿 `next_cursor` 核对至末页，累计数应等于 `affected_count`，只用末页条件和原 `ref` 提交一次。多页预演和计算下次周期的单页预演沿用首屏时间，超过 15 分钟或看板版本改变后需重新预演。任务写入与最小回执一起提交。旧的逐项审批可能部分成功，按 `result.outcome` 和 `failed_indices` 核对。重启后可按原会话编号查 30 天内的摘要。
-- **安装包**　Node 本地测试能从源码读到新增的 SQL。桌面内置 Agent 只能读取 [binding.rs](src-tauri/src/binding.rs) 中列出的文件。检查 `bundled_agent_includes_runtime_scripts_and_queries`，并在只含清单文件的临时目录运行 CLI 预演。
-- **内置版本号**　桌面端写入的 `.bundle-version` 形如 `3.13.1-agent-<64 位十六进制摘要>`。旧版后缀是数字。用不含 `package.json` 的目录验证 [更新器](agent/updater.mjs) 和 MCP 都返回应用版本。直接在源码目录测试会优先读到包版本，掩盖同版升级误报。
+- **安装包**　新增 SQL、脚本、样式或 HTML 时同步更新 [binding.rs](src-tauri/src/binding.rs) 的 `BUNDLED_FILES`。检查 `bundled_agent_includes_runtime_scripts_and_queries`，并在只含内置文件的临时目录验证 CLI、MCP 和独立小窗。
+- **内置版本号**　桌面端写入的 `.bundle-version` 形如 `3.14.0-agent-<64 位十六进制摘要>`。旧版后缀是数字。用不含 `package.json` 的目录验证 [更新器](agent/updater.mjs) 和 MCP 都返回应用版本。直接在源码目录测试会优先读到包版本，掩盖同版升级误报。
 - **包间比对**　Tauri 将包类型写进主程序。Windows 便携版的 `UNK` 在 NSIS 安装版中为 `NSS`。Linux 的 `DEB` 和 `APP` 也有差别，AppImage 还带有库搜索路径。按包分别校验摘要，再对照架构、代码段和内置文件。Windows 内置文本用 CRLF 换行。
 - **接入权限**　同库的新版桌面和独立服务共用设置，默认 `direct` 且不限组。限制读取时在同一事务中建立临时视图，结束后回滚。写操作持有写锁后再查权限。组外前置只标记 `blocked_outside_scope`，更新此字段时检查快照合并、筛选和可推进判断。权限变更后重新查询并重开审核。
 - **远程 CI**　Node SQLite 能运行的排序子查询，在桌面 SQLite 上可能报 `no such column: midnight`。在子查询内显式引入参数表，见 [digest.sql](agent/digest.sql)。增加任务关系字段时更新 `taskSnapshot.ts` 的字段清单。Rust 测试给闭包传查询条件时先绑定局部变量，避免借用临时值引发 E0716。
@@ -181,7 +186,9 @@ git diff --check
 
 涉及 Agent 时可另跑 `npm run test:agent`。**`npm run test:secrets` 仅在远程运行**，其中的 [WebView 用例](scripts/check-secrets.test.mjs) 会调用 Vite 构建临时页面。前端测试、类型检查、生产构建、首屏预算、`cargo check` 和 `cargo test` 也交给 [GitHub CI](.github/workflows/ci.yml)。用 `gh run list --workflow ci.yml --commit "$(git rev-parse HEAD)"` 查对应提交的运行记录。
 
-Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)。`node scripts/benchmark-agent.mjs` 在内存库复测万条任务，断言结果、内部流量和回滚。时间只用于同机对照。浏览器和 IPC 夹具见 [性能报告](docs/performance.md)。Android 需要另行手动触发工作流，桌面 CI 不覆盖 Android 构建或真机交互。
+Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)。已安装 Playwright 和 Chromium 时，运行 `node --test scripts/check-agent-popup.mjs` 复测内置小窗。桌面 CI 未运行这组浏览器测试。
+
+`node scripts/benchmark-agent.mjs` 在内存库复测万条任务，断言结果、内部流量和回滚。时间只用于同机对照。浏览器和 IPC 夹具见 [性能报告](docs/performance.md)。Android 需要另行手动触发工作流，桌面 CI 不覆盖 Android 构建或真机交互。
 
 ---
 
@@ -193,19 +200,29 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 |---|---|
 | Agent 接续 | Linux 两种包升级后已验证旧回执、同组交接和恢复子任务后的增量。继续核实跨日、权限变化和整库恢复。权限、审核摘要、交接和变更位置不随设备同步。整库恢复后旧游标和回执失效。 |
 | 旧版恢复提案 | v3.13.0 桌面小窗可能将带标题的 `restore` 预演为「新增」。遇到时请取消。v3.13.1 的 MCP 和 CLI 在旧服务缺少 `restore_proposals` 时会返回 `UNSUPPORTED`。升级并重启桌面、独立服务和外部 Agent 后，重新查回收站并[提交恢复提案](docs/agent-integration.md#从回收站恢复任务)。不要自动改成直接写入。 |
-| Agent 小窗 | 在原生窗口核对跨页改号、改名副本的前置选择、跨周期确认以及切换权限。直接退出独立浏览器可能没有取消回执，先查原会话和任务。外部 Agent、Bridge 和前端需配套更新。 |
+| Agent 小窗 | Linux 原生小窗和 Chromium 内置页面已验证缺失前置和跨页改选。仍需核对跨页改号、改名副本的前置选择、跨周期确认和审核中途切换权限。直接关闭浏览器可能没有取消回执，先查原会话和任务。 |
+| Agent 入口 | `--pretty` 供阅读，省略提交条件。自动化使用默认 JSON，按[预演与确认规则](docs/agent-integration.md#确认冲突与迟到的回复)核对末页 `preconditions`。独立页面支持勾选、查重和确认。要编辑单条提案的标题、象限或优先级，请用桌面小窗。 |
 | 层级编号 | 两台设备离线时分别给同一父任务添加子项，恢复连接并双向同步。检查各自原有编号不变、同库内无重号、按编号能找到正确任务。旧备份无法还原未记录的历史序号。 |
 | 实机回归 | 在目标平台安装桌面包，检查中文输入、跨页选取历史步骤、版本冲突后重新预演和多选移组。Android 本轮未构建，仍需检查冷启动、触屏拖拽、横屏、移动网络下的 AI 和 WebDAV。 |
 | 工作区同步 | 用独立测试文件和虚构任务确认服务端返回强 ETag、拒绝过期条件写入。两台设备分别新增子项和备注，检查重试、归档组恢复和删除撤销。没有 ETag 的服务需轮流同步。 |
 | 隐私与备份 | `sync_ai_key` 默认开启时，AI 密钥可随同步写入 WebDAV 明文文件。可在设置里关闭发送。Android 凭据仍存应用私有数据库，后续评估系统密钥库。正式签名备份应单独保管，历史说明见第 6 轮。 |
 | 同步与历史 | 桌面对等同步已有按设备水位增量和全量回退，`sync_all_peers` 仍串行。全量传输要关注 16 MiB 限制与已完成墓碑增长。WebDAV 整库恢复可能重排本地 ID，恢复后重新查询再操作。 |
 | 启动失败 | 桌面启动在创建 WebView 前预注册 `AppState`，首次打开数据库失败会在 `setup` 重试。两次均失败时仍需设计可恢复的错误提示，保留启动顺序以免重现窗口抢跑。 |
-| Mac 选包 | 用补发前的文件列表回放，v3.13.0 和 v3.13.1 的 Agent 更新器在 Apple Silicon 上都会选到唯一的 Intel DMG。补发后选包正确。若提前下载了 `*_x64.dmg`，请改用 [Apple Silicon 版](https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.13.1/Eisenhower.Matrix_3.13.1_aarch64.dmg)。后续可在缺少匹配架构时提醒用户等待补包。 |
+| Mac 选包 | v3.14.0 的两个 DMG 均已发布。用发布列表分别模拟缺少一种架构时，[Agent 更新器](agent/updater.mjs)会选择另一种架构。下载前核对 Apple Silicon 的 `*_aarch64.dmg` 或 Intel 的 `*_x64.dmg`。后续可在匹配的包缺失时提示等待。 |
 | 发布维护 | 本次构建出现 `actions/checkout@v4` 和 `actions/setup-node@v4` 的 Node 20 弃用提示，运行器已使用 Node 24 执行动作。后续单独验证动作升级，项目自身 CI 的 Node 版本由 `setup-node` 配置。 |
 
 ---
 
 ## 8. 变更日志（新的一轮追加在最上面）
+
+### 第 22 轮 · 2026-12-31 · v3.14.0 终端阅读视图与审核小窗
+
+- [`cc92975`](https://github.com/BevalZ/Eisenhower-matrix/commit/cc9297552e3f020cdf93896492996763504172aa) 新增 `--pretty`，让桌面和独立小窗共用样式、缺失引用检查和预演分页规则。`e79b7c8` 补充截图、示例和[需求术语速查表](docs/requesting-changes.md)。`067bceb` 更新版本、锁文件和发布说明。[CI](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52895446951) 通过 349 项测试，另跳过 1 项手动基准。
+- 从[公开发布页](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.14.0)下载六个包和校验清单，逐包核对摘要、版本、主程序架构及 46 份内置文件。用实际文件和网页列表回放更新流程。v3.13.1 能发现更新，v3.14.0 不重复提醒。模拟清单缺失、缺项、下载失败和摘要不符时，两版的严格模式均拒绝写入。
+- 在隔离的 Xvfb 和临时库中分别运行 Linux deb 主程序和 AppImage。AppImage 使用 `--appimage-extract-and-run`。随包 CLI 支持 `--pretty` 的 7 个命令均通过验证。另用伪终端核对四种象限颜色，设置 `NO_COLOR=1` 或重定向时输出纯文本。默认 JSON 保留预演条件。
+- 在两个 Linux 包的原生小窗和 320 像素宽的 Chromium [独立小窗](scripts/check-agent-popup.mjs)中验证改选。预演 41 条新增后，取消被引用的前置任务，两边均指出缺少的引用并禁用确认。重新全选、取消最后一条后，旧预演清除。重新预演并确认后，数据库和回执均为 40 条。另在 360 像素宽的独立小窗验证查重、仅改标题和任务已变化时拒绝预演。
+- 用 v3.13.1 的 deb 主程序建立测试库，再分别用两个新版 Linux 包打开。恢复 `#1.10` 后，原编号、备注、标签和任务关系保留。旧回执、组内交接可读，两端沿旧游标查出的增量一致。在「仅提案」且限定任务组时验证了取消和确认。另用随包 MCP 恢复 `#42.1`，分三页核对 83 项影响，81 份副本均恢复来源。
+- 未在系统中安装应用。Windows 和 macOS 仅做静态检查。Android 本轮未构建，真机交互和双设备同步见第 7 节。
 
 ### 第 21 轮 · 2026-12-31 · v3.13.1 恢复提案与桌面发布
 
