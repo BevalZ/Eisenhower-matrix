@@ -24,15 +24,15 @@ on:
 
 env:
   RELEASE_BODY: |
-    ## 本次更新（v3.13.1）
+    ## 本次更新（v3.14.0）
 
-    **修复 Agent 小窗将恢复提案误作新增的问题**
+    **CLI 增加终端阅读视图，独立审核小窗沿用桌面 Agent 的样式和确认流程。**
 
-    - 桌面和独立小窗现在都会标明「恢复」。预演显示回收站里原任务的编号和标题，确认后恢复原任务，保留原有内容和关系。
-    - MCP 的 `eisenhower_propose_changes` 支持 `restore`。先在回收站查到任务，用整数 `task_id` 送审。无需填写标题。恢复历史来源时，可逐页核对受影响的副本。
-    - 小窗会拒绝无法识别的动作和带有目标任务编号的新增提案。新版 Agent 连接旧版服务时会提示升级，防止恢复被误当成新增。
+    - 运行 `node agent/cli.mjs triage --brief --pretty` 查看今日重点和阻塞原因。用 `list --pretty` 查看任务编号、优先级和截止时间。默认 JSON 输出保持兼容。
+    - 通过 CLI 或 MCP 打开的内置浏览器小窗支持浅色、深色和窄窗布局。四种象限、Agent 理由、任务关系和已选数量分开展示。滚动时可以直接回复。
+    - 审核提案时，取消被引用的前置任务会提示缺失的引用。改选后需要重新预演，查看全部影响后才能确认。
 
-    请一并升级并重启桌面应用、外部 Agent 和独立服务。若旧小窗仍把恢复显示为「新增」，请取消该次操作。详见[恢复提案示例](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.13.1/docs/agent-integration.md#从回收站恢复任务)。
+    更新后重启桌面应用、外部 Agent 和独立服务。阅读视图省略提交条件，脚本仍使用默认 JSON。查看[小窗截图和命令示例](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.14.0/docs/agent-integration.md#终端阅读视图)或[提需求的术语速查表](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.14.0/docs/requesting-changes.md)。
 
     ## 桌面版下载
 
@@ -43,7 +43,7 @@ env:
     | Linux x64 | `.AppImage` 或 `.deb` |
     | 完整性校验 | `SHA256SUMS.txt` |
 
-    已从源码安装的用户可在项目目录运行 `node agent/cli.mjs upgrade`。首次通过 Agent 安装请参考[安装指南](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.13.1/AGENT_INSTALL.md)。
+    已从源码安装的用户可在项目目录运行 `node agent/cli.mjs upgrade`。首次通过 Agent 安装请参考[安装指南](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.14.0/AGENT_INSTALL.md)。
 
 jobs:
   plan:
