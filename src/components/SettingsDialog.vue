@@ -678,7 +678,7 @@ async function doRestore() {
           </div>
           <div class="section">
             <label class="section-label">AI 决策模型协议（无硬编码，支持 Agent 自然语言配置）</label>
-            <div class="theme-row" role="radiogroup" aria-label="AI 服务">
+            <div class="provider-row" role="radiogroup" aria-label="AI 服务">
               <button class="theme-btn" :class="{ active: ai.provider === 'openai' }" role="radio" :aria-checked="ai.provider === 'openai'" @click="switchAiProvider('openai')">OpenAI 兼容 / 本地端口</button>
               <button class="theme-btn" :class="{ active: ai.provider === 'anthropic' }" role="radio" :aria-checked="ai.provider === 'anthropic'" @click="switchAiProvider('anthropic')">Anthropic / Claude</button>
               <button class="theme-btn" :class="{ active: ai.provider === 'jevai' }" role="radio" :aria-checked="ai.provider === 'jevai'" @click="switchAiProvider('jevai')">SystemOne (JevAI)</button>
@@ -1183,6 +1183,17 @@ h3 { font-size: 16px; font-weight: 700; }
 .section { display: flex; flex-direction: column; gap: 8px; }
 .section-label { font-size: 13px; font-weight: 600; color: var(--text-secondary); }
 .theme-row { display: flex; gap: 10px; }
+.provider-row { display: flex; gap: 8px; }
+.provider-row .theme-btn {
+  flex: auto;
+  justify-content: center;
+  padding: 8px 12px;
+  line-height: 20px;
+  border-radius: var(--radius-sm);
+}
+@media (max-width: 560px) {
+  .provider-row { flex-direction: column; }
+}
 .theme-btn {
   display: flex;
   align-items: center;
