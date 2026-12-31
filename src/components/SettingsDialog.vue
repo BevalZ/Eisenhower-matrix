@@ -1242,14 +1242,13 @@ h3 { font-size: 16px; font-weight: 700; }
 .plaintext-warn {
   font-size: 12px;
   line-height: 1.6;
-  color: var(--danger);
+  color: color-mix(in srgb, var(--danger) 60%, var(--text));
   background: var(--danger-light);
   border-radius: var(--radius-sm);
   padding: 9px 11px;
 }
 .hint a { color: var(--primary); text-decoration: none; }
 .hint a:hover { text-decoration: underline; }
-.warn-text { color: var(--warning); }
 .link-btn { color: var(--primary); padding: 0; font-size: inherit; }
 .link-btn:hover { text-decoration: underline; }
 .status {
@@ -1261,9 +1260,13 @@ h3 { font-size: 16px; font-weight: 700; }
   border-radius: var(--radius-sm);
 }
 .status .dot { width: 6px; height: 6px; border-radius: 50%; }
-.status.ok { background: var(--success-light); color: var(--success); }
+.status.ok {
+  background: var(--success-light);
+  color: color-mix(in srgb, var(--success) 52%, var(--text));
+}
 .status.ok .dot { background: var(--success); }
-.status.warn { background: var(--warning-light); color: var(--warning); }
+.status.warn { background: var(--warning-light); }
+.status.warn, .warn-text { color: color-mix(in srgb, var(--warning) 54%, var(--text)); }
 .status.warn .dot { background: var(--warning); }
 .import-btn { width: fit-content; scroll-margin-block: 8px; }
 .import-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
