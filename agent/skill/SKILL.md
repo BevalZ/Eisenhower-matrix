@@ -91,6 +91,7 @@ description: 通过 Eisenhower Matrix 查询待办、调研项目进展、梳理
    - `eisenhower_check_update` / `eisenhower_binding_status`：检查 GitHub Releases 最新版本与各 Agent 宿主的 MCP / Skill 绑定状态。
 
 2. **CLI 兜底（未挂载 MCP 时直接运行 Shell）**：
+   - 脚本解析、分页和批量提交保留默认 JSON。用户在终端阅读时，v3.14.0 起可用 `list --pretty`、`triage --brief --pretty` 或 `preview --pretty`。显示摘要省略了提交条件。
    - 优先使用已安装的 `~/.local/share/eisenhower-matrix/agent/cli.mjs`（macOS：`~/Library/Application Support/eisenhower-matrix/agent/cli.mjs`；Windows：`%APPDATA%\eisenhower-matrix\agent\cli.mjs`）或仓库内 `agent/cli.mjs`：
      - `node <cli.mjs> access` / `node <cli.mjs> triage --brief` / `node <cli.mjs> context --group <组UID>`
      - `node <cli.mjs> resume --group <组UID>` / `node <cli.mjs> changes --since <上次位置> --group <组UID>`

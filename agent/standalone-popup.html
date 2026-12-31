@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>四象限 · Agent 迷你窗</title>
+<script>
+  const scheme = window.matchMedia("(prefers-color-scheme: dark)");
+  function applyScheme() {
+    document.documentElement.dataset.theme = scheme.matches ? "dark" : "light";
+  }
+  applyScheme();
+  scheme.addEventListener("change", applyScheme);
+</script>
+<style>
+/* shared styles */
+
+[hidden] { display: none !important; }
+[data-theme="dark"] { color-scheme: dark; }
+.popup-header, .mode-bar, .agent-dock, .feedback { flex: none; }
+.popup-title { overflow-wrap: anywhere; white-space: normal; max-height: 3em; overflow: auto; }
+.agent-msg, .card-title, .card-meta, .proposal-meta, .feedback { overflow-wrap: anywhere; min-width: 0; }
+.mode-bar h2 { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.badge { font-size: 12px; padding: 2px 7px; font-variant-numeric: tabular-nums; }
+.link-btn { min-height: 26px; font-size: 12px; }
+.link-btn:disabled { color: var(--text-secondary); cursor: default; text-decoration: none; }
+.popup-body { padding: 0; display: block; }
+#list { padding: 10px 12px; gap: 8px; }
+.mini-card, .check-wrap { cursor: pointer; }
+.mini-card:hover, .proposal-card:focus-within { border-color: var(--primary); }
+.card-title-row { align-items: baseline; }
+.card-title { font-weight: 600; }
+.card-meta { gap: 3px 10px; color: var(--text-secondary); font-size: 12px; }
+.task-note strong { margin-right: 6px; }
+.q-tag { font-size: 11px; padding: 1px 6px; }
+.proposal-top { align-items: flex-start; }
+.check-wrap { flex: 1; flex-wrap: wrap; overflow-wrap: anywhere; }
+.proposal { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.proposal:empty { display: none; }
+.similar { margin-top: 0; }
+.similar select { padding: 6px; }
+.similar small { display: block; margin-top: 4px; color: var(--primary); }
+#preview { margin: 0 12px 10px; padding: 10px; border: 1px solid var(--primary);
+  background: var(--primary-light); border-radius: var(--radius); overflow-wrap: anywhere; }
+#preview section + section { border-top: 1px solid var(--primary); margin-top: 12px; padding-top: 10px; }
+#preview li { list-style: none; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+#preview small, #preview p { display: block; margin-top: 3px; color: var(--text-secondary); font-size: 12px; }
+.feedback { max-height: 16vh; overflow: auto; }
+.note-input { min-height: 0; }
+.btn-sm { min-height: 32px; }
+@media (max-height: 520px) {
+  body { overflow: auto; }
+  .popup-shell { min-height: 100%; height: auto; }
+  .agent-dock { position: sticky; bottom: 0; }
+  .note-input { height: 34px; }
+  .popup-body { flex: auto; overflow: visible; }
+}
+</style>
+</head>
+<body>
+<div class="popup-shell">
+  <header class="popup-header">
+    <div class="popup-brand">
+      <div class="mini-logo" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 20 20">
+          <rect x="1" y="1" width="8" height="8" rx="1.5" fill="var(--q1)" />
+          <rect x="11" y="1" width="8" height="8" rx="1.5" fill="var(--q2)" />
+          <rect x="1" y="11" width="8" height="8" rx="1.5" fill="var(--q3)" />
+          <rect x="11" y="11" width="8" height="8" rx="1.5" fill="var(--q4)" />
+        </svg>
+      </div>
+      <div class="title-wrap">
+        <h1 id="title" class="popup-title">四象限 · Agent 迷你窗</h1>
+        <span id="status" class="stat-pill" hidden></span>
+      </div>
+    </div>
+  </header>
+  <p id="permissions" class="access-info" hidden></p>
+  <section id="banner" class="agent-banner" hidden>
+    <span class="agent-badge">Agent</span>
+    <p id="message" class="agent-msg"></p>
+  </section>
+  <div id="toolbar" class="mode-bar" hidden>
+    <h2><span id="mode"></span><span class="badge" id="count" aria-live="polite"></span></h2>
+    <div class="inline-actions">
+      <button class="link-btn" id="all">全选</button>
+      <button class="link-btn" id="none">全不选</button>
+    </div>
+  </div>
+  <main class="popup-body" aria-labelledby="mode">
+    <div id="list" class="task-list"><p class="empty-state">加载中…</p></div>
+    <div id="preview" aria-label="预演结果" role="region" hidden></div>
+  </main>
+  <div id="feedback" class="feedback" role="status" hidden></div>
+  <footer class="agent-dock">
+    <textarea id="note" rows="2" class="note-input" aria-label="给 Agent 的补充说明" placeholder="给 Agent 的补充说明（可选）"></textarea>
+    <div class="dock-actions">
+      <button id="cancel" class="btn btn-ghost btn-sm" disabled>取消</button>
+      <button id="submit" class="btn btn-primary btn-sm" disabled>回复 Agent</button>
+    </div>
+  </footer>
+</div>
+<script type="module">
+/* shared review */
+const params = new URLSearchParams(location.search);
+const token = params.get("token") || "";
+const headers = { "Content-Type": "application/json", Authorization: "Bearer " + token };
+let state = { session_id: "", proposals: [], mode: "board" };
+const tasks = [];
+const taskIndex = new Map();
+const label = id => typeof id === "number" ? "#" + (taskIndex.get(id)?.display_id || id) : id;
+const selected = new Set();
+const replacements = new Map();
+async function api(path, opts) {
+  const res = await fetch(path, { ...opts, headers: { ...headers, ...(opts?.headers || {}) } });
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error || "HTTP " + res.status);
+  return body;
+}
+function acceptedProposals() {
+  return Array.from(document.querySelectorAll("input[data-p]:checked"), el => {
+    const i = Number(el.dataset.p);
+    const p = state.proposals[i];
+    const target = replacements.get(i);
+    return target ? { id:p.id, action:"update", task_id:target.id, title:p.title,
+      reason:p.reason, expected_updated_at:target.updated_at } : p;
+  });
+}
+
+const byId = id => document.getElementById(id);
+const confirmButton = byId("submit");
+const summary = byId("preview");
+const list = byId("list");
+const feedback = byId("feedback");
+let preview = null;
+let commitKey = "";
+let submitting = false;
+let finished = false;
+
+function element(tag, className, text) {
+  const el = document.createElement(tag);
+  el.className = className;
+  if (text != null) el.textContent = text;
+  return el;
+}
+
+function announce(text, error = false) {
+  feedback.className = "feedback " + (error ? "error" : "ok");
+  feedback.textContent = text;
+  feedback.hidden = !text;
+}
+
+function updateSelection() {
+  const reviewing = state.proposals.length > 0;
+  const accepted = reviewing ? acceptedProposals() : [];
+  const count = reviewing ? accepted.length : selected.size;
+  const total = reviewing ? state.proposals.length : tasks.length;
+  byId("count").textContent = "已选 " + count + "/" + total;
+  byId("all").disabled = count === total;
+  byId("none").disabled = !count;
+  if (!reviewing) {
+    confirmButton.textContent = count ? "发送给 Agent (" + count + ")" : "回复 Agent";
+    return;
+  }
+  preview = null;
+  commitKey = "";
+  summary.replaceChildren();
+  summary.hidden = true;
+  const missing = missingProposalRef(accepted);
+  confirmButton.disabled = !!missing;
+  confirmButton.textContent = count ? "预演变更" : "全部跳过并回复";
+  announce(missing ? "请先勾选 " + missing + "，或取消引用它的提案。" : "", true);
+}
+
+function quadrantTag(q) {
+  return element("span", "q-tag q" + q, "Q" + q);
+}
+
+function note(text) {
+  const line = element("span", "task-note");
+  line.append(element("strong", "", "Agent"), text);
+  return line;
+}
+
+function renderTask(t) {
+  const card = element("label", "mini-card" + (t.done ? " done" : ""));
+  const check = element("input", "card-left");
+  check.type = "checkbox";
+  check.dataset.t = t.id;
+  check.checked = selected.has(t.id);
+  card.classList.toggle("selected", check.checked);
+  check.addEventListener("change", () => {
+    if (check.checked) selected.add(t.id);
+    else selected.delete(t.id);
+    card.classList.toggle("selected", check.checked);
+  });
+  const main = element("span", "card-main");
+  const title = element("span", "card-title-row");
+  title.append(quadrantTag(t.quadrant), element("span", "card-title", t.title));
+  main.append(title);
+  if (state.task_notes?.[t.id]) main.append(note(state.task_notes[t.id]));
+  const meta = element("span", "card-meta");
+  meta.append(element("span", "", label(t.id)), element("span", "", statusNames[t.status] || (t.done ? "已完成" : "待处理")),
+    element("span", "", "优先级 " + t.priority));
+  if (t.plan?.blocked_outside_scope) meta.append(element("span", "waiting", "范围外有阻塞"));
+  if (t.plan?.blocked_by_ids?.length) meta.append(element("span", "waiting", "等待 " + t.plan.blocked_by_ids.map(label).join("、")));
+  if (t.due_at != null) {
+    const overdue = !t.done && t.due_at < Date.now();
+    meta.append(element("span", "due-tag" + (overdue ? " overdue" : ""),
+      (overdue ? "逾期 " : "截止 ") + new Date(t.due_at).toLocaleString()));
+  }
+  main.append(meta);
+  card.append(check, main);
+  list.append(card);
+}
+
+function renderProposal(p, i) {
+  const card = element("article", "proposal-card");
+  const head = element("div", "proposal-top");
+  const wrap = element("label", "check-wrap");
+  const check = element("input", "");
+  check.type = "checkbox";
+  check.checked = true;
+  check.dataset.p = i;
+  check.setAttribute("aria-label", "应用第 " + (i + 1) + " 条提案");
+  check.addEventListener("change", () => card.classList.toggle("muted", !check.checked));
+  wrap.append(check, element("span", "action-tag act-" + p.action, proposalActions[p.action]));
+  if (p.task_id) wrap.append(element("span", "", label(p.task_id)));
+  if (p.ref) wrap.append(element("span", "ref-label", "@" + p.ref));
+  head.append(wrap);
+  const body = element("div", "proposal");
+  const title = p.title || taskIndex.get(p.task_id)?.title;
+  if (title) card.setAttribute("aria-label", title);
+  card.append(head);
+  if (title) card.append(element("h3", "card-title", title));
+  if (p.action === "restore") {
+    body.append(element("p", "proposal-links", "从回收站恢复原任务 · 原标题以预演为准"));
+  } else {
+    if (p.quadrant) head.append(quadrantTag(p.quadrant));
+    if (p.description) body.append(element("p", "proposal-desc", p.description));
+    const details = [
+      p.priority != null && "优先级 " + p.priority,
+      p.due_at !== undefined && (p.due_at == null ? "清除截止时间" : "截止 " + new Date(p.due_at).toLocaleString()),
+      p.recurrence !== undefined && (p.recurrence || "清除周期"),
+      p.done != null && (p.done ? "完成" : "重开"),
+      p.status && "状态 " + statusNames[p.status],
+      p.group_id !== undefined && "任务组 " + (p.group_id ?? "移出"),
+      p.archived != null && (p.archived ? "归档" : "取消归档"),
+    ].filter(Boolean);
+    if (details.length) body.append(element("p", "proposal-meta", details.join(" · ")));
+    if (p.note) body.append(element("p", "proposal-desc", "备注 " + p.note.body + (p.note.reusable ? "（供复用参考）" : "")));
+    const links = [
+      p.origin_id && "历史来源 " + label(p.origin_id),
+      p.parent_id !== undefined && "父任务 " + (label(p.parent_id) ?? "清除"),
+      p.depends_on_ids && "前置 " + (p.depends_on_ids.map(label).join("、") || "清除"),
+      p.related_ids && "关联 " + (p.related_ids.map(label).join("、") || "清除"),
+    ].filter(Boolean);
+    if (links.length) body.append(element("p", "proposal-links", links.join(" · ")));
+  }
+  card.append(body);
+  if (p.reason) card.append(note(p.reason));
+  showDuplicates(card, p, i);
+  list.append(card);
+}
+
+function showDuplicates(card, p, i) {
+  const hits = state.duplicates?.[i];
+  if (!hits?.length) return;
+  const box = document.createElement("div");
+  box.className = "similar";
+  const heading = document.createElement("strong");
+  heading.textContent = "同组有相似待办";
+  box.appendChild(heading);
+  const choices = document.createElement("select");
+  choices.setAttribute("aria-label", "第 " + (i + 1) + " 条提案的处理方式");
+  choices.add(new Option("仍然新增", "new"));
+  const names = {title:"标题", quadrant:"象限", priority:"优先级", due_at:"截止时间"};
+  hits.forEach(({task, reason, differences}, index) => {
+    const text = document.createElement("p");
+    const number = "#" + (task.display_id || task.id);
+    text.textContent = [number + " " + task.title, reason, "Q" + task.quadrant,
+      "优先级 " + task.priority, task.due_at == null ? "无截止时间" : new Date(task.due_at).toLocaleString(),
+      task.origin_id && "来源 " + label(task.origin_id),
+      differences.length && "不同字段 " + differences.map(k => names[k]).join("、")].filter(Boolean).join(" · ");
+    box.appendChild(text);
+    if (!p.ref && !p.origin_id && task.title !== p.title && task.updated_at != null) {
+      choices.add(new Option("只更新 " + number + " 的标题", String(index)));
+    }
+  });
+  choices.add(new Option("跳过本条", "skip"));
+  const hint = document.createElement("small");
+  const check = card.querySelector("input");
+  let lastChoice = "new";
+  function choose() {
+    const target = hits[Number(choices.value)]?.task;
+    if (target) replacements.set(i, target);
+    else replacements.delete(i);
+    check.checked = choices.value !== "skip";
+    if (check.checked) lastChoice = choices.value;
+    hint.textContent = target ? "只改标题，保留原任务的其他字段。" : "";
+    card.classList.toggle("muted", !check.checked);
+    card.querySelector(".action-tag").textContent = target ? "仅更新标题" : proposalActions[p.action];
+    card.querySelector(".proposal").hidden = !!target;
+    const tag = card.querySelector(".q-tag");
+    if (tag) tag.hidden = !!target;
+  }
+  choices.addEventListener("change", choose);
+  check.addEventListener("change", () => {
+    choices.value = check.checked ? lastChoice : "skip";
+    choose();
+  });
+  box.append(choices, hint);
+  card.append(box);
+}
+
+function render() {
+  document.title = byId("title").textContent = state.title || "四象限 · Agent 迷你窗";
+  const reviewing = state.proposals.length > 0;
+  const status = byId("status");
+  if (state.waiting) {
+    status.className = "waiting-pill";
+    status.textContent = "Agent 等待回复";
+  } else if (reviewing) {
+    status.textContent = "确认前不会写入任务";
+  } else {
+    const pending = tasks.filter(t => !t.done);
+    const overdue = pending.filter(t => t.due_at != null && t.due_at < Date.now()).length;
+    status.textContent = "待办 " + pending.length + (overdue ? " · 逾期 " + overdue : "");
+  }
+  status.hidden = false;
+  if (state.access) {
+    byId("permissions").textContent = "接入权限 · " + accessLabel(state.access);
+    byId("permissions").hidden = false;
+  }
+  if (state.message) {
+    byId("message").textContent = state.message;
+    byId("banner").hidden = false;
+  }
+  byId("mode").textContent = reviewing ? "审核提案" : state.mode === "focus" ? "焦点" :
+    state.mode === "pick" ? "选择回传" : "四象限";
+  byId("toolbar").hidden = false;
+  list.replaceChildren();
+  if (reviewing) {
+    list.className = "review-panel";
+    state.proposals.forEach(renderProposal);
+  } else {
+    tasks.forEach(renderTask);
+    if (!tasks.length) list.append(element("p", "empty-state", "当前筛选下没有任务"));
+  }
+  byId("cancel").disabled = confirmButton.disabled = false;
+  updateSelection();
+}
+
+async function init() {
+  state = await api("/v1/popup/state?duplicates=true");
+  if (!state.proposals?.length) {
+    const query = new URLSearchParams({ include_done: String(state.include_done) });
+    if (state.quadrant) query.set("quadrant", state.quadrant);
+    if (state.mode === "focus" && state.task_ids.length) query.set("ids", state.task_ids.join(","));
+    const res = await api("/v1/tasks?" + query);
+    const rows = new Map(res.tasks.map(t => [t.id, t]));
+    if (state.mode === "focus" || state.mode === "pick") {
+      for (const id of state.task_ids) {
+        if (!rows.has(id)) continue;
+        tasks.push(rows.get(id));
+        rows.delete(id);
+        if (state.mode === "pick") selected.add(id);
+      }
+    }
+    tasks.push(...rows.values());
+  }
+  for (const t of tasks) taskIndex.set(t.id, t);
+  const references = (state.proposals || []).flatMap(p =>
+    [p.task_id, p.parent_id, p.origin_id, ...(p.depends_on_ids || []), ...(p.related_ids || [])]);
+  for (const hits of state.duplicates || []) for (const hit of hits) references.push(hit.task.origin_id);
+  const missing = [...new Set(references.concat(tasks.flatMap(t => t.plan?.blocked_by_ids ?? [])))]
+    .filter(id => Number.isSafeInteger(id) && !taskIndex.has(id));
+  for (let i = 0; i < missing.length; i += 100) {
+    const page = await api("/v1/tasks?include_done=true&compact=true&limit=100&ids=" + missing.slice(i, i+100).join(","));
+    for (const t of page.tasks) taskIndex.set(t.id, t);
+  }
+  render();
+}
+
+function showPreview(page) {
+  const next = appendPreview(preview, page);
+  const labels = previewLabels(next, taskIndex);
+  const part = element("section", "");
+  part.tabIndex = -1;
+  part.append(element("strong", "", "预演 · 影响 " + next.affected_count + " 个任务"),
+    element("p", "", "直接修改 " + next.direct_count + " 项 · 解锁 " + next.unlocked_count +
+      " 项 · 已查看 " + next.changes.length + " 项"));
+  const rows = element("ul", "");
+  for (const c of page.changes) {
+    const row = element("li", "");
+    row.append(element("span", "", labels.number(c) + " " + c.title), element("small", "", labels.describe(c)));
+    rows.append(row);
+  }
+  if (!next.changes.length) part.append(element("p", "", "本次操作不改变任务列表。"));
+  part.append(rows);
+  summary.append(part);
+  summary.hidden = false;
+  preview = next;
+  commitKey ||= crypto.randomUUID();
+  confirmButton.textContent = next.next_cursor ? "查看下一页" : "确认应用并回复";
+  part.focus({ preventScroll: true });
+  part.scrollIntoView({ block: "start" });
+}
+
+function finish(action, result) {
+  finished = true;
+  const count = result.applied_count ?? 0;
+  const text = action === "cancelled" ? "已取消并通知 Agent" :
+    count ? "已应用 " + count + " 项变更并回复 Agent" :
+    selected.size ? "已将 " + selected.size + " 条任务发送给 Agent" :
+    state.proposals.length ? "已跳过全部提案并回复 Agent" : "已将回复发送给 Agent";
+  byId("status").hidden = byId("toolbar").hidden = summary.hidden = true;
+  document.querySelector(".agent-dock").hidden = true;
+  list.replaceChildren(element("p", "feedback ok", text));
+  list.closest("main").scrollTop = 0;
+  list.firstChild.setAttribute("role", "status");
+  list.firstChild.tabIndex = -1;
+  list.firstChild.focus();
+}
+
+async function send(action) {
+  if (submitting || finished || (action !== "cancelled" && confirmButton.disabled)) return;
+  const accepted = action === "cancelled" ? [] : acceptedProposals();
+  const previewing = accepted.length && (!preview || preview.next_cursor);
+  submitting = true;
+  announce("");
+  list.inert = byId("toolbar").inert = true;
+  byId("note").disabled = byId("cancel").disabled = confirmButton.disabled = true;
+  try {
+    if (previewing) {
+      const page = await api("/v1/popup/preview", {
+        method: "POST", body: JSON.stringify({ accepted_proposals: accepted, cursor: preview?.next_cursor })
+      });
+      showPreview(page);
+      return;
+    }
+    const result = await api("/v1/popup/submit", {
+      method: "POST",
+      body: JSON.stringify({
+        session_id: state.session_id || "",
+        action,
+        note: document.getElementById("note").value.trim(),
+        selected_task_ids: action === "cancelled" ? [] : tasks.filter(t => selected.has(t.id)).map(t => t.id),
+        accepted_proposals: accepted,
+        ...(accepted.length ? { preconditions: preview.preconditions, idempotency_key: commitKey } : {}),
+        rejected_count: Math.max(0, (state.proposals?.length || 0) - accepted.length),
+        close_after: false
+      })
+    });
+    if (result.errors?.length) {
+      updateSelection();
+      announce(result.errors.join(" · "), true);
+    }
+    if (!result.errors?.length || result.applied_count) finish(action, result);
+  } catch (error) {
+    if (previewing || error.message.includes("STALE_PREVIEW")) updateSelection();
+    announce(error.message, true);
+  } finally {
+    submitting = false;
+    if (!finished) {
+      list.inert = byId("toolbar").inert = false;
+      byId("note").disabled = byId("cancel").disabled = false;
+      confirmButton.disabled = !!missingProposalRef(acceptedProposals());
+    }
+  }
+}
+
+function selectAll(value) {
+  for (const check of list.querySelectorAll('input[type="checkbox"]')) {
+    if (check.checked === value) continue;
+    check.checked = value;
+    // Synchronize per-card choices, then recount once for the whole list.
+    check.dispatchEvent(new Event("change"));
+  }
+  updateSelection();
+}
+
+list.addEventListener("change", updateSelection);
+byId("all").addEventListener("click", () => selectAll(true));
+byId("none").addEventListener("click", () => selectAll(false));
+confirmButton.addEventListener("click", () => send("submitted"));
+byId("cancel").addEventListener("click", () => send("cancelled"));
+byId("note").addEventListener("keydown", e => {
+  if (!e.isComposing && !e.repeat && (e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    confirmButton.click();
+  }
+});
+init().catch(error => {
+  list.replaceChildren();
+  announce("加载失败，请重新打开小窗。" + error.message, true);
+});
+</script>
+</body>
+</html>

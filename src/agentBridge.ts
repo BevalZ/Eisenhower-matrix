@@ -99,28 +99,7 @@ export function normalizeProposal(raw: Partial<AgentProposal>, index: number): A
   };
 }
 
-/** Deselecting a new task must not leave an accepted proposal pointing to it. */
-export function missingProposalRef(accepted: AgentProposal[]): string | null {
-  const created = new Set<string>();
-  const future = new Set(accepted.every(p => p.action === "create" || p.action === "create_group")
-    ? accepted.filter(p => p.action === "create" && p.ref).map(p => "@" + p.ref)
-    : []);
-  let newGroup = false;
-  for (const p of accepted) {
-    if (p.action === "create_group") newGroup = true;
-    if (p.group_id === "@new" && !newGroup) return "@new";
-    if (typeof p.parent_id === "string" && !created.has(p.parent_id)) return p.parent_id;
-    for (const target of p.depends_on_ids ?? []) {
-      if (typeof target === "string" && !created.has(target) &&
-          !(p.origin_id != null && p.action === "create" && future.has(target))) return target;
-    }
-    for (const target of p.related_ids ?? []) {
-      if (typeof target === "string" && !created.has(target)) return target;
-    }
-    if (p.action === "create" && p.ref) created.add(`@${p.ref}`);
-  }
-  return null;
-}
+export { missingProposalRef } from "../agent/popup-review.mjs";
 
 export function normalizePopupPayload(raw?: Partial<AgentPopupPayload> | null): AgentPopupPayload {
   const proposals = (raw?.proposals ?? []).map((p, i) => normalizeProposal(p, i));

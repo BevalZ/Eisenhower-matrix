@@ -51,12 +51,17 @@ mod desktop {
         ("ai.mjs", include_str!("../../agent/ai.mjs")),
         ("updater.mjs", include_str!("../../agent/updater.mjs")),
         ("bind.mjs", include_str!("../../agent/bind.mjs")),
+        ("ui-base.css", include_str!("../../agent/ui-base.css")),
+        ("popup.css", include_str!("../../agent/popup.css")),
+        ("popup-review.mjs", include_str!("../../agent/popup-review.mjs")),
+        ("standalone-popup.html", include_str!("../../agent/standalone-popup.html")),
         (
             "standalone-server.mjs",
             include_str!("../../agent/standalone-server.mjs"),
         ),
         ("bridge-client.mjs", include_str!("../../agent/bridge-client.mjs")),
         ("mcp-server.mjs", include_str!("../../agent/mcp-server.mjs")),
+        ("terminal.mjs", include_str!("../../agent/terminal.mjs")),
         ("cli.mjs", include_str!("../../agent/cli.mjs")),
         ("skill/SKILL.md", include_str!("../../agent/skill/SKILL.md")),
     ];
@@ -425,7 +430,11 @@ mod desktop {
             for entry in std::fs::read_dir(source).unwrap() {
                 let path = entry.unwrap().path();
                 let name = path.file_name().unwrap().to_str().unwrap();
-                if name == "proposal-actions.json" || name.ends_with(".sql") || (name.ends_with(".mjs") && !name.ends_with(".test.mjs")) {
+                if matches!(name, "proposal-actions.json" | "standalone-popup.html")
+                    || name.ends_with(".css")
+                    || name.ends_with(".sql")
+                    || (name.ends_with(".mjs") && !name.ends_with(".test.mjs"))
+                {
                     let bundled = BUNDLED_FILES.iter().find(|(file, _)| *file == name);
                     let (_, content) = bundled.unwrap_or_else(|| panic!("Missing Agent file: {name}"));
                     assert_eq!(*content, std::fs::read_to_string(&path).unwrap(), "{name}");

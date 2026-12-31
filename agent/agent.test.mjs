@@ -29,6 +29,7 @@ import {
 } from "./db.mjs";
 import { executeTool, handleRpcMessage } from "./mcp-server.mjs";
 import { draftHistory } from "./history.mjs";
+import { formatTerminal } from "./terminal.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
 import {
   computeSha256,
@@ -1221,15 +1222,16 @@ test("MCP initialize reports dynamic version matching package.json", async () =>
   }
 });
 
-test("bundled MCP and update checks use the desktop version without a source checkout", async (t) => {
+test("bundled MCP, terminal and standalone popup work without a source checkout", async (t) => {
   const { dir } = tempDbPath();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const installed = path.join(dir, "agent");
   fs.mkdirSync(installed);
-  for (const file of fs.readdirSync(__dirname)) {
-    if ((file.endsWith(".mjs") && !file.endsWith(".test.mjs")) || file.endsWith(".sql") || file === "proposal-actions.json") {
-      fs.copyFileSync(path.join(__dirname, file), path.join(installed, file));
-    }
+  // Mirror the installation list. A source checkout can hide missing assets.
+  const binding = fs.readFileSync(path.join(REPO_ROOT, "src-tauri/src/binding.rs"), "utf8");
+  for (const [, file, source] of binding.matchAll(/\(\s*"([^"]+)",\s*include_str!\("\.\.\/\.\.\/agent\/([^"]+)"\)/g)) {
+    fs.mkdirSync(path.dirname(path.join(installed, file)), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, source), path.join(installed, file));
   }
   const version = getCurrentVersion();
   const updater = await import(pathToFileURL(path.join(installed, "updater.mjs")));
@@ -1242,6 +1244,20 @@ test("bundled MCP and update checks use the desktop version without a source che
   assert.equal(updater.getCurrentVersion(), version);
   assert.equal(init.result.serverInfo.version, version);
   assert.equal(updater.isNewerVersion(version, init.result.serverInfo.version), false);
+  const { execFileSync } = await import("node:child_process");
+  const pretty = execFileSync(process.execPath, [path.join(installed, "cli.mjs"), "list", "--pretty", "--db", ":memory:"],
+    { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  assert.match(pretty, /当前筛选下没有任务/);
+  const { StandaloneAgentServer } = await import(pathToFileURL(path.join(installed, "standalone-server.mjs")));
+  const app = new StandaloneAgentServer({ dbPath: ":memory:" });
+  await app.start();
+  t.after(() => app.stop());
+  const html = await (await fetch(app.url + "/?mode=agent-popup")).text();
+  assert.match(html, /给 Agent 的补充说明/);
+  assert.doesNotMatch(html, /<(?:link|script) [^>]*(?:href|src)=/);
+  assert.doesNotMatch(html, /\/\* shared (?:styles|review) \*\//);
+  const script = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+  execFileSync(process.execPath, ["--input-type=module", "--check"], { input: script });
 });
 
 test("downloadPlatformPackage verifies SHA256SUMS.txt, rejects tampering, and scripts/release.mjs syncs 4 version files", async () => {
@@ -4569,4 +4585,67 @@ test("a permission change before the SQLite writer lock also stops a legacy Brid
     await client.close();
     fs.rmSync(dir,{recursive:true,force:true});
   }
+});
+
+test("CLI --pretty preserves numbering, status, ordering and paging while scripts still receive JSON", async t => {
+  const { spawnSync } = await import("node:child_process");
+  const { dir, dbPath } = tempDbPath();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const run = (...args) => spawnSync(process.execPath, [
+    path.join(__dirname, "cli.mjs"), ...args, "--db", dbPath,
+  ], { encoding: "utf8" });
+  function output(...args) {
+    const result = run(...args);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  }
+  const ops = [{ action: "create", ref: "plan", title: "访谈" }];
+  for (let i = 1; i <= 10; i++) {
+    ops.push({ action: "create", title: i === 10 ? "会议记录" : "准备 " + i, quadrant: 2, parent_id: "@plan",
+      priority: i * 9, ...(i === 1 ? { ref: "first" } : i === 10 ? { depends_on_ids: ["@first"] } : {}) });
+  }
+  output("batch", "--ops", JSON.stringify(ops));
+  const list = ["list", "--compact", "--parent", "1"];
+  const original = output(...list);
+  assert.equal(original.split("\n").length, 1);
+  assert.equal(JSON.parse(original).tasks[0].display_id, "1.10");
+  const text = output(...list, "--pretty");
+  assert.match(text, /Q2.*#1\.10.*会议记录/);
+  assert.match(text, /等待 #1\.1\b/);
+  assert.ok(text.indexOf("会议记录") < text.indexOf("准备 9"));
+  assert.doesNotMatch(text, /\x1b|blocked_by_ids/);
+  assert.match(output(...list, "--limit", "1", "--pretty"), /--offset 1\b/);
+  assert.match(output(...list, "--limit", "1", "--consistent", "--pretty"), /--cursor /);
+  assert.match(output("context", "--pretty"), /四象限.*待办 11/);
+  assert.match(output("--pretty", "triage", "--brief"), /需关注 0.*可推进 0/);
+  assert.match(output("access", "--pretty"), /按授权直接写入 · 全部任务组及未分组/);
+  const preview = ["preview", "--ops", JSON.stringify([{ action: "complete", id: 2 }])];
+  const human = output(...preview, "--pretty");
+  assert.match(human, /预演.*影响 .*个任务/);
+  assert.match(human, /#1\.10.*会议记录[\s\S]*可推进/);
+  assert.doesNotMatch(human, /preconditions/);
+  assert.ok(JSON.parse(output(...preview)).preconditions.request);
+  assert.notEqual(run("delete", "11", "--pretty").status, 0);
+  assert.equal(output(...list), original);
+});
+
+test("terminal summaries keep scope, stale results and user-entered text visible without control codes", () => {
+  const item = { id: 15, title: "首行\n\u001b[31m次行\u001b[0m", quadrant: 4, priority: 5,
+    plan: { blocked_by_ids: [], blocked_outside_scope: true } };
+  const list = formatTerminal("list", { tasks: [item] });
+  assert.match(list, /#15  首行 次行/);
+  assert.match(list, /范围外有阻塞/);
+  assert.doesNotMatch(list, /\x1b|等待 #/);
+  const triage = formatTerminal("triage", { overdue: [item], due_today: [], q1_focus: [],
+    promote_candidates: [{ task: item, suggested_quadrant: 3 }] });
+  assert.equal(triage.match(/首行/g).length, 1);
+  assert.match(triage, /建议转到 Q3/);
+  const receipt = formatTerminal("session", { status: "submitted", recovered: true, result: {
+    outcome: "partial", applied_task_ids: [15], applied_count: 1, rejected_count: 1, errors: ["REVIEW_ITEM_FAILED"],
+  } });
+  assert.match(receipt, /部分应用/);
+  assert.match(receipt, /已恢复审核摘要/);
+  assert.match(receipt, /整数 ID · 15/);
+  assert.match(receipt, /REVIEW_ITEM_FAILED/);
+  assert.match(formatTerminal("popup", { status: "timeout" }), /等待超时[\s\S]*避免重复提交/);
 });

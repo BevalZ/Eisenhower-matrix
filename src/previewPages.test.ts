@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { appendPreview } from "./previewPages";
+import { appendPreview } from "../agent/popup-review.mjs";
 import type { PreviewResult } from "./types";
 
 function page(offset: number, count: number, cursor: string | null): PreviewResult {

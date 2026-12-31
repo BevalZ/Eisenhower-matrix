@@ -5,7 +5,7 @@ import { collectSources, draftHistory, similarCompleted, suggestedSteps } from "
 import { useWorkspace } from "../composables/useWorkspace";
 import HistoryDependencies from "./HistoryDependencies.vue";
 import BatchPreview from "./BatchPreview.vue";
-import { appendPreview } from "../previewPages";
+import { appendPreview } from "../../agent/popup-review.mjs";
 import { useTasks } from "../composables/useTasks";
 import type { TaskGroup } from "../taskWorkspace";
 import type { Task, Quadrant, PreviewResult } from "../types";

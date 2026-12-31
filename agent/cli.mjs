@@ -2,6 +2,7 @@
 import { bindAgentTargets, getBindingStatus, unbindAgentTargets } from "./bind.mjs";
 import { EisenhowerBridgeClient } from "./bridge-client.mjs";
 import { startMcpStdio, executeTool } from "./mcp-server.mjs";
+import { formatTerminal, prettyCommands } from "./terminal.mjs";
 import { getDbPath } from "./paths.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
 import {
@@ -23,7 +24,7 @@ function parseArgs(argv) {
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith("--")) {
+        if (key !== "pretty" && next !== undefined && !next.startsWith("--")) {
           flags[key] = next;
           i++;
         } else {
@@ -117,6 +118,8 @@ function printHelp() {
   node agent/cli.mjs <command> [options]
   单任务命令支持层级编号，如 update 14.10 --title "复核"。JSON 批量操作使用列表返回的整数 id。
 
+  --pretty                    人工阅读视图，支持 ${prettyCommands.join(" / ")}。默认保留 JSON。
+
 命令:
   context / triage --brief    精简待办与可推进项，指定 --group UID 时自动使用简报
   list --compact --consistent 一致分页，继续时加 --cursor 值。groups 和 notes 同样支持。
@@ -174,6 +177,10 @@ async function main() {
   if (!cmd || cmd === "help" || flags.help) {
     printHelp();
     return;
+  }
+
+  if (flags.pretty !== undefined && (flags.pretty !== true || !prettyCommands.includes(cmd))) {
+    throw new Error("--pretty 不带参数，仅支持 " + prettyCommands.join(" / "));
   }
 
   if (cmd === "mcp") {
@@ -550,7 +557,7 @@ async function main() {
           timeoutMs: wait ? timeoutMs + 5_000 : 20_000,
           launchDesktop: true,
         });
-        console.log(JSON.stringify(result, null, 2));
+        console.log(flags.pretty ? formatTerminal(cmd, result) : JSON.stringify(result, null, 2));
         if (client.standalone && !wait && !flags["no-browser"]) {
           console.error("[eisenhower-agent] Standalone 迷你窗服务运行中，按 Ctrl+C 退出。");
           await new Promise((resolve) => {
@@ -622,7 +629,8 @@ async function main() {
       default:
         throw new Error(`未知命令: ${cmd}（运行 help 查看帮助）`);
     }
-    console.log(JSON.stringify(result, null, (cmd === "list" && flags.compact) || result?.view==="brief" ? 0 : 2));
+    const compact = (cmd === "list" && flags.compact) || result?.view === "brief";
+    console.log(flags.pretty ? formatTerminal(cmd, result) : JSON.stringify(result, null, compact ? 0 : 2));
   } finally {
     // If standalone popup was opened without wait in CLI mode, keep process alive briefly only
     // when wait=true already waited; otherwise close cleanly.
