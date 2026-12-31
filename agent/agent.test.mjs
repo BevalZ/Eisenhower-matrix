@@ -3183,6 +3183,103 @@ test("a renamed nested dependency can be suggested but still requires explicit r
   } finally { await client.close(); }
 });
 
+test("restoring a copy rechecks its source's visibility, not edits to the source title", () => {
+  const db = new AgentTaskDb(":memory:");
+  try {
+    db.executeBatchOps([{ action: "create", title: "旧步骤" }, { action: "complete", id: 1 }]);
+    db.executeBatchOps([{ action: "create", title: "本轮", origin_id: 1, origin_updated_at: db.getTask(1).updated_at },
+      { action: "delete", id: 2 }]);
+    const ops = [{ action: "restore", id: 2 }];
+    for (const action of ["delete", "restore"]) {
+      const page = db.executeBatchOps(ops, true);
+      assert.equal(page.changes[0].after.origin_id, action === "delete" ? 1 : null);
+      db.executeBatchOps([{ action, id: 1 }]);
+      assert.throws(() => db.executeBatchOps(ops, false, page), /已变化/);
+      assert.equal(db.getTask(2), null);
+    }
+    const page = db.executeBatchOps(ops, true);
+    db.executeBatchOps([{ action: "update", id: 1, title: "改名" }]);
+    db.executeBatchOps(ops, false, page);
+    assert.equal(db.getTask(2).origin_id, 1);
+  } finally { db.close(); }
+});
+
+test("another prerequisite or child changing the unlock result invalidates a review", () => {
+  for (const parent of [false, true]) {
+    const db = new AgentTaskDb(":memory:");
+    try {
+      db.executeBatchOps([
+        { action: "create", title: "校验" },
+        { action: "create", title: "签名" },
+        { action: "create", title: "发布", depends_on_ids: parent ? [1] : [1, 2] },
+        ...(parent ? [{ action: "update", id: 2, parent_id: 3 }] : []),
+      ]);
+      const ops = [{ action: "complete", id: 1 }];
+      for (const action of ["delete", "restore", "complete"]) {
+        const first = db.executeBatchOps(ops, true);
+        db.executeBatchOps([{ action, id: 2 }]);
+        assert.notEqual(db.executeBatchOps(ops, true).unlocked_count, first.unlocked_count);
+        assert.throws(() => db.executeBatchOps(ops, false, first), /已变化/);
+        assert.equal(db.getTask(1).done, false);
+      }
+      const page = db.executeBatchOps(ops, true);
+      db.executeBatchOps([{ action: "update", id: 2, title: "更新签名说明" }]);
+      db.executeBatchOps(ops, false, page);
+      assert.deepEqual(db.getTask(3).plan.blocked_by_ids, []);
+    } finally { db.close(); }
+  }
+});
+
+test("clearing relations cannot remove an incoming link added and trashed after preview", () => {
+  const db = new AgentTaskDb(":memory:");
+  try {
+    db.executeBatchOps([{ action: "create", title: "校验" }]);
+    const ops = [{ action: "update", id: 1, related_ids: [] }];
+    const first = db.executeBatchOps(ops, true);
+    db.executeBatchOps([{ action: "create", title: "签名", related_ids: [1] }, { action: "delete", id: 2 }]);
+    assert.throws(() => db.executeBatchOps(ops, false, first), /已变化/);
+    db.executeBatchOps([{ action: "restore", id: 2 }]);
+    assert.deepEqual(db.getTask(2).plan.related_ids, [1]);
+  } finally { db.close(); }
+});
+
+test("returning to a reserved number ignores unrelated reservations but a fresh child needs the next number", () => {
+  const db = new AgentTaskDb(":memory:");
+  try {
+    db.executeBatchOps([{ action: "create", title: "发布" }, { action: "create", title: "签名", parent_id: 1 },
+      { action: "create", title: "其他" }, { action: "update", id: 2, parent_id: null }]);
+    const move = [{ action: "update", id: 2, parent_id: 1 }];
+    const mixed = [...move, { action: "create", title: "验收", parent_id: 1 }];
+    const saved = db.executeBatchOps(move, true);
+    const both = db.executeBatchOps(mixed, true);
+    db.executeBatchOps([{ action: "update", id: 3, parent_id: 1 }, { action: "update", id: 3, parent_id: null }]);
+    assert.throws(() => db.executeBatchOps(mixed, false, both), /已变化/);
+    assert.deepEqual(db.executeBatchOps(move, true).changes, saved.changes);
+    db.executeBatchOps(move, false, saved);
+    assert.equal(db.getTask(2).display_id, "1.1");
+  } finally { db.close(); }
+});
+
+test("a split ignores unrelated manual grandchildren but rejects a concurrent nested copy", () => {
+  const db = new AgentTaskDb(":memory:");
+  try {
+    db.executeBatchOps(workspaceFixture.setup);
+    db.executeBatchOps(workspaceFixture.finish);
+    db.executeBatchOps([{ action: "create", title: "手动步骤", parent_id: 5 },
+      { action: "create", title: "其他分支", parent_id: 6 }]);
+    const ops = [{ action: "create", title: "校验", parent_id: 5, target_id: 5,
+      target_updated_at: db.getTask(5).updated_at, origin_id: 2, origin_updated_at: db.getTask(2).updated_at }];
+    const page = db.executeBatchOps(ops, true);
+    db.executeBatchOps([{ action: "update", id: 7, title: "不影响本次拆分" }]);
+    db.executeBatchOps(ops, false, page);
+    const next = [{ ...ops[0], title: "签名", origin_id: 3, origin_updated_at: db.getTask(3).updated_at }];
+    const second = db.executeBatchOps(next, true);
+    db.executeBatchOps([{ ...next[0], title: "校验签名", parent_id: 7 }]);
+    assert.throws(() => db.executeBatchOps(next, false, second), /已变化/);
+    assert.equal(db.getTasks().filter(t => t.origin_id === 3).length, 1);
+  } finally { db.close(); }
+});
+
 test("guarded review checks only reusable source notes and commits the final selection once", async () => {
   const { dir, dbPath } = tempDbPath();
   const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
