@@ -6,6 +6,7 @@ import { buildMcpConfigSnippet } from "../agentBridge";
 import { useTasks } from "../composables/useTasks";
 import { useTaskMutations } from "../composables/useTaskMutations";
 import { useSettingsActions } from "../composables/useSettingsActions";
+import { webdavStatus } from "../webdavStatus";
 import { errorText } from "../composables/useToast";
 import { usePlatform } from "../composables/usePlatform";
 import { useAppEvent } from "../composables/useAppEvent";
@@ -267,7 +268,9 @@ const webdavHasPassword = ref(false);
 const webdavSaved = ref(false);
 const syncMsg = ref("");
 const dataMsg = ref("");
-const syncing = ref(false);
+const webdavState = computed(() => webdavStatus(settings.value.webdav_status));
+const webdavAction = ref<"sync" | "restore" | null>(null);
+const syncing = computed(() => webdavAction.value !== null);
 const tailscale = ref<TailscaleStatus | null>(null);
 const peerSync = ref<PeerSyncStatus | null>(null);
 const peerSecret = ref("");
@@ -465,7 +468,8 @@ async function toggleAiKeySync(enabled: boolean) {
 }
 
 async function doSync() {
-  syncing.value = true;
+  if (syncing.value) return;
+  webdavAction.value = "sync";
   syncMsg.value = "";
   try {
     const r = await syncToWebdav();
@@ -473,7 +477,7 @@ async function doSync() {
   } catch (e) {
     syncMsg.value = `同步失败: ${errorText(e)}`;
   } finally {
-    syncing.value = false;
+    webdavAction.value = null;
   }
 }
 
@@ -580,8 +584,9 @@ async function syncPeers() {
 }
 
 async function doRestore() {
+  if (syncing.value) return;
   if (!confirm("「恢复」会丢弃本机所有任务，完全替换为 WebDAV 上的版本（日常同步请用「与 WebDAV 同步」）。确定继续？")) return;
-  syncing.value = true;
+  webdavAction.value = "restore";
   syncMsg.value = "";
   try {
     const r = await restoreFromWebdav();
@@ -589,7 +594,7 @@ async function doRestore() {
   } catch (e) {
     syncMsg.value = `恢复失败: ${errorText(e)}`;
   } finally {
-    syncing.value = false;
+    webdavAction.value = null;
   }
 }
 </script>
@@ -834,17 +839,20 @@ async function doRestore() {
           </div>
           <div class="section">
             <label class="section-label">同步操作</label>
-            <p v-if="settings.webdav_configured" class="hint" role="status">
-              {{ settings.webdav_last_success_at
-                ? "本机上次同步成功时间 " + new Date(settings.webdav_last_success_at).toLocaleString("zh-CN")
-                : "本机暂无成功同步记录" }}
-            </p>
+            <div v-if="settings.webdav_configured" role="status">
+              <strong :class="{ 'warn-text': webdavState.retry }">{{ webdavState.label }}</strong>
+              <p class="hint">{{ webdavState.hint }}</p>
+              <p v-if="settings.webdav_last_success_at" class="hint">
+                本机上次同步成功时间 {{ new Date(settings.webdav_last_success_at).toLocaleString("zh-CN") }}
+              </p>
+            </div>
             <div class="sync-row">
-              <button class="btn btn-ghost" :disabled="syncing" @click="doSync">
-                {{ syncing ? "同步中…" : "⇅ 与 WebDAV 同步" }}
+              <button class="btn" :class="webdavState.retry ? 'btn-primary' : 'btn-ghost'"
+                      :disabled="syncing || !settings.webdav_configured" @click="doSync">
+                {{ webdavAction === "sync" ? "同步中…" : webdavState.retry ? "重试同步" : "⇅ 与 WebDAV 同步" }}
               </button>
-              <button class="btn btn-ghost" :disabled="syncing" @click="doRestore">
-                {{ syncing ? "恢复中…" : "↓ 用 WebDAV 覆盖本机" }}
+              <button class="btn btn-ghost" :disabled="syncing || !settings.webdav_configured" @click="doRestore">
+                {{ webdavAction === "restore" ? "恢复中…" : "↓ 用 WebDAV 覆盖本机" }}
               </button>
             </div>
             <label class="save-opt">
@@ -1144,7 +1152,7 @@ h3 { font-size: 16px; font-weight: 700; }
 }
 .hint a { color: var(--primary); text-decoration: none; }
 .hint a:hover { text-decoration: underline; }
-.hint.warn-text { color: var(--warning); }
+.warn-text { color: var(--warning); }
 .link-btn { color: var(--primary); padding: 0; font-size: inherit; }
 .link-btn:hover { text-decoration: underline; }
 .status {
