@@ -1,6 +1,6 @@
 # Eisenhower Matrix · Agent 开发交接
 
-**桌面版 v3.13.0 已实现 [Agent 改进方案](docs/agent-roadmap.md#实施与验收结果)**。代码验证到 `e880f35`，包括跨层级改号、来源变化、周期任务确认和分次补选历史步骤。[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)（`0e637cd`）为上次发布基线。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
+**[桌面版 v3.13.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.0) 已发布，标签指向 `03de0bb`。** 本版实现了 [Agent 改进方案](docs/agent-roadmap.md#实施与验收结果)，修复了内置 Agent 重复提示升级到同一版本的问题。六个桌面包的校验和 Linux 原生小窗测试见 [HANDOFF.md](HANDOFF.md) 第 20 轮。[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 保留 v3.10.0 的历史快照。
 
 v3.13.0 新增[层级编号](docs/agent-integration.md#层级编号)。界面和 Agent 展示字符串 `display_id`，查询 `14.10` 时保留末尾的零。批量操作与小窗选择继续传本地整数 `id`。旧版 Bridge 缺少 `display_id` 时回退到 `id`。
 
@@ -37,13 +37,14 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 
 1. 在真实桌面与 Android 窗口检查长标题、中文输入法、软键盘和触屏拖动。重点检查历史步骤跨页选择、冲突后的重查，以及多选移组。
 2. 用两台支持层级编号的设备和独立 WebDAV 测试文件复核[自动化场景](src-tauri/src/webdav/tests.rs)。先关闭测试设备的 AI 密钥发送开关，再使用虚构任务。离线添加同号子项和不同备注，轮流同步后检查双方旧号不变、冲突项续号、备注齐全。按 UID 核实同一任务，再查本机编号。若提示有待上传修改，请再次同步，避免使用覆盖恢复。
-3. 用新版桌面和独立服务交替打开同一份测试库。检查两端能否续读游标、恢复回执、读取同组交接。切到「仅提案」并限制任务组，核实旧审核失效、组外阻塞解除后可推进状态刷新。整库恢复后重新建基线，核实旧交接已清除。
+3. 用新版桌面和独立服务交替打开同一份测试库，检查两端续读游标和同组交接。切到「仅提案」并限制任务组，核实旧审核失效、组外阻塞解除后可推进状态刷新。整库恢复后重新建基线，核实旧交接已清除。
 
 ### 本轮验证记录
 
-- `e880f35` 的 [CI 52874063315](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52874063315) 通过前端 120 项、Agent 89 项、凭据扫描器 9 项和 Rust 126 项，另有 1 项手动基准忽略。[渲染回归](src/reviewDisplay.test.ts)覆盖来源可见性、改号和改名后的前置。主窗 JS 和 CSS 分别为 137,947 和 18,484 字节，悬浮球分别为 105,960 和 7,981 字节。
-- 在 320 像素宽的 Chromium 独立小窗中，删除和恢复历史来源各需查看三页，两次都核对了 81 份副本。桌面原生窗口仍需实测。见[性能对照](docs/performance.md#审核与历史拆分复测)和 [HANDOFF.md](HANDOFF.md) 第 19 轮。
-
+- 发布提交 `03de0bb` 的 [CI 52880412478](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52880412478) 通过前端 120 项、Agent 89 项、凭据扫描器 9 项和 Rust 126 项，另有 1 项手动基准忽略。[Release 52880671659](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52880671659) 的六个包均含清单中的 40 份 Agent 文件。
+- 在隔离虚拟显示器下，Linux deb 主程序和 AppImage 的审核小窗均通过 41 项跨页预演、确认和取消测试。桌面和独立服务能从同一测试库互读 `submitted` 和 `cancelled` 回执。两版更新器回放和测试范围见 [HANDOFF.md](HANDOFF.md) 第 20 轮。
+- 在 320 像素宽的 Chromium 独立小窗中，删除和恢复历史来源各需查看三页，两次都核对了 81 份副本。见[渲染回归](src/reviewDisplay.test.ts)和[性能对照](docs/performance.md#审核与历史拆分复测)。
+- v3.13.0 的 Linux 原生小窗也显示了删除时全部 81 份副本的来源变化。该版 MCP 提案未开放 `restore`，手写带标题的恢复提案在桌面端会显示为「新增」，请取消。已获直接写入授权时可用 CLI `preview` 和 `batch` 恢复，见 [HANDOFF.md](HANDOFF.md) 第 7 节。
 - `741438d` 的 [CI 52800023003](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52800023003) 通过前端 117 项、Agent 67 项、凭据扫描器 9 项和 Rust 119 项，另有 1 项手动基准按设计忽略。主窗 JS/CSS 为 136,245 / 18,484 B，悬浮球为 105,960 / 7,981 B。详见 [HANDOFF.md](HANDOFF.md) 第 18 轮。
 - 本地可运行 `node scripts/benchmark-agent.mjs`。该脚本仅使用内存库和虚构任务。[万条任务复测](docs/performance.md#agent-万条任务复测)包含概览、查单项、筛选、预演、历史检索与空增量。另用 Chromium 验证了独立服务内置审核页的查重和 86 项影响跨 3 页确认。
 - WebDAV 修复 `45ea686`、`d47d1b7` 已通过 [CI 52769714550](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52769714550)。14 项新增 Rust 测试覆盖并发冲突、同步期间本机写入、缓存恢复及双库合并。前端已验证上传失败时刷新已合并的任务并保留错误。真实网盘和两台设备仍待验证，见 [HANDOFF.md](HANDOFF.md) 第 17 轮。
@@ -91,7 +92,7 @@ Agent → MCP / CLI → bridge-client.mjs
 
 ## 4. 兼容性与工程约束
 
-1. 新增非首屏功能优先懒加载。以 [v3.12.0 CI](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52548200547) 为基线，主窗 JS/CSS 为 135,361 / 18,305 B，悬浮球为 105,895 / 7,981 B。预算见 [check-bundle.mjs](scripts/check-bundle.mjs)。
+1. 新增非首屏功能优先懒加载。[v3.13.0 CI](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52880412478) 实测主窗 JS/CSS 为 137,947 / 18,484 B，悬浮球为 105,960 / 7,981 B。预算见 [check-bundle.mjs](scripts/check-bundle.mjs)。
 2. 两端对齐字段、默认值、错误与事务语义。任务默认查未完成。任务关系对外用本地 ID，存储和同步用稳定 UID。迁移要可重复，旧客户端省略新字段时保留现有数据。
 3. 普通弹窗结果不含连接凭据。`serve` 的启动输出和发现文件含凭据，勿提交或转发。`sync_ai_key` 默认开启时当前 AI 密钥可随同步写入 WebDAV 明文文件。
 4. 两份 Skill 路径为 `agent/skill/SKILL.md` 和 `.claude/skills/eisenhower-matrix/SKILL.md`，保持内容一致。新增提示词需更新 `agent/agent.test.mjs` 中 `prompts.length` 的断言。
@@ -100,6 +101,8 @@ Agent → MCP / CLI → bridge-client.mjs
 ## 5. 验证和发布
 
 [HANDOFF.md](HANDOFF.md) 第 6 节列出本地检查和远程验证范围。针对 Agent 改动可先跑 `npm run test:agent`，再核对相同提交的 GitHub Actions 结果。
+
+验证内置 Agent 时，按 [binding.rs](src-tauri/src/binding.rs) 清单在独立目录准备文件和 `.bundle-version`。确保上级目录没有 `package.json`，也没有设置 `EISENHOWER_VERSION`。核对 MCP 的 `initialize` 与 [更新器](agent/updater.mjs) 返回相同的应用版本，并确认同版不提示升级。
 
 发布新版本时，先用 `npm run release -- X.Y.Z --dry-run` 核对，再去掉 `--dry-run` 更新四个版本文件。脚本不更新 `package-lock.json`，需另核对锁文件根包版本和 `.github/workflows/release.yml` 中的 `RELEASE_BODY`。提交时仅暂存本次变更。
 

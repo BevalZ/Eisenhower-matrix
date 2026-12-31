@@ -11,19 +11,17 @@
 
 ## 0. 当前状态
 
-**开发进度**　`main` 已实现 [Agent 方案](docs/agent-roadmap.md#实施与验收结果)。`e880f35` 通过 [CI 52874063315](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52874063315)。审核窗显示各级任务的新旧编号和副本的来源变化。分次拆分能识别已改名的副本，补选下级时沿用已有上级。见[性能对照](docs/performance.md#审核与历史拆分复测)和第 19 轮验证记录。
+**[桌面版 v3.13.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.0) 已发布并完成校验。** 远端附注标签、CI 和 Release 均指向 [`03de0bb`](https://github.com/BevalZ/Eisenhower-matrix/commit/03de0bba30401c2312424efa2fcbbfde7fcf0b89)。该提交修复了内置 Agent 重复提示升级到同一版本的问题。
 
-此前的 [WebDAV 并发修复](README.md#webdav-同步)见第 17 轮，子任务层级编号及备份恢复见第 15 至 16 轮。这些改动和本轮 Agent 功能纳入桌面版 v3.13.0。发布前核对版本提交的 CI，发布后检查六个桌面包和校验清单。
-
-**上次发布的[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)** 的远端附注标签指向 `0e637cd`。该版本新增任务备注、六种执行状态、任务组、归档和历史拆分与复用。Agent 批量审核支持预演、冲突检查和幂等重试。
+本版包含子任务层级编号与备份恢复（第 15 至 16 轮）、[WebDAV 并发修复](README.md#webdav-同步)（第 17 轮）、[Agent 接续、审核与历史拆分](docs/agent-roadmap.md#实施与验收结果)（第 18 至 19 轮）。见[性能对照](docs/performance.md#审核与历史拆分复测)和第 20 轮发布验证。
 
 | 核对项 | 结果 |
 |---|---|
-| [CI 52548200547](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52548200547) | 前端 111 项、Agent 44 项、凭据扫描器 9 项、Rust 87 项测试通过。1 项手动性能基准按设计跳过。凭据扫描、类型检查、生产构建、首屏预算和 `cargo check` 均通过。 |
-| [Release 52550325733](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52550325733) | 2026-12-29 15:16:28–15:34:07 UTC，耗时 17 分 39 秒。构建计划、4 个平台构建和校验任务全部成功。 |
-| [SHA256SUMS.txt](https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.12.0/SHA256SUMS.txt) | 已下载 Windows x64 安装版和便携版、macOS arm64 和 x64 的 DMG、Linux amd64 的 AppImage 和 deb。6 个包的 SHA-256 均与清单一致，全部 7 个文件的长度和摘要均与 GitHub 记录一致。 |
+| [CI 52880412478](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52880412478) | 前端 120 项、Agent 89 项、凭据扫描器 9 项、Rust 126 项，共 344 项通过。1 项手动性能基准按设计跳过。凭据扫描、类型检查、生产构建、首屏预算和 `cargo check` 均通过。 |
+| [Release 52880671659](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52880671659) | 2026-12-31 01:42:34–02:03:09 UTC，耗时 20 分 35 秒。构建计划、4 个平台构建和校验任务全部成功。 |
+| [SHA256SUMS.txt](https://github.com/BevalZ/Eisenhower-matrix/releases/download/v3.13.0/SHA256SUMS.txt) | 已下载 Windows x64 安装版和便携版、macOS arm64 和 x64 的 DMG、Linux amd64 的 AppImage 和 deb。6 个包的 SHA-256 均与清单一致，全部 7 个文件的长度和摘要均与 GitHub 记录一致。 |
 
-**所有编译仅在 GitHub Actions 上运行。** v3.12.0 只发布了桌面端。安装包已静态核对。当前源码的原生窗口交互和双设备同步仍待实测。
+**所有编译仅在 GitHub Actions 上运行。** 六个包的主程序架构和内置 Agent 文件均已核对。Linux 两个包已在隔离的虚拟显示器下通过原生小窗审核测试。Windows 和 macOS 仅做静态检查。Android 本轮未构建，双设备同步仍待实测。
 
 **接手入口** · 先读 [Agent 开发手册与下一步建议](AGENT_HANDOFF.md)，查接口示例看 [Agent 接入指南](docs/agent-integration.md)，查测量方法看 [性能报告](docs/performance.md)。[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 保留 v3.10.0 历史快照，接口和构建流程以当前代码为准。
 
@@ -78,14 +76,14 @@
 **先区分 CI、标签和发布资产。** 推送 `main` 跑 CI，本地标签还需要单独推送才能触发 Release。以下命令可只读复核本次发布。换版本时先查该标签对应的运行编号，手动补跑还要核对所用的 `tag` 输入。
 
 ```bash
-git rev-parse 'v3.12.0^{commit}'
-git ls-remote origin 'refs/tags/v3.12.0*'
-gh run list --workflow release.yml --branch v3.12.0
-gh run view 52550325733 --json status,conclusion,headSha,jobs
-gh release view v3.12.0 --json tagName,isDraft,isPrerelease,assets,url
+git rev-parse 'v3.13.0^{commit}'
+git ls-remote origin 'refs/tags/v3.13.0*'
+gh run list --workflow release.yml --branch v3.13.0
+gh run view 52880671659 --json status,conclusion,headSha,jobs
+gh release view v3.13.0 --json tagName,isDraft,isPrerelease,assets,url
 ```
 
-**发布页会提前可见。** 本轮 15:23:34 UTC 发布页已开放，当时 Intel Mac 包和清单还未上传。`checksums` 在部分构建失败时也可能成功，且缺少可下载资产时可能直接跳过上传。交接前逐项确认 4 个构建任务、6 个桌面包和校验清单。需要单独补跑时见 [Agent 开发手册](AGENT_HANDOFF.md)。
+**发布页会提前可见。** 本轮 01:47:13 UTC 发布页已开放，Intel Mac 包在 02:01:53 才上传完成，清单在 02:03:06 上传完成。`checksums` 在部分构建失败时也可能成功，且缺少可下载资产时可能直接跳过上传。交接前逐项确认 4 个构建任务、6 个桌面包和校验清单。需要单独补跑时见 [Agent 开发手册](AGENT_HANDOFF.md)。
 
 没有 `gh` CLI，就用这个（只用标准库 + git 已保存凭据 + 代理）：
 
@@ -161,6 +159,8 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 - **Agent 查询**　看板内部的 `get_tasks_delta` 与 Agent 的 `get_changes` 各有自己的位置。后者由 [SQLite 触发器](agent/workspace.sql)记录本机变更，按稳定 UID 合并。分页期间遇到 `STALE_CURSOR` 丢弃旧页，增量遇到 `reset_required` 重建基线。即使没有写入，跨日也须重新计算到期项。指定任务组的概览自动使用简报。
 - **预演和审核**　单批最多 100 条操作。每页最多 40 项影响，预演回滚。用同一选择沿 `next_cursor` 核对至末页，累计数应等于 `affected_count`，只用末页条件和原 `ref` 提交一次。多页预演和计算下次周期的单页预演沿用首屏时间，超过 15 分钟或看板版本改变后需重新预演。任务写入与最小回执一起提交。旧的逐项审批可能部分成功，按 `result.outcome` 和 `failed_indices` 核对。重启后可按原会话编号查 30 天内的摘要。
 - **安装包**　Node 本地测试能从源码读到新增的 SQL。桌面内置 Agent 只能读取 [binding.rs](src-tauri/src/binding.rs) 中列出的文件。检查 `bundled_agent_includes_runtime_scripts_and_queries`，并在只含清单文件的临时目录运行 CLI 预演。
+- **内置版本号**　桌面端写入的 `.bundle-version` 形如 `3.13.0-agent-<64 位十六进制摘要>`。旧版后缀是数字。用不含 `package.json` 的目录验证 [更新器](agent/updater.mjs) 和 MCP 都返回应用版本。直接在源码目录测试会优先读到包版本，掩盖同版升级误报。
+- **包间比对**　Tauri 将包类型写进主程序。Windows 便携版的 `UNK` 在 NSIS 安装版中为 `NSS`。Linux 的 `DEB` 和 `APP` 也有差别，AppImage 还带有库搜索路径。按包分别校验摘要，再对照架构、代码段和内置文件。Windows 内置文本用 CRLF 换行。
 - **接入权限**　同库的新版桌面和独立服务共用设置，默认 `direct` 且不限组。限制读取时在同一事务中建立临时视图，结束后回滚。写操作持有写锁后再查权限。组外前置只标记 `blocked_outside_scope`，更新此字段时检查快照合并、筛选和可推进判断。权限变更后重新查询并重开审核。
 - **远程 CI**　Node SQLite 能运行的排序子查询，在桌面 SQLite 上可能报 `no such column: midnight`。在子查询内显式引入参数表，见 [digest.sql](agent/digest.sql)。增加任务关系字段时更新 `taskSnapshot.ts` 的字段清单。Rust 测试给闭包传查询条件时先绑定局部变量，避免借用临时值引发 E0716。
 - **连接信息**。普通弹窗结果已移除带令牌的链接。`serve` 的启动输出及 `agent-bridge.json` 含连接凭据，勿粘贴至交接文档或共享日志。
@@ -186,12 +186,13 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 
 ## 7. 待办与已知问题
 
-**下一步验证桌面原生审核、真实 WebDAV 服务和两台设备的交互。** 见[工作区使用说明](docs/task-workspace.md)和[验收建议](AGENT_HANDOFF.md#下一步开发建议)。
+**下一步验证各平台安装升级、原生审核的边界场景和真实 WebDAV 双设备同步。** 见[工作区使用说明](docs/task-workspace.md)和[验收建议](AGENT_HANDOFF.md#下一步开发建议)。
 
 | 领域 | 当前边界及后续验证 |
 |---|---|
-| Agent 接续 | 用测试库交替连接桌面和独立服务，核实组内交接、跨进程审核结果、游标、跨日及恢复后的变化。权限、审核摘要、交接和变更位置不随设备同步。整库恢复后旧游标和回执失效。 |
-| Agent 小窗 | 在原生窗口核对跨页改号、删除和恢复来源、改名副本的前置选择、跨周期确认以及切换权限。直接退出独立浏览器可能没有取消回执，先查原会话和任务。外部 Agent、Bridge 和前端需配套更新。 |
+| Agent 接续 | Linux 桌面和独立服务已在同一测试库互读提交和取消回执。继续核实组内交接、游标、跨日及恢复后的变化。权限、审核摘要、交接和变更位置不随设备同步。整库恢复后旧游标和回执失效。 |
+| v3.13.0 恢复提案 | 该版 MCP 提案没有 `restore`。手写 `popup` 传入带标题的 `restore` 时，桌面小窗会将其预演为「新增」。遇到这种情况请取消。已获直接写入授权时，使用 `preview` 分页检查原任务的恢复影响，确认后用 `batch` 和末页条件提交。 |
+| Agent 小窗 | 在原生窗口核对跨页改号、改名副本的前置选择、跨周期确认以及切换权限。直接退出独立浏览器可能没有取消回执，先查原会话和任务。外部 Agent、Bridge 和前端需配套更新。 |
 | 层级编号 | 两台设备离线时分别给同一父任务添加子项，恢复连接并双向同步。检查各自原有编号不变、同库内无重号、按编号能找到正确任务。旧备份无法还原未记录的历史序号。 |
 | 实机回归 | 在目标平台安装桌面包，检查中文输入、跨页选取历史步骤、版本冲突后重新预演和多选移组。Android 本轮未构建，仍需检查冷启动、触屏拖拽、横屏、移动网络下的 AI 和 WebDAV。 |
 | 工作区同步 | 用独立测试文件和虚构任务确认服务端返回强 ETag、拒绝过期条件写入。两台设备分别新增子项和备注，检查重试、归档组恢复和删除撤销。没有 ETag 的服务需轮流同步。 |
@@ -203,6 +204,14 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 ---
 
 ## 8. 变更日志（新的一轮追加在最上面）
+
+### 第 20 轮 · 2026-12-31 · v3.13.0 桌面发布与校验
+
+- `0df2c05` 更新版本、锁文件和发布说明。`03de0bb` 修复内置 Agent 误把文件摘要当作预发布后缀的问题。按桌面清单模拟安装后，MCP 和更新器均识别为 `3.13.0`。发布提交的 CI、远端标签和六个包的校验结果见第 0 节。
+- 从六个包提取主程序，逐一核对架构和 [40 份内置文件](src-tauri/src/binding.rs)。用实际发布数据、网页文件列表和下载文件回放两版 [Agent 更新器](agent/updater.mjs)。3.12.0 能发现更新，3.13.0 不重复提醒。六种选包及严格校验通过。模拟清单缺失、缺项、下载失败和摘要不符，严格模式均拒绝写入。
+- 在隔离的 Xvfb 和临时数据库中分别启动 deb 内的主程序与 AppImage（`--appimage-extract-and-run`）。用随包 CLI 提交 41 项创建提案，原生小窗第一页禁止确认，翻页后确认才写入 41 项。另一次预演后取消，任务数不变。桌面和独立 Node 服务均能读回对方的提交和取消回执。
+- 删除历史来源时，原生小窗分三页列出来源、上级和 81 份副本，每份副本均标明来源将不可见。恢复提案的差异见第 7 节。取消该提案后，CLI 用 `preview` 核对 83 项影响，再用 `batch` 成功恢复原任务，任务总数不变。
+- 未在系统中安装应用，未运行 Windows 和 macOS 程序。Android 和真实双设备 WebDAV 测试见第 7 节。
 
 ### 第 19 轮 · 2026-12-31 · 预演变更与历史拆分
 
@@ -240,7 +249,7 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 
 ### 第 14 轮 · 2026-12-29 · v3.12.0 桌面发布与校验
 
-- **版本** · [`0e637cd`](https://github.com/BevalZ/Eisenhower-matrix/commit/0e637cd4c34e12ceaeefd2561089ee3f8cab76e6) 更新版本号、锁文件及发布说明。远端标签、CI 和 Release 均指向该提交，运行记录见第 0 节。
+- **版本** · [`0e637cd`](https://github.com/BevalZ/Eisenhower-matrix/commit/0e637cd4c34e12ceaeefd2561089ee3f8cab76e6) 更新版本号、锁文件及发布说明。[v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0) 远端标签、[CI 52548200547](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52548200547) 和 [Release 52550325733](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52550325733) 均指向该提交。
 - **交付** · 已下载并校验 6 个桌面包，检查包内主程序架构。用实际 GitHub 发布数据和下载文件回放 [Agent 更新器](agent/updater.mjs)，验证从 3.11.0 发现更新、同版本不提醒、6 种选包及严格 SHA-256 校验。
 - **范围** · 未运行安装程序，未发布 Android 包。真机交互和双设备回归见第 7 节。核对文档时误跑扫描器测试，Vite 在本机临时目录构建了测试页，测试结束已清理。应用构建产物未变，后续按第 6 节区分扫描和测试。
 
