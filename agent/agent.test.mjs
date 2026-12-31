@@ -2939,6 +2939,43 @@ test("guarded batches reject stale inbound links and dates, replay committed IDs
   } finally { await client.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("single-page review keeps the reviewed recurrence even across the next deadline", t => {
+  const start = new Date(2026, 0, 15, 11).getTime();
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const db = new AgentTaskDb(":memory:");
+  t.after(() => db.close());
+  db.executeBatchOps([{ action: "create", title: "日巡检", recurrence: "daily",
+    due_at: new Date(2026, 0, 14, 11, 0, 5).getTime() }]);
+  const ops = [{ action: "complete", id: 1 }];
+  const page = db.executeBatchOps(ops, true);
+  assert.equal(page.changes[1].after.due_at, start + 5000);
+  now += 6000;
+  const result = db.executeBatchOps(ops, false, page);
+  assert.equal(result.spawned_tasks[0].due_at, page.changes[1].after.due_at);
+});
+
+test("recompleting a recurring task cannot spawn an unreviewed occurrence", t => {
+  const start = new Date(2026, 0, 15, 11).getTime();
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const db = new AgentTaskDb(":memory:");
+  t.after(() => db.close());
+  const ops = [{ action: "complete", id: 1 }];
+  db.executeBatchOps([{ action: "create", title: "日巡检", recurrence: "daily",
+    due_at: new Date(2026, 0, 14, 11, 0, 5).getTime() }, ...ops, { action: "update", id: 1, done: false }]);
+  const page = db.executeBatchOps(ops, true);
+  assert.equal(page.affected_count, 1);
+  now += 6000;
+  assert.deepEqual(db.executeBatchOps(ops, false, page).spawned_tasks, []);
+  assert.equal(db.getTasks().length, 2);
+  db.executeBatchOps([{ action: "update", id: 1, done: false }]);
+  const latest = db.executeBatchOps(ops, true);
+  now += 900001;
+  assert.throws(() => db.executeBatchOps(ops, false, latest), /STALE_PREVIEW/);
+  assert.equal(db.getTask(1).done, false);
+});
+
 test("review rejects newly added grandchildren before a move can silently renumber a second page", async () => {
   const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
   const post = (path, body) => client.call("/v1/" + path, { method: "POST", body });

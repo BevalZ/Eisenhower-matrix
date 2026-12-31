@@ -5225,6 +5225,26 @@ mod tests {
     }
 
     #[test]
+    fn recurring_completion_rechecks_the_board_even_on_a_single_page() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        execute_workspace(&db, json!([
+            {"action":"create","title":"日巡检","recurrence":"daily"}
+        ])).unwrap();
+        let ops: Vec<AgentBatchOp> =
+            serde_json::from_value(json!([{"action":"complete","id":1}])).unwrap();
+        let preview = db.preview_batch_ops(&ops).unwrap();
+        execute_workspace(&db, json!([{"action":"create","title":"新任务"}])).unwrap();
+        assert!(db.commit_batch(&ops, Some(&preview.preconditions), None)
+            .is_err_and(|e| e.contains("STALE_PREVIEW")));
+        assert!(!find(&db, 1).done);
+        let fresh = db.preview_batch_ops(&ops).unwrap();
+        let due = json!(fresh)["changes"][1]["after"]["due_at"].as_i64().unwrap();
+        let result = db.commit_batch(&ops, Some(&fresh.preconditions), None).unwrap();
+        assert_eq!(result.spawned_tasks[0].due_at, Some(due));
+    }
+
+    #[test]
     fn moving_or_detaching_a_task_rechecks_grandchildren_before_renumbering() {
         use serde_json::json;
         let db = Db::open_in_memory().unwrap();
