@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, reactive, computed } from "vue";
+import { ref, onMounted, onBeforeUnmount, reactive, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import AgentAccessSettings from "./AgentAccessSettings.vue";
 import { buildMcpConfigSnippet } from "../agentBridge";
@@ -26,6 +26,7 @@ import type {
 } from "../types";
 
 const emit = defineEmits<{ close: [] }>();
+const dialog = ref<HTMLDialogElement | null>(null);
 // 手机端没有 `tailscale` 命令，列不出其他设备，所以那边改成手动填对端地址
 const { isMobile } = usePlatform();
 const { settings, loadSettings } = useTasks();
@@ -407,6 +408,7 @@ function useOllama() {
 }
 
 onMounted(async () => {
+  dialog.value?.showModal();
   await loadSettings();
   Object.assign(schedule, settings.value.webdav_auto_sync);
   theme.value = settings.value.theme || "light";
@@ -427,6 +429,8 @@ onMounted(async () => {
     /* optional on non-tauri preview */
   }
 });
+
+onBeforeUnmount(() => dialog.value?.close());
 
 // Basic Auth over plain http sends the password readable to anyone on the path.
 const webdavInsecure = computed(() => {
@@ -632,7 +636,8 @@ async function doRestore() {
 </script>
 
 <template>
-  <div class="overlay" @click.self="emit('close')">
+  <dialog ref="dialog" class="overlay" aria-labelledby="settings-title"
+          @click.self="emit('close')" @cancel.prevent="emit('close')" @keydown.stop>
     <div class="dialog anim-popIn">
       <div class="dialog-head">
         <div class="head-icon">
@@ -642,7 +647,7 @@ async function doRestore() {
           </svg>
         </div>
         <div>
-          <h3>管理设置</h3>
+          <h3 id="settings-title">管理设置</h3>
           <p class="head-sub">主题、数据与同步</p>
         </div>
         <button class="close-btn" aria-label="关闭" @click="emit('close')">
@@ -1074,19 +1079,29 @@ async function doRestore() {
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 </template>
 
 <style scoped>
 .overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(4px);
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  border: 0;
+  color: inherit;
+  background: transparent;
+}
+.overlay[open] {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 100;
+}
+.overlay::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(4px);
 }
 .dialog {
   width: 560px;
