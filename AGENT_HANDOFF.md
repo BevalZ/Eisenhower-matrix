@@ -1,8 +1,8 @@
 # Eisenhower Matrix · Agent 开发交接
 
-**当前源码已实现 [Agent 改进方案](docs/agent-roadmap.md#实施与验收结果)**。代码验证到 `e880f35`，包括跨层级改号、来源变化、周期任务确认和分次补选历史步骤，尚未发布。[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)（`0e637cd`）为上次发布基线。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
+**桌面版 v3.13.0 已实现 [Agent 改进方案](docs/agent-roadmap.md#实施与验收结果)**。代码验证到 `e880f35`，包括跨层级改号、来源变化、周期任务确认和分次补选历史步骤。[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)（`0e637cd`）为上次发布基线。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
 
-发布后的源码新增[层级编号](docs/agent-integration.md#层级编号)。界面和 Agent 展示字符串 `display_id`，查询 `14.10` 时保留末尾的零。批量操作与小窗选择继续传本地整数 `id`。旧版 Bridge 缺少 `display_id` 时回退到 `id`。
+v3.13.0 新增[层级编号](docs/agent-integration.md#层级编号)。界面和 Agent 展示字符串 `display_id`，查询 `14.10` 时保留末尾的零。批量操作与小窗选择继续传本地整数 `id`。旧版 Bridge 缺少 `display_id` 时回退到 `id`。
 
 ## 0. 接手先做什么
 

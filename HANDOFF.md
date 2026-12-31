@@ -13,9 +13,9 @@
 
 **开发进度**　`main` 已实现 [Agent 方案](docs/agent-roadmap.md#实施与验收结果)。`e880f35` 通过 [CI 52874063315](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52874063315)。审核窗显示各级任务的新旧编号和副本的来源变化。分次拆分能识别已改名的副本，补选下级时沿用已有上级。见[性能对照](docs/performance.md#审核与历史拆分复测)和第 19 轮验证记录。
 
-此前的 [WebDAV 并发修复](README.md#webdav-同步)见第 17 轮，子任务层级编号及备份恢复见第 15 至 16 轮。这些改动及本轮 Agent 功能均在 v3.12.0 后加入，尚未发布。
+此前的 [WebDAV 并发修复](README.md#webdav-同步)见第 17 轮，子任务层级编号及备份恢复见第 15 至 16 轮。这些改动和本轮 Agent 功能纳入桌面版 v3.13.0。发布前核对版本提交的 CI，发布后检查六个桌面包和校验清单。
 
-**[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0) 已正式发布**。远端附注标签指向 `0e637cd`。本次新增任务备注、六种执行状态、任务组、归档和历史拆分与复用。Agent 批量审核支持预演、冲突检查和幂等重试。
+**上次发布的[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)** 的远端附注标签指向 `0e637cd`。该版本新增任务备注、六种执行状态、任务组、归档和历史拆分与复用。Agent 批量审核支持预演、冲突检查和幂等重试。
 
 | 核对项 | 结果 |
 |---|---|

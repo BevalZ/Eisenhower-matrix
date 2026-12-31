@@ -25,7 +25,7 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 }
 ```
 
-**版本范围**　本文按当前 `main` 说明。桌面版 v3.12.0 尚未包含接入权限、精简简报、一致分页、增量读取、工作交接、持久回执、跨页预演、阻塞链解释和查重。使用新版源码时，请同时更新 Bridge、MCP、CLI 和 Skill。当前服务的能力以 `/v1/health` 为准。
+**版本范围**　本文以[桌面版 v3.13.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.0) 为准。此版本新增接入权限、精简简报、一致分页、增量读取、工作交接、持久回执、跨页预演、阻塞链解释和查重。升级时，请同时更新 Bridge、MCP、CLI 和 Skill。当前服务的能力以 `/v1/health` 为准。
 
 ### 本机接入权限
 
@@ -230,7 +230,7 @@ eisenhower_draft_history(mode="split", source_id=1, target_task_id=5, source_ids
 
 ### 层级编号
 
-当前源码在 v3.12.0 之后新增 `display_id`。向用户显示这个字符串，例如 `14.1`、`14.10`、`14.1.1`。查询可用 `eisenhower_list_tasks(ids=["14.10"])`，或用 `parent_id="14.1"` 查直接子任务。请保留引号，转换成小数会丢失末尾的零。旧版服务缺少 `display_id` 时使用 `id`。
+v3.13.0 新增 `display_id`。向用户显示这个字符串，例如 `14.1`、`14.10`、`14.1.1`。查询可用 `eisenhower_list_tasks(ids=["14.10"])`，或用 `parent_id="14.1"` 查直接子任务。请保留引号，转换成小数会丢失末尾的零。旧版服务缺少 `display_id` 时使用 `id`。
 
 CLI 的单任务命令和关系选项可直接使用层级编号。以下是两条只读示例。
 
