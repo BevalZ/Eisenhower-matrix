@@ -342,20 +342,33 @@ fn completed(db: &Db, version: LocalVersion, mut message: String, task_count: us
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Manual,
+    Automatic,
+}
+
 pub async fn sync(
     db: &Db,
     url: &str,
     username: &str,
     password: &str,
+    mode: Mode,
 ) -> Result<SyncResult, Failure> {
-    let result = merge(db, url, username, password).await;
+    let result = merge(db, url, username, password, mode).await;
     if let Err(failure) = &result {
         failure.record(db);
     }
     result
 }
 
-async fn merge(db: &Db, url: &str, username: &str, password: &str) -> Result<SyncResult, Failure> {
+async fn merge(
+    db: &Db,
+    url: &str,
+    username: &str,
+    password: &str,
+    mode: Mode,
+) -> Result<SyncResult, Failure> {
     let cursor = db
         .get_setting(CURSOR)?
         .and_then(|value| serde_json::from_str::<Cursor>(&value).ok());
@@ -436,7 +449,12 @@ async fn merge(db: &Db, url: &str, username: &str, password: &str) -> Result<Syn
         let condition = match (missing, remote_etag.as_deref()) {
             (true, _) => WriteCondition::Create,
             (false, Some(tag)) if strong_etag(tag) => WriteCondition::Replace(tag),
-            (false, None) if !retried => WriteCondition::Existing,
+            (false, None) if !retried && mode == Mode::Manual => WriteCondition::Existing,
+            (false, None) if !retried => {
+                return Err(Failure::Conflict(
+                    "服务器未提供强 ETag，已停止自动上传。本机修改已保留。".into(),
+                ))
+            }
             (false, Some(_)) => {
                 return Err(Failure::Conflict(
                     "WebDAV 返回的版本号无法保护写入，已停止上传。请检查服务器是否支持强 ETag"

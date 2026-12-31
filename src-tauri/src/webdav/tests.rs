@@ -74,6 +74,15 @@ impl Dav {
     async fn interleave(
         &mut self,
         db: &Db,
+        before: impl FnMut(&mut Self, &Request),
+    ) -> Result<SyncResult, String> {
+        self.run(db, Mode::Manual, before).await
+    }
+
+    async fn run(
+        &mut self,
+        db: &Db,
+        mode: Mode,
         mut before: impl FnMut(&mut Self, &Request),
     ) -> Result<SyncResult, String> {
         self.requests.clear();
@@ -139,7 +148,7 @@ impl Dav {
             }
         };
         tokio::select! {
-            result = sync(db, &url, "", "") => result.map_err(Failure::message),
+            result = sync(db, &url, "", "", mode) => result.map_err(Failure::message),
             _ = server => unreachable!(),
             _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("WebDAV test timed out"),
         }
@@ -527,6 +536,35 @@ async fn two_offline_boards_keep_their_numbers_notes_and_deletion_history() {
         assert_eq!(task(db, "root").note_count, 2);
     }
     assert_eq!(dav.version, version);
+}
+
+#[tokio::test]
+async fn automatic_sync_never_replaces_an_unversioned_file() {
+    let mut dav = Dav::new().await;
+    let a = Db::open_in_memory().unwrap();
+    let b = Db::open_in_memory().unwrap();
+    save_target(&a, &dav.url(), "").unwrap();
+    dav.tags = false;
+    add(&b, "peer", None);
+    dav.run(&b, Mode::Automatic, |_, _| {}).await.unwrap();
+    assert_eq!(dav.requests, [Get(None), Create]);
+    dav.run(&a, Mode::Automatic, |_, _| {}).await.unwrap();
+    assert_eq!(dav.requests, [Get(None)]);
+    add(&a, "local", None);
+    let err = dav.run(&a, Mode::Automatic, |_, _| {}).await.unwrap_err();
+    assert!(err.contains("ETag"));
+    assert_eq!(dav.requests, [Get(None)]);
+    assert_eq!(dav.titles(), ["peer"]);
+    assert_eq!(a.get_tasks().unwrap().len(), 2);
+    assert_eq!(
+        crate::read_settings(&a).unwrap().webdav_status,
+        Some(Status::Conflict)
+    );
+
+    dav.tags = true;
+    dav.run(&a, Mode::Automatic, |_, _| {}).await.unwrap();
+    assert_eq!(dav.requests, [Get(None), Replace("\"v1\"".into())]);
+    assert_eq!(dav.titles(), ["local", "peer"]);
 }
 
 #[tokio::test]

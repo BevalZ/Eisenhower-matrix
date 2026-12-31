@@ -1120,7 +1120,7 @@ async fn sync_to_webdav(state: tauri::State<'_, AppState>) -> Result<SyncResult,
         .map_err(webdav::Failure::Failed)
         .inspect_err(|error| error.record(&state.db))
         .map_err(webdav::Failure::message)?;
-    webdav::sync(&state.db, &url, &username, &password)
+    webdav::sync(&state.db, &url, &username, &password, webdav::Mode::Manual)
         .await
         .map_err(webdav::Failure::message)
 }
