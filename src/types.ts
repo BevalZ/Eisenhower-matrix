@@ -93,6 +93,7 @@ export interface Settings {
   theme: string;
   webdav_configured: boolean;
   webdav_status?: "synced" | "pending" | "conflict" | "failed" | null;
+  webdav_auto_sync?: WebdavSchedule;
   webdav_last_success_at?: number | null;
   ai_provider?: AiProvider;
   ai_base_url?: string;
@@ -134,6 +135,13 @@ export interface AiConfig {
   clear_api_key?: boolean;
 }
 
+
+export interface WebdavSchedule {
+  enabled: boolean;
+  interval_minutes: number;
+  on_startup: boolean;
+  on_change: boolean;
+}
 
 export interface WebdavConfig {
   url: string;

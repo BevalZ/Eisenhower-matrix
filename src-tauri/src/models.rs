@@ -150,6 +150,7 @@ pub struct Settings {
     pub theme: String,
     pub webdav_configured: bool,
     pub webdav_status: Option<crate::webdav::Status>,
+    pub webdav_auto_sync: crate::webdav::schedule::Schedule,
     pub webdav_last_success_at: Option<i64>,
     /// "openai" (OpenAI-compatible / Ollama / local port), "anthropic", or "jevai" (SystemOne).
     pub ai_provider: String,

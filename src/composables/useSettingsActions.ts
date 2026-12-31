@@ -7,6 +7,7 @@ import type {
   TailscaleStatus,
   WebdavConfig,
   WebdavInfo,
+  WebdavSchedule,
 } from "../types";
 import { useTasks } from "./useTasks";
 
@@ -57,6 +58,11 @@ export function useSettingsActions() {
 
   async function getWebdavConfig(): Promise<WebdavInfo> {
     return await invoke<WebdavInfo>("get_webdav_config");
+  }
+
+  async function setWebdavAutoSync(schedule: WebdavSchedule) {
+    await invoke("set_webdav_auto_sync", { schedule });
+    await loadSettings();
   }
 
   async function syncToWebdav(): Promise<SyncResult> {
@@ -118,6 +124,7 @@ export function useSettingsActions() {
     setTheme,
     exportToFile,
     saveWebdav,
+    setWebdavAutoSync,
     getWebdavConfig,
     syncToWebdav,
     restoreFromWebdav,

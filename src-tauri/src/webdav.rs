@@ -3,6 +3,8 @@ use crate::models::{SyncEnvelope, SyncResult, SyncTask, WorkspaceData, SYNC_SCHE
 use crate::secrets;
 use std::collections::{HashMap, HashSet};
 
+pub mod schedule;
+
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 // Recheck the full file once after upgrading. Earlier cursors could include
 // edits made during GET that were never part of an upload.
@@ -81,7 +83,12 @@ pub fn save_target(db: &Db, url: &str, username: &str) -> Result<(), String> {
     ];
     let previous_user = db.get_setting("webdav_username")?.unwrap_or_default();
     if db.get_setting("webdav_url")?.as_deref() != Some(url) || previous_user != username {
-        updates.extend([(LAST_SUCCESS_AT, ""), (LAST_VERSION, ""), (LAST_ERROR, "")]);
+        updates.extend([
+            (LAST_SUCCESS_AT, ""),
+            (LAST_VERSION, ""),
+            (LAST_ERROR, ""),
+            (schedule::KEY, ""),
+        ]);
     }
     db.set_settings_batch(&updates)
 }

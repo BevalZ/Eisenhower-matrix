@@ -153,6 +153,7 @@ fn read_settings(db: &Db) -> Result<Settings, String> {
         theme,
         webdav_configured,
         webdav_status: webdav::status(db, &map)?,
+        webdav_auto_sync: webdav::schedule::Schedule::parse(map.get(webdav::schedule::KEY)),
         webdav_last_success_at: map
             .get(webdav::LAST_SUCCESS_AT)
             .and_then(|value| value.parse().ok())
@@ -559,6 +560,15 @@ async fn save_webdav(
         secrets::set(db, secrets::WEBDAV_PASSWORD, &password)
     })
     .await
+}
+
+#[tauri::command]
+async fn set_webdav_auto_sync(
+    schedule: webdav::schedule::Schedule,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let _guard = state.webdav_lock.lock().await;
+    run_db(state.clone(), move |db| schedule.save(db)).await
 }
 
 #[tauri::command]
@@ -1386,6 +1396,7 @@ pub fn run() {
             set_desktop_notifications,
             set_theme,
             save_webdav,
+            set_webdav_auto_sync,
             get_webdav_config,
             classify_task,
             record_feedback,

@@ -22,6 +22,7 @@ import type {
   UpdateInfo,
   UpdateStatus,
   WebdavConfig,
+  WebdavSchedule,
 } from "../types";
 
 const emit = defineEmits<{ close: [] }>();
@@ -31,7 +32,7 @@ const { settings, loadSettings } = useTasks();
 const { importData } = useTaskMutations();
 const {
   saveAiConfig, setTheme, exportToFile,
-  saveWebdav, getWebdavConfig, syncToWebdav, restoreFromWebdav,
+  saveWebdav, setWebdavAutoSync, getWebdavConfig, syncToWebdav, restoreFromWebdav,
   getTailscaleStatus, getPeerSyncStatus, savePeerSyncConfig,
   setPeerSyncListening, syncWithPeer, syncAllPeers, revealSyncSecret, setSyncAiKey,
   setDailyTriagePrompt, setDesktopNotifications, getAutoBackupInfo, openBackupDir,
@@ -269,6 +270,28 @@ const webdavSaved = ref(false);
 const syncMsg = ref("");
 const dataMsg = ref("");
 const webdavState = computed(() => webdavStatus(settings.value.webdav_status));
+const schedule = reactive<WebdavSchedule>({
+  enabled: false, interval_minutes: 60, on_startup: true, on_change: true,
+});
+const scheduleMsg = ref("");
+const savingSchedule = ref(false);
+const validInterval = computed(() => Number.isInteger(schedule.interval_minutes)
+  && schedule.interval_minutes >= 1 && schedule.interval_minutes <= 1440);
+
+async function saveSchedule() {
+  if (savingSchedule.value || (schedule.enabled && !validInterval.value)) return;
+  if (!validInterval.value) schedule.interval_minutes = settings.value.webdav_auto_sync?.interval_minutes ?? 60;
+  savingSchedule.value = true;
+  try {
+    await setWebdavAutoSync({ ...schedule });
+    flash(scheduleMsg, "自动同步设置已保存");
+  } catch (err) {
+    scheduleMsg.value = "保存失败 " + errorText(err);
+  } finally {
+    savingSchedule.value = false;
+  }
+}
+
 const webdavAction = ref<"sync" | "restore" | null>(null);
 const syncing = computed(() => webdavAction.value !== null);
 const tailscale = ref<TailscaleStatus | null>(null);
@@ -378,6 +401,7 @@ function useOllama() {
 
 onMounted(async () => {
   await loadSettings();
+  Object.assign(schedule, settings.value.webdav_auto_sync);
   theme.value = settings.value.theme || "light";
   syncAiFormFromSettings();
 
@@ -446,6 +470,7 @@ async function saveWd() {
   if (!webdav.url.trim()) return;
   try {
     await saveWebdav({ ...webdav });
+    Object.assign(schedule, settings.value.webdav_auto_sync);
   } catch (err) {
     syncMsg.value = `保存失败: ${errorText(err)}`;
     return;
@@ -868,6 +893,26 @@ async function doRestore() {
               关闭后仍会同步模型和接口地址，已上传的密钥不会自动删除。
             </p>
             <p v-if="syncMsg" class="sync-msg" role="status">{{ syncMsg }}</p>
+          </div>
+          <div v-if="settings.webdav_configured" class="section">
+            <label class="save-opt">
+              <input v-model="schedule.enabled" type="checkbox" />
+              在本机自动同步 WebDAV
+            </label>
+            <p class="hint">应用运行时使用已保存的服务器配置。更换地址或账号后需重新开启。</p>
+            <template v-if="schedule.enabled">
+              <label for="webdav-interval" class="section-label">同步间隔（分钟）</label>
+              <input id="webdav-interval" v-model.number="schedule.interval_minutes"
+                     type="number" min="1" max="1440" step="1" :aria-invalid="!validInterval" />
+              <p v-if="!validInterval" class="hint warn-text">请输入 1 至 1440 的整数。</p>
+              <label class="save-opt"><input v-model="schedule.on_startup" type="checkbox" />启动时同步</label>
+              <label class="save-opt"><input v-model="schedule.on_change" type="checkbox" />本机修改停顿后同步</label>
+              <p v-if="settings.sync_ai_key !== false" class="hint warn-text">当前已开启同步 AI 密钥。自动同步也会按此设置发送。</p>
+            </template>
+            <button class="btn btn-primary btn-sm" :disabled="savingSchedule || syncing || (schedule.enabled && !validInterval)" @click="saveSchedule">
+              保存自动同步设置
+            </button>
+            <p v-if="scheduleMsg" class="hint" role="status">{{ scheduleMsg }}</p>
           </div>
         </div>
 
