@@ -3280,6 +3280,27 @@ test("a split ignores unrelated manual grandchildren but rejects a concurrent ne
   } finally { db.close(); }
 });
 
+test("the writer rejects a stale split into a copied parent that already has that child", () => {
+  const db = new AgentTaskDb(":memory:");
+  try {
+    db.executeBatchOps(workspaceFixture.setup);
+    db.executeBatchOps(workspaceFixture.finish);
+    const target = { target_id: 5, target_updated_at: db.getTask(5).updated_at };
+    db.executeBatchOps([{ action: "create", ...target, parent_id: 5, title: "本轮验收",
+      origin_id: 2, origin_updated_at: db.getTask(2).updated_at }]);
+    const steps = [{ action: "create", ...target, title: "核对签名", parent_id: 6,
+      origin_id: 3, origin_updated_at: db.getTask(3).updated_at }];
+    db.executeBatchOps(steps, true);
+    db.executeBatchOps([{ action: "create", parent_id: 6, title: "核对签名" }]);
+    assert.throws(() => db.executeBatchOps(steps, true), /同名步骤/);
+    assert.throws(() => db.executeBatchOps(steps), /同名步骤/);
+    assert.deepEqual(db.getTask(6).plan.child_ids, [7]);
+    db.executeBatchOps([{ action: "set_status", id: 7, status: "canceled" }]);
+    db.executeBatchOps(steps);
+    assert.equal(db.getTask(8).plan.parent_id, 6);
+  } finally { db.close(); }
+});
+
 test("guarded review checks only reusable source notes and commits the final selection once", async () => {
   const { dir, dbPath } = tempDbPath();
   const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });

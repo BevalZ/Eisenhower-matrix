@@ -5318,6 +5318,29 @@ mod tests {
     }
 
     #[test]
+    fn split_rechecks_siblings_of_a_previous_copy() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch_ops(&workspace_ops("setup")).unwrap();
+        db.execute_batch_ops(&workspace_ops("finish")).unwrap();
+        let target = find(&db, 5).updated_at;
+        execute_workspace(&db, json!([{
+            "action":"create","title":"本轮验收","parent_id":5,
+            "target_id":5,"target_updated_at":target,
+            "origin_id":2,"origin_updated_at":find(&db,2).updated_at
+        }])).unwrap();
+        let step = json!([{
+            "action":"create","title":"核对签名","parent_id":6,
+            "target_id":5,"target_updated_at":target,
+            "origin_id":3,"origin_updated_at":find(&db,3).updated_at
+        }]);
+        execute_workspace(&db, json!([{"action":"create","parent_id":6,"title":"核对签名"}])).unwrap();
+        assert!(execute_workspace(&db, step.clone()).unwrap_err().contains("同名步骤"));
+        execute_workspace(&db, json!([{"action":"set_status","id":7,"status":"canceled"}])).unwrap();
+        assert_eq!(execute_workspace(&db, step).unwrap().created_ids, [8]);
+    }
+
+    #[test]
     fn history_resolves_forward_dependencies_in_the_same_transaction() {
         use serde_json::json;
         let db = Db::open_in_memory().unwrap();
