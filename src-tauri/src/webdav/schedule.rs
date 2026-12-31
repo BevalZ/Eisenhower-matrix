@@ -27,9 +27,16 @@ impl Default for Schedule {
 }
 
 impl Schedule {
-    fn deadline(self, now: Instant) -> Option<Instant> {
-        self.enabled
-            .then(|| now + Duration::from_secs(u64::from(self.interval_minutes) * 60))
+    fn deadline(self, now: Instant, startup: bool) -> Option<Instant> {
+        if !self.enabled {
+            return None;
+        }
+        let delay = if startup && self.on_startup {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(u64::from(self.interval_minutes) * 60)
+        };
+        Some(now + delay)
     }
 
     pub fn load(db: &Db) -> Result<Self, String> {
@@ -72,6 +79,7 @@ async fn wait_until(wake: &Notify, deadline: Option<Instant>) -> bool {
 
 pub async fn run(app: tauri::AppHandle) {
     let state = app.state::<crate::AppState>();
+    let mut startup = true;
     loop {
         let Ok(schedule) = Schedule::load(&state.db) else {
             wait_until(
@@ -81,7 +89,9 @@ pub async fn run(app: tauri::AppHandle) {
             .await;
             continue;
         };
-        if wait_until(&state.webdav_wake, schedule.deadline(Instant::now())).await {
+        // Consume startup even when disabled or when a setting change cancels the delay.
+        let deadline = schedule.deadline(Instant::now(), std::mem::take(&mut startup));
+        if wait_until(&state.webdav_wake, deadline).await {
             // Start the next interval after completion, without queueing missed ticks.
             let _ = super::run(&app, super::Mode::Automatic).await;
         }
@@ -93,17 +103,36 @@ mod tests {
     use super::*;
     use crate::webdav::save_target;
 
+    #[test]
+    fn startup_runs_once_only_when_opted_in() {
+        let now = Instant::now();
+        let mut schedule = Schedule::default();
+        assert_eq!(schedule.deadline(now, true), None);
+        schedule.enabled = true;
+        let interval = Some(now + Duration::from_secs(3600));
+        assert_eq!(
+            schedule.deadline(now, true),
+            Some(now + Duration::from_secs(3))
+        );
+        assert_eq!(schedule.deadline(now, false), interval);
+        schedule.on_startup = false;
+        assert_eq!(schedule.deadline(now, true), interval);
+    }
+
     #[tokio::test]
     async fn disabled_schedules_sleep_and_setting_changes_win_over_expired_timers() {
         let wake = Notify::new();
         let now = Instant::now();
         let mut schedule = Schedule::default();
-        assert_eq!(schedule.deadline(now), None);
+        assert_eq!(schedule.deadline(now, false), None);
         wake.notify_one();
         assert!(!wait_until(&wake, None).await);
         schedule.enabled = true;
         schedule.interval_minutes = 7;
-        assert_eq!(schedule.deadline(now), Some(now + Duration::from_secs(420)));
+        assert_eq!(
+            schedule.deadline(now, false),
+            Some(now + Duration::from_secs(420))
+        );
         wake.notify_one();
         assert!(!wait_until(&wake, Some(now)).await);
         assert!(wait_until(&wake, Some(now)).await);
