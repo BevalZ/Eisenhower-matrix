@@ -1,6 +1,6 @@
 # Eisenhower Matrix · Agent 开发交接
 
-**[桌面版 v3.13.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.0) 已发布，标签指向 `03de0bb`。** 本版实现了 [Agent 改进方案](docs/agent-roadmap.md#实施与验收结果)，修复了内置 Agent 重复提示升级到同一版本的问题。六个桌面包的校验和 Linux 原生小窗测试见 [HANDOFF.md](HANDOFF.md) 第 20 轮。[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 保留 v3.10.0 的历史快照。
+**[桌面版 v3.13.1](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.1) 修复了小窗把恢复提案误作新增的问题。** 标签指向 `d5a36e9`。先查回收站，再按[恢复提案示例](docs/agent-integration.md#从回收站恢复任务)传入原任务的整数 `task_id`。预演若显示「新增」，请取消并升级、重启桌面应用和相关 Agent 服务。发布验证见 [HANDOFF.md](HANDOFF.md) 第 21 轮。
 
 v3.13.0 新增[层级编号](docs/agent-integration.md#层级编号)。界面和 Agent 展示字符串 `display_id`，查询 `14.10` 时保留末尾的零。批量操作与小窗选择继续传本地整数 `id`。旧版 Bridge 缺少 `display_id` 时回退到 `id`。
 
@@ -37,14 +37,14 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 
 1. 在真实桌面与 Android 窗口检查长标题、中文输入法、软键盘和触屏拖动。重点检查历史步骤跨页选择、冲突后的重查，以及多选移组。
 2. 用两台支持层级编号的设备和独立 WebDAV 测试文件复核[自动化场景](src-tauri/src/webdav/tests.rs)。先关闭测试设备的 AI 密钥发送开关，再使用虚构任务。离线添加同号子项和不同备注，轮流同步后检查双方旧号不变、冲突项续号、备注齐全。按 UID 核实同一任务，再查本机编号。若提示有待上传修改，请再次同步，避免使用覆盖恢复。
-3. 用新版桌面和独立服务交替打开同一份测试库，检查两端续读游标和同组交接。切到「仅提案」并限制任务组，核实旧审核失效、组外阻塞解除后可推进状态刷新。整库恢复后重新建基线，核实旧交接已清除。
+3. Linux 已验证同库升级后续读游标和同组交接。下一步在原生审核期间切到「仅提案」并限制任务组，核实旧审核失效、组外阻塞解除后可推进状态刷新。整库恢复后重新建基线，核实旧交接已清除。
 
 ### 本轮验证记录
 
-- 发布提交 `03de0bb` 的 [CI 52880412478](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52880412478) 通过前端 120 项、Agent 89 项、凭据扫描器 9 项和 Rust 126 项，另有 1 项手动基准忽略。[Release 52880671659](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52880671659) 的六个包均含清单中的 40 份 Agent 文件。
-- 在隔离虚拟显示器下，Linux deb 主程序和 AppImage 的审核小窗均通过 41 项跨页预演、确认和取消测试。桌面和独立服务能从同一测试库互读 `submitted` 和 `cancelled` 回执。两版更新器回放和测试范围见 [HANDOFF.md](HANDOFF.md) 第 20 轮。
-- 在 320 像素宽的 Chromium 独立小窗中，删除和恢复历史来源各需查看三页，两次都核对了 81 份副本。见[渲染回归](src/reviewDisplay.test.ts)和[性能对照](docs/performance.md#审核与历史拆分复测)。
-- v3.13.0 的 Linux 原生小窗也显示了删除时全部 81 份副本的来源变化。该版 MCP 提案未开放 `restore`，手写带标题的恢复提案在桌面端会显示为「新增」，请取消。已获直接写入授权时可用 CLI `preview` 和 `batch` 恢复，见 [HANDOFF.md](HANDOFF.md) 第 7 节。
+- 发布提交 `d5a36e9` 的 [CI 52886208454](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886208454) 通过前端 121 项、Agent 91 项、凭据扫描器 9 项和 Rust 126 项，另有 1 项手动基准跳过。[Release 52886486855](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886486855) 补发 Apple Silicon 包后，六个包均通过摘要和架构校验，均含新增的 [proposal-actions.json](agent/proposal-actions.json) 等 41 份内置文件。
+- Linux deb 主程序和 AppImage 均用随包 MCP 提交带标题的恢复提案。原生小窗显示原任务 `#42.1` 和原标题，三页列出 83 项影响，81 份副本均恢复来源。确认后 `applied_task_ids` 仅含原任务的整数 ID，未新增任务。无标题提案取消后仍在回收站。桌面和独立服务可互读提交、取消回执。
+- 用 v3.13.0 的 deb 主程序建立测试库，删除子任务 `#1.10` 并保存组内交接。分别用 v3.13.1 两种 Linux 包打开旧库，核对旧回执、同组交接和恢复后的任务关系。沿旧游标查询时，桌面和独立服务的增量一致。
+- 仅允许提案且限定任务组时，两个 Linux 包和 320 像素宽的 Chromium 独立小窗都通过恢复和取消测试。新版 CLI 连接 v3.13.0 桌面时拒绝恢复提案，保留正在审核的会话。见[渲染回归](src/reviewDisplay.test.ts)和[性能对照](docs/performance.md#审核与历史拆分复测)。
 - `741438d` 的 [CI 52800023003](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52800023003) 通过前端 117 项、Agent 67 项、凭据扫描器 9 项和 Rust 119 项，另有 1 项手动基准按设计忽略。主窗 JS/CSS 为 136,245 / 18,484 B，悬浮球为 105,960 / 7,981 B。详见 [HANDOFF.md](HANDOFF.md) 第 18 轮。
 - 本地可运行 `node scripts/benchmark-agent.mjs`。该脚本仅使用内存库和虚构任务。[万条任务复测](docs/performance.md#agent-万条任务复测)包含概览、查单项、筛选、预演、历史检索与空增量。另用 Chromium 验证了独立服务内置审核页的查重和 86 项影响跨 3 页确认。
 - WebDAV 修复 `45ea686`、`d47d1b7` 已通过 [CI 52769714550](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52769714550)。14 项新增 Rust 测试覆盖并发冲突、同步期间本机写入、缓存恢复及双库合并。前端已验证上传失败时刷新已合并的任务并保留错误。真实网盘和两台设备仍待验证，见 [HANDOFF.md](HANDOFF.md) 第 17 轮。
@@ -63,7 +63,7 @@ Agent → MCP / CLI → bridge-client.mjs
 审核小窗 → AgentPopup.vue → agentBridge.ts → Tauri IPC 或本机 HTTP
 ```
 
-- 默认共用 `tasks.db`。通过 [bridge-client.mjs](agent/bridge-client.mjs) 发现桌面服务，必要时启用独立服务。先核对 `/v1/health` 的能力标记，特别是 `agent_reads`、`preview_pages`、`durable_reviews`、`history_reads`、`change_feed`、`handoffs`、`duplicate_titles` 和 `access_policy`。旧服务缺能力时不要删除重要参数重试。
+- 默认共用 `tasks.db`。通过 [bridge-client.mjs](agent/bridge-client.mjs) 发现桌面服务，必要时启用独立服务。先核对 `/v1/health` 的能力标记，特别是 `agent_reads`、`preview_pages`、`durable_reviews`、`history_reads`、`change_feed`、`handoffs`、`duplicate_titles` 和 `access_policy`。恢复提案还需 `restore_proposals=true`。若收到 `UNSUPPORTED`，保留原会话，不要删参数重试或自动改走直接写入。
 - Rust 与 Node 共用 [task-edges.sql](agent/task-edges.sql)。新增独立运行时文件时检查 [binding.rs](src-tauri/src/binding.rs) 的嵌入清单，确保安装版也有该文件。
 - 工作区 MCP 提供 **35 个工具、8 个资源、6 个提示词**。v3.12.0 有 29 个工具。工具与示例见 [接入指南](docs/agent-integration.md)。`initialize` 返回的版本来自运行时，Bridge 能力以实际连接结果为准。
 
@@ -77,6 +77,7 @@ Agent → MCP / CLI → bridge-client.mjs
 | WebDAV | [同步逻辑](src-tauri/src/webdav.rs)、[数据库快照](src-tauri/src/db.rs) 和 [回环测试](src-tauri/src/webdav/tests.rs)。新增可同步实体时，检查合并、快照、版本比对和缓存失效。 |
 | 关系与预演 | `src-tauri/src/planning.rs`、`agent/planning.mjs`、`agent/task-edges.sql`、`src/components/TaskLinksEditor.vue`。回归 [共享夹具](agent/fixtures/linked-tasks.json) 的等待顺序、循环和回滚。 |
 | Agent 读写和审核 | `src-tauri/src/agent.rs`、`agent/standalone-server.mjs`、`bridge-client.mjs`、`mcp-server.mjs`、`cli.mjs`、`src/agentBridge.ts`、`AgentPopup.vue`。协议变动同步更新测试、接入指南和两份 Skill。 |
+| 提案动作 | [动作表](agent/proposal-actions.json)、[Node 校验](agent/planning.mjs)、[Rust 校验](src-tauri/src/agent.rs)、[桌面小窗](src/components/AgentPopup.vue)。新增动作时同时检查 MCP 枚举、旧服务能力、预演与提交。删除回执用 `deleted_ids`，恢复回执用 `applied_task_ids`。 |
 | Tauri IPC | `src-tauri/src/lib.rs` 注册 `tauri::generate_handler!`，前端经 `useTasks.ts`、`useTaskMutations.ts` 或 `useSettingsActions.ts` 调用。 |
 | AI 与凭据 | `src-tauri/src/{openai,jevai,secrets,models}.rs`、`agent/ai.mjs`。检查多协议配置、密钥同步开关和脱敏。 |
 
@@ -92,7 +93,7 @@ Agent → MCP / CLI → bridge-client.mjs
 
 ## 4. 兼容性与工程约束
 
-1. 新增非首屏功能优先懒加载。[v3.13.0 CI](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52880412478) 实测主窗 JS/CSS 为 137,947 / 18,484 B，悬浮球为 105,960 / 7,981 B。预算见 [check-bundle.mjs](scripts/check-bundle.mjs)。
+1. 新增非首屏功能优先懒加载。[v3.13.1 CI](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52886208454) 实测主窗 JS/CSS 为 137,971 / 18,484 B，悬浮球为 105,960 / 7,981 B。预算见 [check-bundle.mjs](scripts/check-bundle.mjs)。
 2. 两端对齐字段、默认值、错误与事务语义。任务默认查未完成。任务关系对外用本地 ID，存储和同步用稳定 UID。迁移要可重复，旧客户端省略新字段时保留现有数据。
 3. 普通弹窗结果不含连接凭据。`serve` 的启动输出和发现文件含凭据，勿提交或转发。`sync_ai_key` 默认开启时当前 AI 密钥可随同步写入 WebDAV 明文文件。
 4. 两份 Skill 路径为 `agent/skill/SKILL.md` 和 `.claude/skills/eisenhower-matrix/SKILL.md`，保持内容一致。新增提示词需更新 `agent/agent.test.mjs` 中 `prompts.length` 的断言。
@@ -108,4 +109,4 @@ Agent → MCP / CLI → bridge-client.mjs
 
 推送 `main` 只触发 CI。确认发布提交和 CI 后推送对应的 `vX.Y.Z` 附注标签。脚本的 `--tag` 只处理本地标签，不会推送。`release.yml` 构建桌面端，Android 仅手动触发。
 
-若某平台确已失败或取消，查日志后按需用 `gh workflow run release.yml -f tag=vX.Y.Z -f target=macos-arm64` 单独补跑，替换为实际标签和平台。正常排队无需重复触发。最终逐项核对构建结论、发布页文件与 `SHA256SUMS.txt`，本轮记录见 [HANDOFF.md](HANDOFF.md) 第 0 节。
+若某平台确已失败或取消，先查该任务的注释和失败步骤。记录发布页现有文件的 ID、大小和摘要。修复原因后可用 `gh run rerun RUN_ID --job JOB_ID` 重跑该平台，依赖它的清单任务会随之重跑。正常排队时无需重复触发。也可用 `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z -f target=macos-arm64` 指定实际标签和平台。补跑后核对原有包未变、缺失包已上传、`SHA256SUMS.txt` 包含所有包且逐项校验通过。见 [HANDOFF.md](HANDOFF.md#4-远程观察构建)。
