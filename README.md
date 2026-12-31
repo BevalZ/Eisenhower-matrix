@@ -57,7 +57,7 @@
 
 ## 功能特性
 
-**[桌面版 v3.13.1](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.1)** 修复了审核小窗把恢复提案显示为「新增」的问题。现在可以[从回收站恢复原任务](docs/agent-integration.md#从回收站恢复任务)，逐页核对受影响的任务和历史副本后再确认。
+**[桌面版 v3.14.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.14.0)** 让 CLI 的[独立小窗](docs/agent-integration.md#独立小窗)沿用桌面 Agent 的象限颜色、任务卡片和预演规则。终端运行 `node agent/cli.mjs triage --brief --pretty` 可直接查看今天能推进的任务。脚本继续使用默认 JSON。
 
 | 功能 | 说明 |
 |------|------|
@@ -74,6 +74,8 @@
 | ⚡ **轻量** | Tauri 构建，安装包 < 10 MB，启动秒开 |
 
 ## 与 Agent 协作
+
+[查看终端和小窗示例](docs/agent-integration.md#终端阅读视图) · [给 Agent 提需求的术语速查表](docs/requesting-changes.md)
 
 **以下功能从桌面版 v3.13.0 起提供。** 升级时请一并更新并重启桌面应用、独立服务和外部 Agent。详见[接入指南](docs/agent-integration.md)。
 

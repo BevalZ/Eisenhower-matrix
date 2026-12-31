@@ -6,7 +6,7 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 2. **根据 Agent 对话上下文进行双向数据交互**（Agent 读写任务/统计/上下文快照，或将从对话整理出的提案推送到小窗口让用户勾选微调，结果实时回传给 Agent）
 3. **双引擎无缝运行**：
    - **桌面端运行中**：自动通过本地回环 Bridge（`127.0.0.1` + 随机 Bearer Token，发现文件 `agent-bridge.json`）直连 Tauri 原生 `agent-popup` 窗口，实时联动主窗口。
-   - **桌面端未启动 / 纯终端环境**：自动回退到内置零依赖 Standalone 服务（Node 22 内置 `node:sqlite` 直接读写同一份 `tasks.db`），并通过浏览器 `--app` 模式弹出同样界面的独立无地址栏小窗口。
+   - **桌面端未启动 / 纯终端环境**：自动回退到内置零依赖 Standalone 服务（Node 22 内置 `node:sqlite` 直接读写同一份 `tasks.db`），优先通过浏览器的应用窗口打开。有前端构建文件时使用 Vue 小窗，缺少文件时使用[内置独立小窗](#独立小窗)。
 
 ---
 
@@ -25,7 +25,7 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 }
 ```
 
-**版本范围**　本文以[桌面版 v3.13.1](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.1) 为准。v3.13.1 支持[从回收站恢复任务的提案](#从回收站恢复任务)。v3.13.0 新增接入权限、精简简报、一致分页、增量读取、工作交接、持久回执、跨页预演、阻塞链解释和查重。升级时，请同时更新 Bridge、MCP、CLI 和 Skill。当前服务的能力以 `/v1/health` 为准。
+**版本范围**　本文以[桌面版 v3.14.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.14.0) 为准。v3.14.0 增加[终端阅读视图](#终端阅读视图)，独立小窗与桌面小窗共用样式和预演规则。v3.13.1 支持[从回收站恢复任务的提案](#从回收站恢复任务)。v3.13.0 新增接入权限、精简简报、一致分页、增量读取、工作交接、持久回执、跨页预演、阻塞链解释和查重。升级时，请同时更新 Bridge、MCP、CLI 和 Skill。当前服务的能力以 `/v1/health` 为准。
 
 ### 本机接入权限
 
@@ -327,7 +327,46 @@ node agent/cli.mjs update 17 --parent none --depends-on none --related none
 
 ## 2. CLI 方式（适用于任意支持 Shell 的 Agent 或终端）
 
-所有子命令输出均为标准 JSON，便于脚本与 Agent 解析：
+### 终端阅读视图
+
+在终端里直接看结果，可给 `list`、`context`、`triage`、`preview`、`access`、`popup` 和 `session` 加 `--pretty`。脚本和 Agent 继续使用默认 JSON。终端支持颜色时，四种象限各有标记。设置 `NO_COLOR=1` 或把输出重定向到文件时，保留象限编号和文字。
+
+下面的示例使用独立内存库，退出后释放。预演不会写入任务。
+
+```bash
+node agent/cli.mjs preview --db :memory: --pretty --ops '[{"action":"create","title":"核对名单","ref":"list","quadrant":1},{"action":"create","title":"发送访谈邀请","depends_on_ids":["@list"]}]'
+```
+
+```text
+Agent · 预演  ·  影响 2 个任务  ·  本页 2 项
+  新增  核对名单
+      待处理 · Q1 · 可推进
+  新增  发送访谈邀请
+      待处理 · Q2 · 等待 #1 核对名单
+仅预演，未写入。提交所需的完整条件请使用默认 JSON 输出。
+```
+
+在自己的看板上可以直接运行 `node agent/cli.mjs triage --brief --pretty` 或 `node agent/cli.mjs list --compact --pretty`。简报中的“其中可推进”只统计需关注的任务。下一页沿用原筛选条件，加上输出中的 `--offset` 或 `--cursor` 参数。
+
+**要提交批量变更时，请用默认 JSON 重新预演并核对结果。** 阅读视图省略机器提交所需的 `preconditions`。跨页规则见[确认、冲突与迟到的回复](#确认冲突与迟到的回复)。
+
+### 独立小窗
+
+桌面不在线且没有可用的前端构建文件时，`popup` 用浏览器打开内置页面。下图使用示例任务，分别展示提案审核和任务选择。
+
+<p>
+  <img src="screenshots/agent-review.png" width="414" alt="浅色审核窗显示三条提案、象限标签、前置关系和预演按钮">
+  <img src="screenshots/agent-pick-dark.png" width="320" alt="320 像素宽的深色小窗里已选两项，第二项正在等待第一项">
+</p>
+
+- **勾选任务**会把选择和附言发给 Agent，任务完成状态保持不变。可用 Ctrl+Enter 或 Command+Enter 触发当前主按钮。
+- **审核提案**时，先检查勾选项和同组相似待办。缺少批内前置时，重新勾选它或取消引用它的提案。
+- **预演变更**后，逐页核对影响。改选或改用已有任务会清除旧预演。看到**确认应用并回复**后再决定是否写入。
+- 内置页面跟随系统浅色或深色偏好。需要编辑单条提案的标题、象限和优先级时，可用桌面小窗，或让 Agent 调整提案后重新送审。
+
+### 默认 JSON 和常用命令
+
+以下示例保留默认 JSON，适合脚本和 Agent。写入命令会修改当前看板。
 
 ```bash
 # 查看结构化上下文（统计 + 逾期 + 四象限待办 + 最近事件）

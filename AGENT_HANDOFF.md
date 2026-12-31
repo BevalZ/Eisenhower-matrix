@@ -6,6 +6,8 @@ v3.13.0 新增[层级编号](docs/agent-integration.md#层级编号)。界面和
 
 ## 0. 接手先做什么
 
+[终端阅读视图](docs/agent-integration.md#终端阅读视图)由 [terminal.mjs](agent/terminal.mjs) 格式化。脚本继续用默认 JSON。Vue 桌面小窗和[独立页面](agent/standalone-popup.html)共用[基础样式](agent/ui-base.css)、[小窗样式](agent/popup.css)和[审核规则](agent/popup-review.mjs)。独立服务优先使用已有的 `dist/`。测试内置页面时需使用空目录作为 `distDir`。
+
 **只在 GitHub Actions 编译。** 本地可运行 `npm run check:secrets` 和 `npm run test:agent`。`npm run test:secrets` 会用 Vite 构建临时 WebView 测试页，和前端测试、Rust 检查一起交给 [CI](.github/workflows/ci.yml)。
 
 1. 运行 `git status -sb`、`git log -1 --oneline --decorate`，确认当前分支、工作区改动和版本。`main` 可能已领先发布标签。
@@ -28,7 +30,7 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 | 历史拆分与复用 | [草案](agent/history.mjs)供看板、MCP 和 CLI 共用。[范围查询](agent/history-scope.sql)要保留通向副本的中间层。[写入查重](agent/history-duplicate.sql)同时核对目标和实际父任务。前置候选可能改过名，重新选择步骤时清除先前的替换决定。 |
 | 审核、冲突和重试 | [共享版本查询](agent/batch-versions.sql)、[Rust](src-tauri/src/batch_guard.rs) 与 [Node](agent/batch-guard.mjs) 必须对齐。组建、任务和关系一起提交。按 [共享夹具](agent/fixtures/workspace.json) 验证跨端重试和来源变化回滚。 |
 | 简报和翻页 | [简报 SQL](agent/brief.sql)、[Node](agent/reads.mjs)、[Rust](src-tauri/src/agent/reads.rs) 共用[四任务样例](agent/fixtures/briefing.json)。区分 `attention_count` 与其中的 `ready_count`。沿 `next_cursor` 续页，`STALE_CURSOR` 时丢弃旧页重查。 |
-| 审核回复和分页 | [Node 回执](agent/reviews.mjs)、[Rust 回执](src-tauri/src/agent/reviews.rs)、[预演合并](src/previewPages.ts)。小窗按最终勾选内容预演，核对完所有影响才能提交。用 `session <id>` 查结果，`recovered=true` 时按 `applied_task_ids` 重读。超时、未知和过期均不自动重发。 |
+| 审核回复和分页 | [Node 回执](agent/reviews.mjs)、[Rust 回执](src-tauri/src/agent/reviews.rs)、[两种小窗共用的审核规则](agent/popup-review.mjs)。小窗按最终勾选内容预演，核对完所有影响才能提交。用 `session <id>` 查结果，`recovered=true` 时按 `applied_task_ids` 重读。超时、未知和过期均不自动重发。 |
 | 本机增量和交接 | [日志触发器](agent/workspace.sql)、[净变化查询](agent/changes.sql)、[组内交接](src/components/GroupHandoff.vue)。按 `task_uid` 合并，完成所有页后保存末页的 `change_cursor`。`reset_required` 时重建基线，跨日重读简报。 |
 | 接入权限 | [设置](src/components/AgentAccessSettings.vue)、[独立服务](agent/access.mjs)、[桌面端](src-tauri/src/agent/access.rs)、[共享夹具](agent/fixtures/access.json)。检查权限切换、组外阻塞、旧提案和移组后的回执。 |
 | 阻塞链与查重 | [匹配规则](agent/insights.mjs)供详情、小窗和 MCP 共用。普通关联不算等待项，取消的前置需要用户决定。仅更新标题时保留原任务版本，不复制其他字段。 |
@@ -102,6 +104,8 @@ Agent → MCP / CLI → bridge-client.mjs
 ## 5. 验证和发布
 
 [HANDOFF.md](HANDOFF.md) 第 6 节列出本地检查和远程验证范围。针对 Agent 改动可先跑 `npm run test:agent`，再核对相同提交的 GitHub Actions 结果。
+
+有 Playwright 和对应的 Chromium 时，用 `node --test scripts/check-agent-popup.mjs` 跑[独立小窗回归](scripts/check-agent-popup.mjs)。测试仅用内存库和虚构任务，覆盖 320 像素窗口、深浅主题、勾选顺序、键盘回复、缺失前置和跨页改选。日常 `npm run test:agent` 无需 Playwright。
 
 验证内置 Agent 时，按 [binding.rs](src-tauri/src/binding.rs) 清单在独立目录准备文件和 `.bundle-version`。确保上级目录没有 `package.json`，也没有设置 `EISENHOWER_VERSION`。核对 MCP 的 `initialize` 与 [更新器](agent/updater.mjs) 返回相同的应用版本，并确认同版不提示升级。
 
