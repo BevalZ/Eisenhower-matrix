@@ -1238,7 +1238,11 @@ h3 { font-size: 16px; font-weight: 700; }
 .dark-preview { background: #252830; }
 .key-row { display: flex; gap: 8px; }
 .hint, .sync-msg { overflow-wrap: anywhere; }
-.hint { font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+.hint {
+  font-size: 12px;
+  color: color-mix(in srgb, var(--text-muted) 35%, var(--text-secondary));
+  line-height: 1.5;
+}
 .plaintext-warn {
   font-size: 12px;
   line-height: 1.6;
