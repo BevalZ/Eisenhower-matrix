@@ -359,6 +359,10 @@ useAppEvent("settings-changed", () => {
 useAppEvent("tasks-changed", () => {
   if (activeTab.value === "sync") void loadSettings().catch(() => {});
 });
+useAppEvent("webdav-status-changed", () => {
+  // A background retry can succeed while the previous manual error is still on screen.
+  if (!syncing.value) syncMsg.value = "";
+});
 
 async function saveAi() {
   aiMsg.value = "";

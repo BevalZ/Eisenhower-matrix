@@ -123,7 +123,7 @@ fn status_error(status: reqwest::StatusCode) -> Failure {
     };
     let message = format!("WebDAV 返回错误: {}{}", status, hint);
     match status.as_u16() {
-        408 | 429 | 500..=504 => Failure::Temporary(message),
+        408 | 429 | 500 | 502..=504 => Failure::Temporary(message),
         412 => Failure::Conflict(message),
         _ => Failure::Failed(message),
     }

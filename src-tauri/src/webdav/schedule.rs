@@ -1,4 +1,4 @@
-use super::{LocalVersion, LAST_ERROR, LAST_VERSION};
+use super::{Failure, LocalVersion, LAST_ERROR, LAST_VERSION};
 use crate::db::Db;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -9,6 +9,11 @@ use tokio::time::{sleep_until, Instant};
 pub const KEY: &str = "webdav_auto_sync";
 const SAMPLE: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_secs(5);
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Schedule {
@@ -152,6 +157,30 @@ async fn wait_for_work(
     }
 }
 
+async fn retry_transient<T, F>(
+    wake: &Notify,
+    delays: &[Duration],
+    mut attempt: impl FnMut() -> F,
+) -> Result<T, Failure>
+where
+    F: std::future::Future<Output = Result<T, Failure>>,
+{
+    let mut delays = delays.iter();
+    loop {
+        let result = attempt().await;
+        if !matches!(&result, Err(Failure::Temporary(_))) {
+            return result;
+        }
+        let Some(delay) = delays.next() else {
+            return result;
+        };
+        // No lock is held during backoff. Manual sync and changed preferences supersede it.
+        if !wait_until(wake, Some(Instant::now() + *delay)).await {
+            return result;
+        }
+    }
+}
+
 pub async fn run(app: tauri::AppHandle) {
     let state = app.state::<crate::AppState>();
     let mut startup = true;
@@ -167,7 +196,11 @@ pub async fn run(app: tauri::AppHandle) {
         // Consume startup even when disabled or when a setting change cancels the delay.
         if wait_for_work(&app, &state, schedule, std::mem::take(&mut startup)).await {
             // Start the next interval after completion, without queueing missed ticks.
-            let _ = super::run(&app, super::Mode::Automatic).await;
+            // Each attempt must fetch and merge again, never replay a failed PUT body.
+            let _ = retry_transient(&state.webdav_wake, &RETRY_DELAYS, || {
+                super::run(&app, super::Mode::Automatic)
+            })
+            .await;
         }
     }
 }
@@ -176,6 +209,48 @@ pub async fn run(app: tauri::AppHandle) {
 mod tests {
     use super::*;
     use crate::webdav::save_target;
+
+    #[tokio::test]
+    async fn retry_is_bounded_and_only_for_transient_failures() {
+        let wake = Notify::new();
+        let immediate = [Duration::ZERO; RETRY_DELAYS.len()];
+        for (code, expected) in [(503, 4), (429, 4), (401, 1), (412, 1), (507, 1)] {
+            let mut calls = 0;
+            let result = retry_transient(&wake, &immediate, || {
+                calls += 1;
+                let status = reqwest::StatusCode::from_u16(code).unwrap();
+                std::future::ready(Err::<(), _>(super::super::status_error(status)))
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(calls, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_stops_after_recovery_or_a_schedule_change() {
+        let wake = Notify::new();
+        let mut calls = 0;
+        let result = retry_transient(&wake, &[Duration::ZERO; 3], || {
+            calls += 1;
+            std::future::ready(if calls < 2 {
+                Err(Failure::Temporary("offline".into()))
+            } else {
+                Ok(calls)
+            })
+        })
+        .await;
+        assert_eq!(result.unwrap(), 2);
+        wake.notify_one();
+        calls = 0;
+        let result = retry_transient(&wake, &[Duration::ZERO; 3], || {
+            calls += 1;
+            std::future::ready(Err::<(), _>(Failure::Temporary("offline".into())))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn changes_reset_the_quiet_period_and_include_edits_during_upload() {
