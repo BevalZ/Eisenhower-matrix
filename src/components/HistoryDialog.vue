@@ -265,7 +265,9 @@ async function submit() {
           <label v-if="target" class="extra">本次新增建议 · 每行一项
             <textarea v-model="extra" :placeholder="blank ? '输入要完成的步骤' : '根据原描述或复盘补充步骤'" />
           </label>
-          <p v-for="s in draft.skipped" :key="s.id">跳过同名步骤「{{ s.title }}」 · 已有 #{{ number(s.existing_id) }}</p>
+          <p v-for="s in draft.skipped" :key="s.id">
+            跳过「{{ s.title }}」 · 已有 #{{ number(s.existing_id) }} {{ byId.get(s.existing_id)?.title }}
+          </p>
           <HistoryDependencies v-if="selection.missing.length" :missing="selection.missing" :tasks="byId"
             :target-id="target?.id" :source-ids="sourceIds" v-model="replacements" v-model:release="releaseMissing" />
           <p v-if="!draft.ops.length">{{ draft.message }}</p>

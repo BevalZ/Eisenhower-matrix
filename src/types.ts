@@ -277,6 +277,7 @@ export interface BatchPreconditions {
 
 export interface PreviewState {
   display_id?: string;
+  origin_id?: number | null;
   actionable: boolean;
   state: "ready" | "blocked" | "done" | "canceled";
   status: TaskStatus;

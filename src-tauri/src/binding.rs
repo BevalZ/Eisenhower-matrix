@@ -33,6 +33,7 @@ mod desktop {
         ("reads.mjs", include_str!("../../agent/reads.mjs")),
         ("db.mjs", include_str!("../../agent/db.mjs")),
         ("planning.mjs", include_str!("../../agent/planning.mjs")),
+        ("preview-labels.mjs", include_str!("../../agent/preview-labels.mjs")),
         ("reusable-notes.sql", include_str!("../../agent/reusable-notes.sql")),
         ("workspace.sql", include_str!("../../agent/workspace.sql")),
         ("batch-guard.mjs", include_str!("../../agent/batch-guard.mjs")),

@@ -1,8 +1,6 @@
 import type { Task, TaskStatus } from "./types";
 
-export const statusNames = {
-  pending: "待处理", in_progress: "进行中", waiting: "等待反馈", in_review: "待验收", done: "已完成", canceled: "已取消",
-} satisfies Record<TaskStatus, string>;
+export { statusNames } from "../agent/preview-labels.mjs";
 
 export const statusEnglish = {
   pending: "Pending", in_progress: "In Progress", waiting: "Waiting", in_review: "In Review", done: "Done", canceled: "Canceled",

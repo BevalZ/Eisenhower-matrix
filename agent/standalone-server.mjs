@@ -196,14 +196,15 @@ function fallbackPopupHtml() {
     <button id="cancel" disabled>取消</button>
     <button id="submit" class="primary" disabled>确认并回复 Agent</button>
   </div>
-<script>
+<script type="module">
+${fs.readFileSync(new URL("./preview-labels.mjs", import.meta.url), "utf8")}
 const params = new URLSearchParams(location.search);
 const token = params.get("token") || "";
 const headers = { "Content-Type": "application/json", Authorization: "Bearer " + token };
 let state = { session_id: "", proposals: [], mode: "board" };
 let tasks = [];
-const numbers = new Map();
-const label = id => typeof id === "number" ? "#" + (numbers.get(id) || id) : id;
+const taskIndex = new Map();
+const label = id => typeof id === "number" ? "#" + (taskIndex.get(id)?.display_id || id) : id;
 const selected = new Set();
 const replacements = new Map();
 const confirmButton = document.getElementById("submit");
@@ -302,7 +303,7 @@ function render() {
         p.due_at !== undefined && (p.due_at == null ? "清除截止时间" : "截止 " + new Date(p.due_at).toLocaleString()),
         p.recurrence !== undefined && (p.recurrence || "清除周期"),
         p.done != null && (p.done ? "完成" : "重开"),
-        p.status && "状态 " + p.status,
+        p.status && "状态 " + statusNames[p.status],
         p.group_id !== undefined && "任务组 " + (p.group_id ?? "移出"),
         p.origin_id && "历史来源 " + label(p.origin_id),
         p.note && "备注 " + p.note.body + (p.note.reusable ? "（供复用参考）" : ""),
@@ -357,15 +358,15 @@ async function init() {
     }
     tasks.push(...rows.values());
   }
-  for (const t of tasks) numbers.set(t.id, t.display_id);
+  for (const t of tasks) taskIndex.set(t.id, t);
   const references = (state.proposals || []).flatMap(p =>
     [p.task_id, p.parent_id, p.origin_id, ...(p.depends_on_ids || []), ...(p.related_ids || [])]);
   for (const hits of state.duplicates || []) for (const hit of hits) references.push(hit.task.origin_id);
   const missing = [...new Set(references.concat(tasks.flatMap(t => t.plan?.blocked_by_ids ?? [])))]
-    .filter(id => Number.isSafeInteger(id) && !numbers.has(id));
+    .filter(id => Number.isSafeInteger(id) && !taskIndex.has(id));
   for (let i = 0; i < missing.length; i += 100) {
     const page = await api("/v1/tasks?include_done=true&compact=true&limit=100&ids=" + missing.slice(i, i+100).join(","));
-    for (const t of page.tasks) numbers.set(t.id, t.display_id);
+    for (const t of page.tasks) taskIndex.set(t.id, t);
   }
   render();
   confirmButton.disabled = document.getElementById("cancel").disabled = false;
@@ -387,20 +388,22 @@ async function send(action) {
       const previous = preview?.changes ?? [];
       const changes = previous.concat(result.changes);
       if ((result.offset ?? 0) !== previous.length || new Set(changes.map(c => c.id)).size !== changes.length ||
-          (preview && (preview.affected_count !== result.affected_count || preview.preconditions.request !== result.preconditions.request)) ||
+          (preview && (!result.changes.length || preview.affected_count !== result.affected_count ||
+            preview.preconditions.request !== result.preconditions.request)) ||
           changes.length > result.affected_count || !!result.next_cursor !== (changes.length < result.affected_count)) {
         throw new Error("预演页不完整，请重新预演");
       }
-      preview = { ...result, changes };
-      summary.hidden = false;
-      if (!previous.length) summary.replaceChildren();
+      const next = { ...result, changes };
+      const labels = previewLabels(next, taskIndex);
       const part = document.createElement("div");
       part.textContent = "影响 " + result.affected_count + " 项 · 直接修改 " + result.direct_count +
         " 项 · 解锁 " + result.unlocked_count + " 项 · 已查看 " + changes.length + " 项" + result.changes.map(c =>
-        "\\n#" + (c.after?.display_id || c.before?.display_id || c.id) + " " + c.title + " · " +
-        (!c.after ? "移入回收站" : c.after.state === "blocked" ? "有阻塞" : c.after.actionable ? "可推进" : c.after.status)
+        "\\n" + labels.number(c) + " " + c.title + " · " + labels.describe(c)
       ).join("");
+      if (!previous.length) summary.replaceChildren();
       summary.appendChild(part);
+      summary.hidden = false;
+      preview = next;
       confirmButton.textContent = result.next_cursor ? "查看下一页" : "确认应用并回复";
       banner.textContent = state.message || "请核对预演结果";
       part.scrollIntoView({ block: "start" });
