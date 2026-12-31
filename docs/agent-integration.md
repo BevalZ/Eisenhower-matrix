@@ -193,9 +193,11 @@ eisenhower_draft_history(mode="split", source_id=1, target_task_id=5, source_ids
 |---|---|
 | 复用整组 | 用 `mode="reuse"` 和 `source_group_id`，指定 `target_group_id` 或用 `group_name` 新建组 |
 | 复用单项 | 用 `mode="reuse"` 和 `source_id`。默认包含已完成子树，只要单项时传 `source_ids=[来源编号]` |
-| 选步骤、改名 | `source_ids=[3]`、`title_overrides={"3":"核对本轮清单"}`。同名已有项列入 `skipped` |
+| 选步骤、改名 | `source_ids=[3]`、`title_overrides={"3":"核对本轮清单"}`。检查 `skipped` 中的来源编号和已有任务编号 |
 | 处理遗漏前置 | 补选 #1.1，或经确认用 `dependency_map={"2":6}` 指向本轮已有的整数 ID 6。仅在用户明确同意时传 `release_missing=true` 解除本次其余缺失前置 |
 | 找不到真实子步骤 | 单项拆分可能返回 `suggestions`，只含从描述及已标记备注提取的清单建议。用户选定后单独预演和审核 |
+
+再次拆分同一目标时，`skipped[].existing_id` 可指向已改名的下级副本。补选子步骤时，`parent_id` 可指向已复制的上级。`missing[].existing_id` 只提供前置候选，确认后再填写 `dependency_map`。候选可以是已完成的任务，不能是已取消或已归档的任务。按整数 ID 查当前标题、编号和状态，避免把改名后的副本称为同名任务。
 
 没有可复用子步骤时，草案会检查来源说明与可复用备注。新版 Bridge 将各页备注与来源任务的版本对齐。收到 `STALE_CURSOR` 时丢弃本次结果，重新查询来源并生成草案。
 
@@ -219,6 +221,7 @@ eisenhower_draft_history(mode="split", source_id=1, target_task_id=5, source_ids
 ### 确认、冲突与迟到的回复
 
 - 审核小窗按最终选择预演，每页最多 40 项。点「下一页」或「查看下一页」检查所有影响，累计条数等于 `affected_count` 且已到末页后才能确认。修改选择或遇到 `STALE_PREVIEW` 时，从第一页重新预演。取消不会修改任务。
+- 移动上级任务时，比较各级下属任务的 `before.display_id` 和 `after.display_id`。删除或恢复历史来源时，检查副本的 `origin_id`。从整数变为 `null` 表示来源将不可见，从 `null` 变回整数表示来源将恢复可见。副本本身仍保留。
 - 已有直接写入授权时，可向 `eisenhower_batch_mutate` 传原 `ops`、预演原样返回的 `preconditions` 和本次唯一的 `idempotency_key`。版本变化会整批回滚。核实差异并重新确认后再提交。已提交的同键同内容重试返回原结果，同键不同内容会报错。记录只在本地数据库生效，恢复整库会清空记录。
 - 审核超时后用原编号调用 `eisenhower_get_popup_session`。支持 `durable_reviews` 的服务在本机保留 30 天结果。只有当前仍在等待的会话显示 `pending`，取消为 `cancelled`，失效或查无结果为 `expired` 或 `unknown`。旧版服务遇到未知会话也可能返回 `pending`。调用 `eisenhower_close_popup` 关闭仍待确认的提案时，即使送审用 `wait=false`，也会记录取消。直接退出独立浏览器进程可能没有回复，先查原会话，不自动重发。
 - `submitted` 表示收到回复。核对 `result.outcome` 的 `applied`、`partial`、`failed`、`skipped` 和 `feedback`，以及生效数、跳过数、从零开始的 `failed_indices`、删除编号与新建组。回执和任务修改在同一事务提交。服务重启或小窗缓存淘汰后，`recovered=true` 的结果只保留摘要，按 `applied_task_ids` 复查需要的任务。任务正文、消息和附言不进入持久回执。设置中的「清除审核结果」保留防止重放的空记录。整库恢复作废旧结果。
@@ -271,7 +274,7 @@ MCP 写入、HTTP 路径、JSON 操作、`plan` 和小窗选择继续使用查�
 - 仅 `create` 可声明批内唯一的临时名称 `ref`，允许 1–64 位英文字母、数字、下划线和短横线。关系字段可混用已有数字 ID 和此前创建的 `"@ref"`。仅在只创建组与任务的历史草案中，带来源的步骤可把本批稍后创建的步骤列为前置，后端会在同一事务内补齐引用并检查循环。审核提案的目标用 `task_id`，批量操作的目标用 `id`。删除、恢复和调整关系应分成独立操作。
 - 预演与写入共用事务逻辑，预演结束回滚。结果含 `preview: true`、临时编号 `provisional_ids`、影响总数 `affected_count`、直接修改数 `direct_count`、解除阻塞且可推进数 `unlocked_count` 和每页最多 40 项 `changes`，直接修改的任务排在前面。`before`、`after` 分别给出变更前后的状态、象限、优先级、截止时间和 `plan`，不可见的一侧为 `null`。关系状态 `state` 为 `ready`、`blocked`、`done` 或 `canceled`，执行阶段另见 `status`。
 - 影响超过 40 项时，原样带上 `ops` 或小窗的 `accepted_proposals`，用 `cursor` 传回上一页的 `next_cursor`（CLI 用 `--cursor`）。例如 1 个前置解锁 40 个后续，会返回 40 项和 1 项。核对 `offset`、累计条数及末页的 `next_cursor=null`，用户确认后仅用末页 `preconditions` 提交一次。中间页提交报 `INCOMPLETE_PREVIEW`。旧 Bridge 缺少 `preview_pages` 能力时不得确认截断的内容。
-- 多页预演按首屏时间计算重复任务，每页在原库同一版本上重新模拟并回滚，不跨请求持锁。预演中新建的组显示为 `@new`。超过 15 分钟、修改选择或看板变化会使多页预演失效，遇到 `STALE_PREVIEW` 需重新预演和确认。已成功的同键重试仍返回原提交结果。
+- 多页预演每页在原库同一版本上重新模拟并回滚，不跨请求持锁。预演中新建的组显示为 `@new`。计算周期任务下一次截止时间时，单页和多页确认都沿用首次预演时间。多页预演或涉及这一计算的单页预演在超过 15 分钟或看板版本变化后失效。遇到 `STALE_PREVIEW` 需重新预演和确认。已成功的同键重试仍返回原提交结果。
 - 示例中“验证”保持 60 分，“上线”等待两个子任务，“部署”等待“验证”，“发布说明”只有双向关联。预演编号不会被保留。正式提交时复用原 `ref` 和 `@ref`，经 `eisenhower_propose_changes` 审核或按授权用 `eisenhower_batch_mutate` 直接写入。预演、批量操作和带关系的审核提交每批最多 100 项，校验失败整批回滚。
 
 ### 审核提案

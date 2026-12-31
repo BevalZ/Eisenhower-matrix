@@ -1,10 +1,12 @@
 # Eisenhower Matrix · Agent 开发交接
 
-**当前源码已实现 [Agent 改进方案](docs/agent-roadmap.md#实施与验收结果)**，包括组内简报、一致分页、持久回执、增量与交接、阻塞链、查重和接入权限。代码验证到 `741438d`，尚未发布。[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)（`0e637cd`）为上次发布基线。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
+**当前源码已实现 [Agent 改进方案](docs/agent-roadmap.md#实施与验收结果)**。代码验证到 `e880f35`，包括跨层级改号、来源变化、周期任务确认和分次补选历史步骤，尚未发布。[桌面版 v3.12.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.12.0)（`0e637cd`）为上次发布基线。发布记录和验证边界见 [HANDOFF.md](HANDOFF.md)，[PROJECT_ARCHIVE.md](PROJECT_ARCHIVE.md) 是 v3.10.0 的历史快照。
 
 发布后的源码新增[层级编号](docs/agent-integration.md#层级编号)。界面和 Agent 展示字符串 `display_id`，查询 `14.10` 时保留末尾的零。批量操作与小窗选择继续传本地整数 `id`。旧版 Bridge 缺少 `display_id` 时回退到 `id`。
 
 ## 0. 接手先做什么
+
+**只在 GitHub Actions 编译。** 本地可运行 `npm run check:secrets` 和 `npm run test:agent`。`npm run test:secrets` 会用 Vite 构建临时 WebView 测试页，和前端测试、Rust 检查一起交给 [CI](.github/workflows/ci.yml)。
 
 1. 运行 `git status -sb`、`git log -1 --oneline --decorate`，确认当前分支、工作区改动和版本。`main` 可能已领先发布标签。
 2. 查看 [下一步开发建议](#下一步开发建议) 和 [现有接口示例](docs/agent-integration.md)。应用开发使用 Node 22 和 Rust stable，按本机情况检查 `node --version` 和 `cargo --version`。缺少依赖或锁文件变化时运行 `npm ci`。
@@ -23,7 +25,7 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 | 已完成 | 开发和验证入口 |
 |---|---|
 | 备注、六态、归档与任务组 | `TaskEditDialog.vue`、`TaskNotes.vue`、`GroupPanel.vue`、`useWorkspace.ts`。看板按组筛选时，新增任务归入该组，归档任务从「已完成历史」查阅。 |
-| 历史拆分与复用 | [history.mjs](agent/history.mjs) 供看板、MCP 和 CLI 共用。检查 `HistoryDialog.vue`、`HistoryDependencies.vue` 和 `BatchPreview.vue`。重新选择步骤应清除先前对缺失依赖的处理决定。 |
+| 历史拆分与复用 | [草案](agent/history.mjs)供看板、MCP 和 CLI 共用。[范围查询](agent/history-scope.sql)要保留通向副本的中间层。[写入查重](agent/history-duplicate.sql)同时核对目标和实际父任务。前置候选可能改过名，重新选择步骤时清除先前的替换决定。 |
 | 审核、冲突和重试 | [共享版本查询](agent/batch-versions.sql)、[Rust](src-tauri/src/batch_guard.rs) 与 [Node](agent/batch-guard.mjs) 必须对齐。组建、任务和关系一起提交。按 [共享夹具](agent/fixtures/workspace.json) 验证跨端重试和来源变化回滚。 |
 | 简报和翻页 | [简报 SQL](agent/brief.sql)、[Node](agent/reads.mjs)、[Rust](src-tauri/src/agent/reads.rs) 共用[四任务样例](agent/fixtures/briefing.json)。区分 `attention_count` 与其中的 `ready_count`。沿 `next_cursor` 续页，`STALE_CURSOR` 时丢弃旧页重查。 |
 | 审核回复和分页 | [Node 回执](agent/reviews.mjs)、[Rust 回执](src-tauri/src/agent/reviews.rs)、[预演合并](src/previewPages.ts)。小窗按最终勾选内容预演，核对完所有影响才能提交。用 `session <id>` 查结果，`recovered=true` 时按 `applied_task_ids` 重读。超时、未知和过期均不自动重发。 |
@@ -38,6 +40,9 @@ node agent/cli.mjs preview --db :memory: --ops '[{"action":"create","ref":"qa","
 3. 用新版桌面和独立服务交替打开同一份测试库。检查两端能否续读游标、恢复回执、读取同组交接。切到「仅提案」并限制任务组，核实旧审核失效、组外阻塞解除后可推进状态刷新。整库恢复后重新建基线，核实旧交接已清除。
 
 ### 本轮验证记录
+
+- `e880f35` 的 [CI 52874063315](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52874063315) 通过前端 120 项、Agent 89 项、凭据扫描器 9 项和 Rust 126 项，另有 1 项手动基准忽略。[渲染回归](src/reviewDisplay.test.ts)覆盖来源可见性、改号和改名后的前置。主窗 JS 和 CSS 分别为 137,947 和 18,484 字节，悬浮球分别为 105,960 和 7,981 字节。
+- 在 320 像素宽的 Chromium 独立小窗中，删除和恢复历史来源各需查看三页，两次都核对了 81 份副本。桌面原生窗口仍需实测。见[性能对照](docs/performance.md#审核与历史拆分复测)和 [HANDOFF.md](HANDOFF.md) 第 19 轮。
 
 - `741438d` 的 [CI 52800023003](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52800023003) 通过前端 117 项、Agent 67 项、凭据扫描器 9 项和 Rust 119 项，另有 1 项手动基准按设计忽略。主窗 JS/CSS 为 136,245 / 18,484 B，悬浮球为 105,960 / 7,981 B。详见 [HANDOFF.md](HANDOFF.md) 第 18 轮。
 - 本地可运行 `node scripts/benchmark-agent.mjs`。该脚本仅使用内存库和虚构任务。[万条任务复测](docs/performance.md#agent-万条任务复测)包含概览、查单项、筛选、预演、历史检索与空增量。另用 Chromium 验证了独立服务内置审核页的查重和 86 项影响跨 3 页确认。

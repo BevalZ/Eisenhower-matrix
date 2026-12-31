@@ -11,7 +11,7 @@
 
 ## 0. 当前状态
 
-**开发进度**　`main` 已实现 [Agent 方案](docs/agent-roadmap.md#实施与验收结果)。`741438d` 通过 [CI 52800023003](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52800023003)，覆盖组内简报、一致分页、可恢复回执、增量与交接、阻塞链、查重和接入权限。复测结果见[性能报告](docs/performance.md#agent-万条任务复测)，验证范围见第 18 轮。
+**开发进度**　`main` 已实现 [Agent 方案](docs/agent-roadmap.md#实施与验收结果)。`e880f35` 通过 [CI 52874063315](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52874063315)。审核窗显示各级任务的新旧编号和副本的来源变化。分次拆分能识别已改名的副本，补选下级时沿用已有上级。见[性能对照](docs/performance.md#审核与历史拆分复测)和第 19 轮验证记录。
 
 此前的 [WebDAV 并发修复](README.md#webdav-同步)见第 17 轮，子任务层级编号及备份恢复见第 15 至 16 轮。这些改动及本轮 Agent 功能均在 v3.12.0 后加入，尚未发布。
 
@@ -124,6 +124,7 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 | `virtualRows.ts` | 虚拟列表的纯几何：偏移前缀和、可视窗口、落点二分、行高估算与默认值 |
 
 坑：
+- **审核展示**　桌面 [BatchPreview.vue](src/components/BatchPreview.vue) 和 [独立小窗](agent/standalone-server.mjs) 共用 [preview-labels.mjs](agent/preview-labels.mjs)。独立页直接嵌入整个模块，保持模块无外部导入。删除来源用预演前的编号，恢复用预演后的编号。来源可能在前一页，查找时要保留已读页。
 - `useTasks().tasksByQuadrant(q)` 返回的是**内部数组**（只读，别原地改）；象限分组只在数据变化时算一次，别再在模板里反复 filter。
 - **增量游标**：`get_tasks_delta` 的水位是「表内最大 `updated_at`」，前端只在启动、每 20 次增量、以及批量命令（导入/恢复/同步/清除已完成）后取全量；新写入路径走 `Db::next_stamp` 取严格递增的戳——**不要再把写入时间戳改回 `max(updated_at+1, now)` 或裸墙钟**，同一毫秒内的连续写入会因此被增量查询漏掉。批量重写整表或带入对端时间戳的路径（`import_backup`、`merge_remote`）必须 `bump_generation()` + `reseed_stamp()`。
 - **虚拟列表**：阈值在 `virtualRows.ts` 的 `WINDOW_FROM`（每象限 200 行）。`LIST_PADDING`/`CARD_GAP` 与 `.q-body` 的 padding、`.task-card` 的 margin-bottom 是硬耦合，改 CSS 必须同步改常量；`.q-list` 不能设 `position: relative`，否则卡片 `offsetTop` 的基准变了，全量模式的 DOM 落点会整体偏一个 padding。行高靠已挂载卡片实测 + 未挂载行估算，窗口尺寸变化时清空实测缓存。
@@ -158,7 +159,8 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 - **任务关系**。API 使用本地数字 ID，`tasks.links` 和同步协议 v3 使用稳定 UID。旧协议更新普通字段时保留关系。关系或被引用任务变化可触发全量刷新，详见 [性能报告](docs/performance.md)。
 - **子任务编号**　`display_id` 按字符串处理，`14.10` 和 `14.1` 是两个任务。备份查询可能走优先级索引，不能按返回行顺序重新编号。整库恢复时在同一事务中清空 `task_child_slots`、预留备份里的序号，再插入任务。合并时只给版本较新的记录预留空闲号，原有映射优先，缺号或冲突交给 [共享触发器](agent/workspace.sql) 续号。
 - **Agent 查询**　看板内部的 `get_tasks_delta` 与 Agent 的 `get_changes` 各有自己的位置。后者由 [SQLite 触发器](agent/workspace.sql)记录本机变更，按稳定 UID 合并。分页期间遇到 `STALE_CURSOR` 丢弃旧页，增量遇到 `reset_required` 重建基线。即使没有写入，跨日也须重新计算到期项。指定任务组的概览自动使用简报。
-- **预演和审核**　单批最多 100 条操作。每页最多 40 项影响，预演回滚。用同一选择沿 `next_cursor` 核对至末页，累计数应等于 `affected_count`，只用末页条件和原 `ref` 提交一次。多页预演 15 分钟过期，修改选择或遇到 `STALE_PREVIEW` 重新预演。任务写入与最小回执一起提交。旧的逐项审批可能部分成功，按 `result.outcome` 和 `failed_indices` 核对。重启后可按原会话编号查 30 天内的摘要。
+- **预演和审核**　单批最多 100 条操作。每页最多 40 项影响，预演回滚。用同一选择沿 `next_cursor` 核对至末页，累计数应等于 `affected_count`，只用末页条件和原 `ref` 提交一次。多页预演和计算下次周期的单页预演沿用首屏时间，超过 15 分钟或看板版本改变后需重新预演。任务写入与最小回执一起提交。旧的逐项审批可能部分成功，按 `result.outcome` 和 `failed_indices` 核对。重启后可按原会话编号查 30 天内的摘要。
+- **安装包**　Node 本地测试能从源码读到新增的 SQL。桌面内置 Agent 只能读取 [binding.rs](src-tauri/src/binding.rs) 中列出的文件。检查 `bundled_agent_includes_runtime_scripts_and_queries`，并在只含清单文件的临时目录运行 CLI 预演。
 - **接入权限**　同库的新版桌面和独立服务共用设置，默认 `direct` 且不限组。限制读取时在同一事务中建立临时视图，结束后回滚。写操作持有写锁后再查权限。组外前置只标记 `blocked_outside_scope`，更新此字段时检查快照合并、筛选和可推进判断。权限变更后重新查询并重开审核。
 - **远程 CI**　Node SQLite 能运行的排序子查询，在桌面 SQLite 上可能报 `no such column: midnight`。在子查询内显式引入参数表，见 [digest.sql](agent/digest.sql)。增加任务关系字段时更新 `taskSnapshot.ts` 的字段清单。Rust 测试给闭包传查询条件时先绑定局部变量，避免借用临时值引发 E0716。
 - **连接信息**。普通弹窗结果已移除带令牌的链接。`serve` 的启动输出及 `agent-bridge.json` 含连接凭据，勿粘贴至交接文档或共享日志。
@@ -189,7 +191,7 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 | 领域 | 当前边界及后续验证 |
 |---|---|
 | Agent 接续 | 用测试库交替连接桌面和独立服务，核实组内交接、跨进程审核结果、游标、跨日及恢复后的变化。权限、审核摘要、交接和变更位置不随设备同步。整库恢复后旧游标和回执失效。 |
-| Agent 小窗 | 核对原生窗口关闭异步审核、切换权限、限定组内查重、跨页预演与过期重查。直接退出独立浏览器可能没有取消回执。无法确认结果时先查原会话和任务。旧程序不执行新权限，外部 Agent、Bridge 和前端需配套更新。 |
+| Agent 小窗 | 在原生窗口核对跨页改号、删除和恢复来源、改名副本的前置选择、跨周期确认以及切换权限。直接退出独立浏览器可能没有取消回执，先查原会话和任务。外部 Agent、Bridge 和前端需配套更新。 |
 | 层级编号 | 两台设备离线时分别给同一父任务添加子项，恢复连接并双向同步。检查各自原有编号不变、同库内无重号、按编号能找到正确任务。旧备份无法还原未记录的历史序号。 |
 | 实机回归 | 在目标平台安装桌面包，检查中文输入、跨页选取历史步骤、版本冲突后重新预演和多选移组。Android 本轮未构建，仍需检查冷启动、触屏拖拽、横屏、移动网络下的 AI 和 WebDAV。 |
 | 工作区同步 | 用独立测试文件和虚构任务确认服务端返回强 ETag、拒绝过期条件写入。两台设备分别新增子项和备注，检查重试、归档组恢复和删除撤销。没有 ETag 的服务需轮流同步。 |
@@ -201,6 +203,13 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 ---
 
 ## 8. 变更日志（新的一轮追加在最上面）
+
+### 第 19 轮 · 2026-12-31 · 预演变更与历史拆分
+
+- `3073cc2`、`44160cd` 和 `f86f0a0` 核对改号涉及的下级、预留序号、上级可见性、其他前置、来源和备注变化。`76f4317` 让单页确认沿用预演时刻计算下次周期，覆盖确认跨过截止点的情形。
+- `90eced3` 和 `bfffc6f` 在写入时核对实际父项下的同名步骤，补齐桌面内置查询。草案能识别改过名、已完成或位于已取消上级下的副本，排除已归档的前置候选。看板、新旧 Bridge 使用相同用例核对。后端 [CI 52873215345](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52873215345) 通过。
+- `e880f35` 统一桌面与独立小窗的预演展示，前置建议标出当前标题和状态。Chromium 360 像素宽度下，两页 41 份副本的来源提示由 0 条变为 41 条。取消未写入，新增下级后旧确认失效。320 像素宽度下，删除和恢复来源各分三页核对 81 份副本。按桌面清单复制 40 个文件后，CLI 内存库预演通过。
+- [CI 52874063315](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/52874063315) 通过前端 120 项、Agent 89 项、凭据扫描器 9 项和 Rust 126 项，1 项手动基准忽略。类型检查、生产构建、首屏预算和 `cargo check` 通过。[万条任务复测](docs/performance.md#审核与历史拆分复测)中，单项优先级预演的 P95 中位数从 12.16 ms 降到 3.24 ms。未发布，原生窗口、Android 和真实双设备 WebDAV 仍待验证。
 
 ### 第 18 轮 · 2026-12-30 · Agent 接续、审核和性能
 
