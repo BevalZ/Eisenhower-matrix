@@ -1,11 +1,14 @@
+use super::{LocalVersion, LAST_ERROR, LAST_VERSION};
 use crate::db::Db;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tokio::sync::Notify;
 use tokio::time::{sleep_until, Instant};
 
 pub const KEY: &str = "webdav_auto_sync";
+const SAMPLE: Duration = Duration::from_secs(2);
+const QUIET: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Schedule {
@@ -77,6 +80,78 @@ async fn wait_until(wake: &Notify, deadline: Option<Instant>) -> bool {
     }
 }
 
+struct Changes {
+    seen: LocalVersion,
+    due: Option<Instant>,
+}
+
+impl Changes {
+    fn start(db: &Db, startup: bool) -> Result<Self, String> {
+        // After a successful round compare against the transferred snapshot. An edit
+        // committed during PUT is already present in the live database at this point.
+        let previous = if !startup && db.get_setting(LAST_ERROR)?.as_deref() == Some("") {
+            db.get_setting(LAST_VERSION)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+        } else {
+            None
+        };
+        let seen = match previous {
+            Some(version) => version,
+            None => LocalVersion::read(db)?,
+        };
+        Ok(Self { seen, due: None })
+    }
+
+    fn observe(&mut self, current: LocalVersion, now: Instant) -> bool {
+        if self.seen == current {
+            return false;
+        }
+        self.seen = current;
+        self.due = Some(now + QUIET);
+        true
+    }
+}
+
+async fn wait_for_work(
+    app: &tauri::AppHandle,
+    state: &crate::AppState,
+    schedule: Schedule,
+    startup: bool,
+) -> bool {
+    let deadline = schedule.deadline(Instant::now(), startup);
+    let wake = &state.webdav_wake;
+    let Some(limit) = deadline.filter(|_| schedule.on_change) else {
+        return wait_until(wake, deadline).await;
+    };
+    let db = &state.db;
+    let mut changes = Changes::start(db, startup).ok();
+    loop {
+        let now = Instant::now();
+        if now >= limit {
+            return true;
+        }
+        let mut next = (now + SAMPLE).min(limit);
+        if let Some(watch) = &mut changes {
+            if let Ok(version) = LocalVersion::read(db) {
+                if watch.observe(version, now) {
+                    let _ = app.emit("webdav-status-changed", ());
+                }
+                if let Some(due) = watch.due {
+                    if now >= due {
+                        return true;
+                    }
+                    next = next.min(due);
+                }
+            }
+        } else {
+            changes = Changes::start(db, startup).ok();
+        }
+        if !wait_until(wake, Some(next)).await {
+            return false;
+        }
+    }
+}
+
 pub async fn run(app: tauri::AppHandle) {
     let state = app.state::<crate::AppState>();
     let mut startup = true;
@@ -90,8 +165,7 @@ pub async fn run(app: tauri::AppHandle) {
             continue;
         };
         // Consume startup even when disabled or when a setting change cancels the delay.
-        let deadline = schedule.deadline(Instant::now(), std::mem::take(&mut startup));
-        if wait_until(&state.webdav_wake, deadline).await {
+        if wait_for_work(&app, &state, schedule, std::mem::take(&mut startup)).await {
             // Start the next interval after completion, without queueing missed ticks.
             let _ = super::run(&app, super::Mode::Automatic).await;
         }
@@ -102,6 +176,31 @@ pub async fn run(app: tauri::AppHandle) {
 mod tests {
     use super::*;
     use crate::webdav::save_target;
+
+    #[test]
+    fn changes_reset_the_quiet_period_and_include_edits_during_upload() {
+        let db = Db::open_in_memory().unwrap();
+        let sent = LocalVersion::read(&db).unwrap();
+        super::super::completed(&db, sent, String::new(), 0);
+        db.set_setting("webdav_revision", "1").unwrap();
+        let now = Instant::now();
+        let changed = LocalVersion::read(&db).unwrap();
+        let mut watch = Changes::start(&db, false).unwrap();
+        assert!(watch.observe(changed, now));
+        assert!(!watch.observe(changed, now + SAMPLE));
+        assert_eq!(watch.due, Some(now + QUIET));
+        db.set_setting("ai_saved_at", "2").unwrap();
+        let current = LocalVersion::read(&db).unwrap();
+        assert!(watch.observe(current, now + SAMPLE));
+        assert_eq!(watch.due, Some(now + SAMPLE + QUIET));
+        // Cold start does not defeat a disabled startup option.
+        assert!(!Changes::start(&db, true).unwrap().observe(current, now));
+        // A partially merged failed round must not trigger its own retry loop.
+        db.set_setting(LAST_ERROR, "conflict").unwrap();
+        assert!(!Changes::start(&db, false).unwrap().observe(current, now));
+        super::super::completed(&db, current, String::new(), 0);
+        assert!(!Changes::start(&db, false).unwrap().observe(current, now));
+    }
 
     #[test]
     fn startup_runs_once_only_when_opted_in() {

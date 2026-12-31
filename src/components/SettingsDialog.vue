@@ -909,7 +909,7 @@ async function doRestore() {
                      type="number" min="1" max="1440" step="1" :aria-invalid="!validInterval" />
               <p v-if="!validInterval" class="hint warn-text">请输入 1 至 1440 的整数。</p>
               <label class="save-opt"><input v-model="schedule.on_startup" type="checkbox" />启动时同步</label>
-              <label class="save-opt"><input v-model="schedule.on_change" type="checkbox" />本机修改停顿后同步</label>
+              <label class="save-opt"><input v-model="schedule.on_change" type="checkbox" />本机修改停止约 5 至 7 秒后同步</label>
               <p v-if="settings.sync_ai_key !== false" class="hint warn-text">当前已开启同步 AI 密钥。自动同步也会按此设置发送。</p>
             </template>
             <button class="btn btn-primary btn-sm" :disabled="savingSchedule || syncing || (schedule.enabled && !validInterval)" @click="saveSchedule">
