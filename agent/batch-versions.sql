@@ -9,9 +9,10 @@ ops AS (
   FROM json_each(?)
 ),
 roots(uid) AS (
-  SELECT uid FROM tasks WHERE id IN (
-    SELECT id FROM ops UNION SELECT target FROM ops UNION SELECT origin FROM ops
-  )
+  SELECT uid FROM tasks WHERE id IN (SELECT id FROM ops)
+),
+history(uid) AS (
+  SELECT uid FROM tasks WHERE id IN (SELECT target FROM ops UNION SELECT origin FROM ops)
 ),
 -- The split may select a grandchild alone, omitting every ancestor from ops.
 evidence(uid,split) AS (
@@ -31,12 +32,11 @@ neighbors(uid) AS (
   SELECT source FROM agent_links WHERE target IN roots
   UNION SELECT target FROM agent_links WHERE source IN roots
 ),
-watched(id) AS (
+-- Only tasks whose plans can change need to watch other prerequisites.
+-- A history match also reads sibling titles, but not their progress.
+affected(id) AS (
   SELECT id FROM tasks WHERE uid IN roots
-  UNION SELECT id FROM tasks WHERE uid IN (SELECT uid FROM evidence)
   UNION SELECT id FROM tasks WHERE uid IN (SELECT uid FROM subtrees WHERE moving)
-  UNION SELECT id FROM tasks WHERE uid IN (SELECT uid FROM subtrees WHERE NOT moving)
-    AND origin_uid IN (SELECT uid FROM evidence) AND deleted_at IS NULL AND status<>'canceled'
   UNION SELECT id FROM tasks WHERE uid IN neighbors AND deleted_at IS NULL
   UNION SELECT id FROM tasks WHERE uid IN (
     SELECT source FROM agent_links WHERE kind='related_uids' AND target IN (
@@ -52,19 +52,30 @@ watched(id) AS (
   UNION SELECT id FROM tasks WHERE deleted_at IS NULL AND group_uid IN
     (SELECT json_extract(op,'$.group_id') FROM ops WHERE action='archive_group')
 ),
+watched(id,check_plan) AS (
+  SELECT id,1 FROM affected
+  UNION ALL SELECT id,0 FROM tasks WHERE uid IN (
+    SELECT uid FROM history UNION SELECT uid FROM evidence
+    UNION SELECT source FROM agent_links WHERE target IN history
+    UNION SELECT target FROM agent_links WHERE source IN history
+  ) AND deleted_at IS NULL
+  UNION ALL SELECT id,0 FROM tasks WHERE uid IN (SELECT uid FROM subtrees WHERE NOT moving)
+    AND origin_uid IN (SELECT uid FROM evidence) AND deleted_at IS NULL AND status<>'canceled'
+),
 tracked AS MATERIALIZED (
-  SELECT id,uid,updated_at,updated_by,deleted_at,group_uid,origin_uid FROM tasks WHERE id IN watched
+  SELECT t.id,t.uid,t.updated_at,t.updated_by,t.deleted_at,t.group_uid,t.origin_uid,max(w.check_plan) AS check_plan
+  FROM watched w CROSS JOIN tasks t ON t.id=w.id GROUP BY t.id
 ),
 -- Completing another prerequisite can change a dependent's plan without
 -- touching the dependent's own timestamp.
 prerequisites(id,kind,other_id,done,canceled) AS (
   SELECT t.id,l.kind,p.id,p.done,p.status='canceled'
   FROM tracked t CROSS JOIN agent_links l ON l.source=t.uid AND l.kind='depends_on_uids'
-    JOIN tasks p ON p.uid=l.target WHERE p.deleted_at IS NULL
+    JOIN tasks p ON p.uid=l.target WHERE t.check_plan AND p.deleted_at IS NULL
   UNION ALL
   SELECT t.id,l.kind,c.id,c.done,c.status='canceled'
   FROM tracked t CROSS JOIN agent_links l ON l.target=t.uid AND l.kind='parent_uid'
-    JOIN tasks c ON c.uid=l.source WHERE c.deleted_at IS NULL
+    JOIN tasks c ON c.uid=l.source WHERE t.check_plan AND c.deleted_at IS NULL
 ),
 paths(uid) AS (
   SELECT uid FROM tracked
@@ -76,7 +87,7 @@ UNION ALL
 SELECT '前置关系 #' || id, json_group_array(json_array(kind,other_id,done,canceled) ORDER BY kind,other_id)
 FROM prerequisites GROUP BY id
 UNION ALL
-SELECT '层级编号 #' || c.id, json_array(p.id,p.uid,s.slot)
+SELECT '层级编号 #' || c.id, json_array(p.id,p.uid,s.slot,p.deleted_at IS NOT NULL)
 FROM paths a CROSS JOIN agent_links l ON l.source=a.uid AND l.kind='parent_uid'
 JOIN tasks c ON c.uid=l.source JOIN tasks p ON p.uid=l.target
 JOIN task_child_slots s ON s.parent_uid=p.uid AND s.child_uid=c.uid
@@ -94,7 +105,14 @@ SELECT '任务组 ' || uid, json_array(updated_at,updated_by) FROM task_groups W
   SELECT group_uid FROM tracked UNION SELECT json_extract(op,'$.group_id') FROM ops
 )
 UNION ALL
+-- Deleting a task hides all its notes, including private notes. A split
+-- only reads the reusable ones and must not depend on unrelated edits.
+SELECT '任务备注 #' || t.id, json_group_array(json_array(n.uid,n.updated_at,n.updated_by) ORDER BY n.uid)
+FROM tasks t CROSS JOIN task_comments n ON n.task_uid=t.uid
+WHERE n.deleted_at IS NULL AND t.id IN (SELECT id FROM ops WHERE action IN ('delete','restore','add_note'))
+GROUP BY t.id
+UNION ALL
 SELECT '复用备注 #' || t.id, json_group_array(json_array(n.uid,n.updated_at,n.updated_by) ORDER BY n.uid)
-FROM tracked t JOIN task_comments n ON n.task_uid=t.uid
+FROM tasks t CROSS JOIN task_comments n ON n.task_uid=t.uid
 WHERE n.reusable=1 AND n.deleted_at IS NULL AND t.uid IN (SELECT uid FROM evidence)
 GROUP BY t.id
