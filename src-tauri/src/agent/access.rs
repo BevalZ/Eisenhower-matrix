@@ -147,18 +147,10 @@ impl Policy {
         if self.groups.is_none() {
             return Ok(());
         }
-        let mut canonical = json!(ops);
-        for op in canonical.as_array_mut().ok_or(DENIED)? {
-            op["action"] = json!(op["action"]
-                .as_str()
-                .ok_or(DENIED)?
-                .trim()
-                .to_ascii_lowercase());
-        }
         let ok: bool = conn
             .query_row(
                 include_str!("../../../agent/access-ops.sql"),
-                [canonical.to_string()],
+                [crate::batch_guard::canonical_ops(ops)],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;

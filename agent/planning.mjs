@@ -200,7 +200,7 @@ export function previewChanges(before, after, createdIds, touchedIds, page, newG
   for (const id of ids) {
     const old = previous.get(id);
     const next = projected.get(id);
-    if (!touched.has(id) && old && next && old.display_id === next.display_id &&
+    if (!touched.has(id) && old && next && old.display_id === next.display_id && old.origin_id === next.origin_id &&
         old.group_archived_at === next.group_archived_at && JSON.stringify(old.plan) === JSON.stringify(next.plan)) continue;
     changes.push({ id, title: (next ?? old).title, before: describe(old), after: describe(next) });
   }

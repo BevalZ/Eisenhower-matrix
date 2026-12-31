@@ -4,8 +4,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-const sql = file => readFileSync(new URL(file, import.meta.url), "utf8");
-const versionsSql = sql("./batch-versions.sql").replace("/* task-edges.sql */", sql("./task-edges.sql"));
+const versionsSql = readFileSync(new URL("./batch-versions.sql", import.meta.url), "utf8");
 const digest = text => createHash("sha256").update(text).digest("hex");
 function score(n) {
   if (n == null) return null;
@@ -28,8 +27,12 @@ export function fingerprint(ops) {
   ])));
 }
 
+export function canonicalOps(ops) {
+  return JSON.stringify(ops.map(op => ({ ...op, action: String(op.action ?? "").trim().toLowerCase() })));
+}
+
 export function preconditions(db, ops, request) {
-  const rows = db.stmt(versionsSql).all(JSON.stringify(ops));
+  const rows = db.stmt(versionsSql).all(canonicalOps(ops));
   return { request, versions: Object.fromEntries(rows.map(row => [row.label, digest(row.version)])) };
 }
 

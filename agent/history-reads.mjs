@@ -54,7 +54,8 @@ export function historyScope(db, input) {
   const tasks = db.getTasksByIds(ids).map(t => ({
     id: t.id, display_id: t.display_id, title: t.title, quadrant: t.quadrant, group_id: t.group_id,
     done: t.done, status: t.status, archived_at: t.archived_at, group_archived_at: t.group_archived_at,
-    updated_at: t.updated_at, plan: t.plan && { parent_id: t.plan.parent_id, child_ids: t.plan.child_ids,
+    updated_at: t.updated_at, origin_id: t.origin_id,
+    plan: t.plan && { parent_id: t.plan.parent_id, child_ids: t.plan.child_ids,
       depends_on_ids: t.plan.depends_on_ids },
     ...(t.id === input.source_id && input.mode === "split" ? { description: t.description } : {}),
   }));

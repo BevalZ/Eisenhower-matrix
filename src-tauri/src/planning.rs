@@ -544,8 +544,12 @@ pub fn preview_changes(
         .filter(|id| {
             touched.contains(id)
                 || match (previous.get(id), projected.get(id)) {
-                    (Some(a), Some(b)) => a.display_id != b.display_id || a.plan != b.plan
-                        || a.group_archived_at != b.group_archived_at,
+                    (Some(a), Some(b)) => {
+                        a.display_id != b.display_id
+                            || a.origin_id != b.origin_id
+                            || a.plan != b.plan
+                            || a.group_archived_at != b.group_archived_at
+                    }
                     _ => true,
                 }
         })

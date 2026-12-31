@@ -1,6 +1,7 @@
 // Shared by all standalone Bridge processes using this local database. Only
 // the owner's settings UI can change the policy, never an HTTP or MCP call.
 import { readFileSync } from "node:fs";
+import { canonicalOps } from "./batch-guard.mjs";
 const scopeSql = readFileSync(new URL("./access-scope.sql", import.meta.url), "utf8");
 const opsSql = readFileSync(new URL("./access-ops.sql", import.meta.url), "utf8");
 
@@ -57,8 +58,7 @@ export function checkOps(db, access, ops, review = false) {
   if (!access.restricted) return;
   if (!Array.isArray(ops) || ops.some(op => !op || typeof op.action !== "string" ||
       [op.id, op.task_id, op.origin_id, op.target_id].some(id => id != null && !Number.isSafeInteger(id)))) deny();
-  const canonical = ops.map(op => ({ ...op, action: op.action.trim().toLowerCase() }));
-  if (!db.stmt(opsSql).get(JSON.stringify(canonical)).ok) deny("操作或关联超出授权组，请在主看板核对");
+  if (!db.stmt(opsSql).get(canonicalOps(ops)).ok) deny("操作或关联超出授权组，请在主看板核对");
 }
 
 export function checkGroup(access, group) {

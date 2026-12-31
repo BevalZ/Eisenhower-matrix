@@ -12,6 +12,11 @@ refs(id) AS (
   UNION SELECT json_extract(op,'$.parent_id') FROM ops
   UNION SELECT j.value FROM ops,json_each(op,'$.depends_on_ids') j
   UNION SELECT j.value FROM ops,json_each(op,'$.related_ids') j
+  UNION SELECT id FROM tasks WHERE deleted_at IS NULL AND origin_uid IN (
+    SELECT uid FROM tasks WHERE id IN (
+      SELECT coalesce(json_extract(op,'$.id'),json_extract(op,'$.task_id')) FROM ops WHERE action IN ('delete','restore')
+    )
+  )
   UNION SELECT id FROM tasks WHERE group_uid IN
     (SELECT json_extract(op,'$.group_id') FROM ops WHERE action='archive_group')
 ),

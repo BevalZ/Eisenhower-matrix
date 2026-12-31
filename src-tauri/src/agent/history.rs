@@ -275,7 +275,7 @@ pub(super) fn scope(conn: &Connection, input: &Input) -> Result<Value, String> {
         let mut out = json!({
             "id":task.id,"display_id":task.display_id,"title":task.title,"quadrant":task.quadrant,
             "group_id":task.group_id,"done":task.done,"status":task.status,"updated_at":task.updated_at,
-            "archived_at":task.archived_at,"group_archived_at":task.group_archived_at,
+            "archived_at":task.archived_at,"group_archived_at":task.group_archived_at,"origin_id":task.origin_id,
             "plan":task.plan.as_ref().map(|p| json!({"parent_id":p.parent_id,"child_ids":p.child_ids,"depends_on_ids":p.depends_on_ids}))
         });
         if Some(task.id) == input.source_id && input.mode.as_deref() == Some("split") {

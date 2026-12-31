@@ -129,6 +129,20 @@ function idMap(value, field) {
   }));
 }
 
+// A copy can be renamed or nested below another copied step. Match origins
+// only within this target, leaving the title check local to direct children.
+function splitCopies(index, target, steps) {
+  const copies = new Map();
+  const descendants = new Set(target?.plan?.child_ids);
+  for (const id of descendants) {
+    const task = index.get(id);
+    if (!task || task.deleted_at || task.status === "canceled") continue;
+    if (steps.has(task.origin_id) && !copies.has(task.origin_id)) copies.set(task.origin_id, id);
+    for (const child of task.plan?.child_ids ?? []) descendants.add(child);
+  }
+  return copies;
+}
+
 export function draftHistory(tasks, options) {
   const { mode, target_task_id, target_group_id, group_name, source_ids, release_missing } = options;
   if (!["split", "reuse"].includes(mode)) throw new Error("请选择 split 或 reuse");
@@ -144,6 +158,7 @@ export function draftHistory(tasks, options) {
   const target = mode === "split" ? index.get(target_task_id) : undefined;
   const candidates = collectSources(tasks, options);
   const sourceIds = new Set(candidates.map(t => t.id));
+  const copies = splitCopies(index, target, sourceIds);
   if (options.source_id != null) sourceIds.add(options.source_id);
   const wanted = new Set(source_ids ?? candidates.map(t => t.id));
   if (source_ids && wanted.size !== source_ids.length) throw new Error("来源编号重复，请核对选择");
@@ -169,8 +184,9 @@ export function draftHistory(tasks, options) {
   for (const t of sources) {
     const title = (titles.get(t.id) ?? t.title).trim();
     const key = title.toLowerCase();
-    if (existing.has(key) || target?.plan?.child_ids.includes(t.id)) {
-      skipped.push({ id: t.id, title, existing_id: existing.get(key) ?? t.id });
+    const match = copies.get(t.id) ?? existing.get(key);
+    if (match != null || target?.plan?.child_ids.includes(t.id)) {
+      skipped.push({ id: t.id, title, existing_id: match ?? t.id });
       continue;
     }
     if (usedTitles.has(key)) {
@@ -186,9 +202,9 @@ export function draftHistory(tasks, options) {
       if (kept.has(dep)) continue;
       missingIds.add(dep);
       const original = index.get(dep);
-      const sameTitle = existing.get(original?.title.trim().toLowerCase());
+      const match = copies.get(dep) ?? existing.get(original?.title.trim().toLowerCase());
       missing.push({ id, dependency_id: dep, title: original?.title ?? "原记录不可用",
-        ...(sameTitle && sameTitle !== dep ? { existing_id: sameTitle } : {}),
+        ...(match && match !== dep ? { existing_id: match } : {}),
         ...(replacements.has(dep) ? { replacement_id: replacements.get(dep) } : {}) });
     }
   }
@@ -222,7 +238,7 @@ export function draftHistory(tasks, options) {
       const deps = t.plan?.depends_on_ids ?? [];
       if (pending.has(parent) || (!deferDependency && deps.some(dep => pending.has(dep)))) continue;
       deferDependency = false;
-      const parent_id = kept.has(parent) ? "@" + ref(parent) : target?.id;
+      const parent_id = kept.has(parent) ? "@" + ref(parent) : copies.get(parent) ?? target?.id;
       const op = {
         action: "create", ref: ref(id), title: titles.get(id)?.trim() ?? t.title, quadrant: t.quadrant, group_id: group,
         status: "pending", origin_id: id, origin_updated_at: t.updated_at,

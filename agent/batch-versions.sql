@@ -1,34 +1,71 @@
--- Inputs are the same sparse ops in both runtimes. Track direct neighbors,
--- including incoming edges, so a new child or blocker invalidates the preview
--- without invalidating it on edits elsewhere on the board.
-WITH ops AS (SELECT value AS op FROM json_each(?)),
-roots(id) AS (
-  SELECT coalesce(json_extract(op,'$.id'), json_extract(op,'$.task_id')) FROM ops
-  UNION SELECT json_extract(op,'$.target_id') FROM ops
-  UNION SELECT json_extract(op,'$.origin_id') FROM ops
+-- Both writers read this set under the same lock as the batch.
+WITH RECURSIVE
+ops AS (
+  SELECT value AS op, json_extract(value,'$.action') AS action,
+         coalesce(json_extract(value,'$.id'),json_extract(value,'$.task_id')) AS id,
+         json_extract(value,'$.parent_id') AS parent,
+         json_extract(value,'$.target_id') AS target,
+         json_extract(value,'$.origin_id') AS origin
+  FROM json_each(?)
 ),
-edges AS (
-  /* task-edges.sql */
+roots(uid) AS (
+  SELECT uid FROM tasks WHERE id IN (
+    SELECT id FROM ops UNION SELECT target FROM ops UNION SELECT origin FROM ops
+  )
 ),
--- A split presents the historical parent's reference notes even when only
--- its child steps are copied. Guard that evidence along with the steps.
-evidence(id) AS (
-  SELECT json_extract(op,'$.origin_id') FROM ops
-  UNION SELECT target_id FROM edges WHERE kind='parent' AND NOT hidden
-    AND source_id IN (SELECT json_extract(op,'$.origin_id') FROM ops WHERE json_extract(op,'$.target_id') IS NOT NULL)
+-- The split may select a grandchild alone, omitting every ancestor from ops.
+evidence(uid,split) AS (
+  SELECT t.uid, o.target IS NOT NULL FROM ops o JOIN tasks t ON t.id=o.origin
+  UNION
+  SELECT l.target, 1 FROM evidence e JOIN agent_links l ON l.source=e.uid
+    WHERE e.split AND l.kind='parent_uid'
+),
+-- Number paths survive the recycle bin. Walk through deleted intermediates.
+subtrees(uid) AS (
+  SELECT uid FROM tasks WHERE id IN (
+    SELECT id FROM ops WHERE json_type(op,'$.parent_id') IS NOT NULL
+    UNION SELECT target FROM ops
+  )
+  UNION
+  SELECT l.source FROM subtrees s JOIN agent_links l ON l.target=s.uid AND l.kind='parent_uid'
+),
+neighbors(uid) AS (
+  SELECT source FROM agent_links WHERE target IN roots
+  UNION SELECT target FROM agent_links WHERE source IN roots
 ),
 watched(id) AS (
-  SELECT id FROM roots
-  UNION SELECT source_id FROM edges WHERE target_id IN roots AND NOT hidden
-  UNION SELECT target_id FROM edges WHERE source_id IN roots AND NOT hidden
-  UNION SELECT json_extract(op,'$.parent_id') FROM ops
+  SELECT id FROM tasks WHERE uid IN roots
+  UNION SELECT id FROM tasks WHERE uid IN (SELECT uid FROM evidence)
+  UNION SELECT id FROM tasks WHERE uid IN subtrees
+  UNION SELECT id FROM tasks WHERE uid IN neighbors AND deleted_at IS NULL
+  UNION SELECT id FROM tasks WHERE deleted_at IS NULL AND origin_uid IN (
+    SELECT uid FROM tasks WHERE id IN (SELECT id FROM ops WHERE action IN ('delete','restore'))
+  )
+  UNION SELECT parent FROM ops
   UNION SELECT j.value FROM ops, json_each(op,'$.depends_on_ids') j
   UNION SELECT j.value FROM ops, json_each(op,'$.related_ids') j
   UNION SELECT id FROM tasks WHERE deleted_at IS NULL AND group_uid IN
-    (SELECT json_extract(op,'$.group_id') FROM ops WHERE lower(trim(json_extract(op,'$.action')))='archive_group')
+    (SELECT json_extract(op,'$.group_id') FROM ops WHERE action='archive_group')
 ),
-tracked AS (SELECT id,uid,updated_at,updated_by,deleted_at,group_uid FROM tasks WHERE id IN watched)
+tracked AS (SELECT id,uid,updated_at,updated_by,deleted_at,group_uid FROM tasks WHERE id IN watched),
+paths(uid) AS (
+  SELECT uid FROM tracked
+  UNION SELECT l.target FROM paths p JOIN agent_links l ON l.source=p.uid AND l.kind='parent_uid'
+)
 SELECT '任务 #' || id AS label, json_array(uid,updated_at,updated_by,deleted_at) AS version FROM tracked
+UNION ALL
+SELECT '层级编号 #' || c.id, json_array(p.id,p.uid,s.slot)
+FROM paths a JOIN agent_links l ON l.source=a.uid AND l.kind='parent_uid'
+JOIN tasks c ON c.uid=l.source JOIN tasks p ON p.uid=l.target
+JOIN task_child_slots s ON s.parent_uid=p.uid AND s.child_uid=c.uid
+UNION ALL
+-- A child moved in and back out still reserves its number.
+SELECT '子任务编号 #' || p.id, json_array(
+  (SELECT max(slot) FROM task_child_slots WHERE parent_uid=p.uid),
+  (SELECT json_group_array(json_array(c.id,s.slot) ORDER BY c.id)
+     FROM ops o JOIN tasks c ON c.id=o.id
+     JOIN task_child_slots s ON s.parent_uid=p.uid AND s.child_uid=c.uid WHERE o.parent=p.id)
+) FROM tasks p WHERE p.id IN (SELECT parent FROM ops)
 UNION ALL
 SELECT '任务组 ' || uid, json_array(updated_at,updated_by) FROM task_groups WHERE uid IN (
   SELECT group_uid FROM tracked UNION SELECT json_extract(op,'$.group_id') FROM ops
@@ -36,5 +73,5 @@ SELECT '任务组 ' || uid, json_array(updated_at,updated_by) FROM task_groups W
 UNION ALL
 SELECT '复用备注 #' || t.id, json_group_array(json_array(n.uid,n.updated_at,n.updated_by) ORDER BY n.uid)
 FROM tracked t JOIN task_comments n ON n.task_uid=t.uid
-WHERE n.reusable=1 AND n.deleted_at IS NULL AND t.id IN evidence
+WHERE n.reusable=1 AND n.deleted_at IS NULL AND t.uid IN (SELECT uid FROM evidence)
 GROUP BY t.id

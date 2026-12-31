@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Preconditions {
@@ -60,16 +59,19 @@ pub fn fingerprint(ops: &[AgentBatchOp]) -> String {
     digest(&serde_json::Value::Array(fields).to_string())
 }
 
+pub(crate) fn canonical_ops(ops: &[AgentBatchOp]) -> String {
+    let mut input = json!(ops);
+    for (i, op) in ops.iter().enumerate() {
+        input[i]["action"] = json!(op.action.trim().to_ascii_lowercase());
+    }
+    input.to_string()
+}
+
 pub fn preconditions(conn: &Connection, ops: &[AgentBatchOp]) -> Result<Preconditions, String> {
-    static SQL: OnceLock<String> = OnceLock::new();
-    let sql = SQL.get_or_init(|| {
-        include_str!("../../agent/batch-versions.sql").replace(
-            "/* task-edges.sql */",
-            include_str!("../../agent/task-edges.sql"),
-        )
-    });
-    let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
-    let input = serde_json::to_string(ops).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare_cached(include_str!("../../agent/batch-versions.sql"))
+        .map_err(|e| e.to_string())?;
+    let input = canonical_ops(ops);
     let rows = stmt
         .query_map([input], |r| {
             Ok((r.get(0)?, digest(&r.get::<_, String>(1)?)))
