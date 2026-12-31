@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { getDbPath, getDiscoveryPath } from "./paths.mjs";
-import { hasLinks } from "./planning.mjs";
+import { hasLinks, proposalAction } from "./planning.mjs";
 import { StandaloneAgentServer } from "./standalone-server.mjs";
 
 const ENDPOINT_VERIFY_TTL_MS = 30_000;
@@ -12,6 +12,7 @@ function capabilities(health) {
     agentReads: health.agent_reads, previewPages: health.preview_pages, guardedBatches: health.guarded_batches,
     historyReads: health.history_reads, changeFeed: health.change_feed, handoffs: health.handoffs,
     duplicateTitles: health.duplicate_titles, accessPolicy: health.access_policy,
+    restoreProposals: health.restore_proposals === true,
   };
 }
 
@@ -20,6 +21,13 @@ function capabilities(health) {
 function checkBridgeSupport(endpoint, path, body) {
   const [route, search] = path.split("?");
   const query = new URLSearchParams(search);
+  if (route === "/v1/popup" && Array.isArray(body?.proposals)) {
+    for (const proposal of body.proposals) {
+      if (proposalAction(proposal) === "restore" && !endpoint.restoreProposals) {
+        throw new Error("UNSUPPORTED 当前 Bridge 不支持恢复提案，请升级并重启桌面应用或独立服务。");
+      }
+    }
+  }
   if (!endpoint.accessPolicy && route === "/v1/access") {
     throw new Error("UNSUPPORTED 当前 Bridge 不支持接入权限，请升级并重启。");
   }
@@ -292,7 +300,7 @@ export class EisenhowerBridgeClient {
       historyReads: true,
       changeFeed: true,
       handoffs: true,
-      duplicateTitles: true, accessPolicy: true,
+      duplicateTitles: true, accessPolicy: true, restoreProposals: true,
     };
     this.endpointVerifiedAt = Date.now();
     return this.endpoint;

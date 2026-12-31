@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { explainBlockers, findDuplicates } from "./insight-queries.mjs";
 import { statuses } from "./workspace.mjs";
+import { proposalActions } from "./planning.mjs";
 import { draftHistory, similarCompleted, suggestedSteps } from "./history.mjs";
 import { getBindingStatus } from "./bind.mjs";
 import { EisenhowerBridgeClient } from "./bridge-client.mjs";
@@ -32,7 +33,7 @@ function linkSchema(batch) {
 
 const statusField = { type: "string", enum: statuses };
 const groupField = { type: ["string", "null"], description: "任务组 UID，null 移出，@new 指本批前面 create_group 创建的组。" };
-const workspaceActions = ["create_group", "archive_group", "add_note", "set_status", "move_to_group"];
+const mutationActions = Object.keys(proposalActions);
 const workspaceFields = {
   status: statusField, group_id: groupField,
   archived: { type: "boolean", description: "归档已完成或已取消的任务，传 false 恢复。也用于 archive_group。" },
@@ -73,7 +74,7 @@ const batchInput = {
         properties: {
           action: {
             type: "string",
-            enum: ["create", "update", "move", "complete", "delete", "restore", ...workspaceActions],
+            enum: mutationActions,
           },
           id: { type: "integer", description: "update/move/complete/delete/restore 时的目标任务 ID" },
           title: { type: "string" },
@@ -500,7 +501,7 @@ const TOOLS = [
   {
     name: "eisenhower_propose_changes",
     description:
-      "先查重，将 Agent 整理的任务变更提案（新增/修改/移动/完成/删除）弹出到迷你小窗口，让用户勾选、微调象限与标题后一键落库，并把最终应用的任务与用户附言回传给 Agent。",
+      "先查现有任务，新增前查重。将新增、修改、移动、完成、删除或恢复提案送到小窗，由用户预演并确认。restore 只按 task_id 从回收站恢复原任务，不修改标题。",
     inputSchema: {
       type: "object",
       required: ["proposals"],
@@ -515,8 +516,8 @@ const TOOLS = [
             required: ["action"],
             properties: {
               id: { type: "string" },
-              action: { type: "string", enum: ["create", "update", "move", "complete", "delete", ...workspaceActions] },
-              task_id: { type: "integer", description: "update/move/complete/delete 时必填" },
+              action: { type: "string", enum: mutationActions },
+              task_id: { ...taskId, description: "update/move/complete/delete/restore 时必填。恢复时传回收站中原任务的整数 id，新增时省略。" },
               title: { type: "string" },
               description: { type: "string" },
               quadrant: { type: "integer", enum: [1, 2, 3, 4] },
@@ -970,7 +971,7 @@ export async function executeTool(client, name, args = {}) {
         body: {
           mode: "review",
           title: args.title || "确认 Agent 提议的任务变更",
-          message: args.message || "请勾选并按需调整象限或标题，点击确认后将同步入库并回复 Agent。",
+          message: args.message || "请勾选要应用的提案，预演并核对全部影响后再确认。",
           proposals: args.proposals,
           wait,
           timeout_ms: args.timeout_ms,

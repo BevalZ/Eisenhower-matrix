@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import proposalActions from "../agent/proposal-actions.json";
 import { compareTasks } from "./ordering";
 import { matchesTaskTerm, numberOf, parentNumber, taskNumber } from "./taskNumber";
 import {
@@ -11,7 +12,6 @@ import {
   type AgentPopupSubmission,
   type AgentPopupSubmitInput,
   type AgentProposal,
-  type AgentProposalAction,
   type PreviewResult,
   type Quadrant,
   type Task,
@@ -55,11 +55,15 @@ export function clampQuadrant(q: unknown, fallback: Quadrant = 2): Quadrant {
   return fallback;
 }
 
-const VALID_ACTIONS = new Set<AgentProposalAction>(["create", "update", "complete", "delete", "move", "add_note", "set_status", "move_to_group", "create_group", "archive_group"]);
-
 export function normalizeProposal(raw: Partial<AgentProposal>, index: number): AgentProposal {
-  const action: AgentProposalAction =
-    raw.action && VALID_ACTIONS.has(raw.action) ? raw.action : "create";
+  const { action = "create" } = raw;
+  if (typeof action !== "string" || !Object.prototype.hasOwnProperty.call(proposalActions, action)) {
+    throw new Error("不支持的提案操作，请核对 action 或升级小窗。");
+  }
+  if (action === "restore" && (!Number.isSafeInteger(raw.task_id) || (raw.task_id ?? 0) < 1)) {
+    throw new Error("恢复提案需要原任务的整数 task_id。");
+  }
+  if (action === "create" && raw.task_id != null) throw new Error("新增提案不能指定 task_id，请核对操作。");
   const imp = raw.importance_score;
   const urg = raw.urgency_score;
   const scored = imp != null && urg != null;

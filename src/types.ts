@@ -1,3 +1,5 @@
+import type proposalActions from "../agent/proposal-actions.json";
+
 export type Quadrant = 1 | 2 | 3 | 4;
 
 export interface TaskLinks<T = number> {
@@ -210,7 +212,7 @@ export interface LearningStats {
 
 export type AgentPopupMode = "board" | "focus" | "review" | "pick";
 
-export type AgentProposalAction = "create" | "update" | "complete" | "delete" | "move" | "set_status" | "add_note" | "move_to_group" | "create_group" | "archive_group";
+export type AgentProposalAction = keyof typeof proposalActions;
 
 export interface AgentBridgeStatus {
   running: boolean;

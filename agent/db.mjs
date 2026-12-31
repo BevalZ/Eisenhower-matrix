@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fingerprint, lookupReceipt, preconditions, previewPage, verify } from "./batch-guard.mjs";
-import { attachPlans, planReader, buildPlans, hasLinks, previewChanges, registerRef, writeLinks } from "./planning.mjs";
+import { attachPlans, planReader, buildPlans, hasLinks, previewChanges, proposalAction, registerRef, writeLinks } from "./planning.mjs";
 
 import { addAgentNote, applyFields, archiveGroup, createGroup, initFields, isActionable, nextStatus, statuses } from "./workspace.mjs";
 
@@ -1022,8 +1022,8 @@ export class AgentTaskDb {
 
   // Use exactly the same sparse patch for review previews and accepted proposals.
   proposalOps(proposals) {
-    return proposals.map(({ id: _proposalId, task_id, action = "create", ...fields }) => {
-      const op = { ...fields, action, id: task_id };
+    return proposals.map(({ id: _proposalId, task_id, action, ...fields }) => {
+      const op = { ...fields, action: proposalAction({ action, task_id }), id: task_id };
       for (const key of ["description", "quadrant", "priority", "done"]) {
         if (op[key] == null) delete op[key];
       }

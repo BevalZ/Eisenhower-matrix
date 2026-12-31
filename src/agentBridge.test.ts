@@ -58,10 +58,20 @@ describe("agentBridge pure helpers", () => {
     expect(payload.proposals[0].id).toBe("p-1");
     expect(payload.proposals[0].priority).toBe(70);
 
-    const invalid = normalizeProposal({ action: "unknown" as never, quadrant: 99 as never }, 2);
-    expect(invalid.action).toBe("create");
-    expect(invalid.quadrant).toBe(2);
-    expect(invalid.id).toBe("p-3");
+    const legacy = normalizeProposal({ quadrant: 99 as never }, 2);
+    expect(legacy.action).toBe("create");
+    expect(legacy.quadrant).toBe(2);
+    expect(legacy.id).toBe("p-3");
+  });
+
+  it("keeps restore proposals with and without a title distinct from new tasks", () => {
+    for (const title of ["仅作提示", undefined]) {
+      const proposal = normalizeProposal({ action: "restore", task_id: 43, title }, 0);
+      expect(proposal).toMatchObject({ action: "restore", task_id: 43, title: title ?? "",
+        quadrant: null, priority: null, description: null });
+    }
+    expect(() => normalizeProposal({ action: "unknown" as never, title: "不能误建" }, 0)).toThrow(/不支持的提案操作/);
+    expect(() => normalizeProposal({ action: "create", task_id: 43, title: "不能误建" }, 0)).toThrow(/task_id/);
   });
 
   it("filters popup tasks by quadrant, overdue, taskIds, done state and search query", () => {

@@ -11,6 +11,7 @@ import { resumeHandoff, saveHandoff } from "./handoffs.mjs";
 import { changes } from "./changes.mjs";
 import { duplicateTitles, reviewDuplicates, brief, readCollection, snapshot } from "./reads.mjs";
 import { AgentTaskDb } from "./db.mjs";
+import { proposalAction, proposalActions } from "./planning.mjs";
 import { commitReview, freshSession, sessionStatus } from "./reviews.mjs";
 import { getDbPath } from "./paths.mjs";
 import { fetchLatestRelease, savePendingUpdateToDb } from "./updater.mjs";
@@ -198,6 +199,7 @@ function fallbackPopupHtml() {
   </div>
 <script type="module">
 ${fs.readFileSync(new URL("./preview-labels.mjs", import.meta.url), "utf8")}
+const proposalActions = ${JSON.stringify(proposalActions)};
 const params = new URLSearchParams(location.search);
 const token = params.get("token") || "";
 const headers = { "Content-Type": "application/json", Authorization: "Bearer " + token };
@@ -298,7 +300,9 @@ function render() {
       const div = document.createElement("div");
       div.className = "card";
       div.innerHTML = '<input type="checkbox" checked data-p="' + i + '"><div class="proposal"><span></span></div>';
-      const parts = [p.action, p.task_id && label(p.task_id), p.title, p.ref && "@" + p.ref,
+      const parts = p.action === "restore"
+        ? [proposalActions.restore, label(p.task_id), p.title, "原标题以预演为准", p.reason]
+        : [proposalActions[p.action], p.task_id && label(p.task_id), p.title, p.ref && "@" + p.ref,
         p.description, p.quadrant && "Q" + p.quadrant, p.priority != null && "优先级 " + p.priority,
         p.due_at !== undefined && (p.due_at == null ? "清除截止时间" : "截止 " + new Date(p.due_at).toLocaleString()),
         p.recurrence !== undefined && (p.recurrence || "清除周期"),
@@ -608,15 +612,15 @@ export class StandaloneAgentServer {
   serveStatic(parsedUrl, res) {
     const indexPath = path.join(this.distDir, "index.html");
     const indexStat = statFileSync(indexPath);
-    if (!indexStat || !indexStat.isFile()) {
+    const serveFallback = () => {
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Content-Length": FALLBACK_POPUP_BUFFER.length,
         "Cache-Control": "no-cache",
       });
       res.end(FALLBACK_POPUP_BUFFER);
-      return;
-    }
+    };
+    if (!indexStat?.isFile()) return serveFallback();
 
     const reqPath = parsedUrl.pathname === "/" ? "/index.html" : parsedUrl.pathname;
     const safePath = path.normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, "");
@@ -643,6 +647,10 @@ export class StandaloneAgentServer {
     }
 
     const isHtml = entry.contentType.startsWith("text/html");
+    // A source installation can retain an older dist/ after updating the Agent.
+    if (isHtml && parsedUrl.searchParams.get("mode") === "agent-popup" &&
+        this.currentPopup.proposals.some(p => p.action === "restore") &&
+        !entry.content.includes("data-restore-proposals")) return serveFallback();
     const cacheControl = isHtml
       ? "no-cache"
       : parsedUrl.pathname.startsWith("/assets/")
@@ -742,6 +750,7 @@ export class StandaloneAgentServer {
         task_workspace: true,
         guarded_batches: true,
         preview_pages: true,
+        restore_proposals: true,
         history_reads: true,
         change_feed: true,
         handoffs: true,
@@ -903,7 +912,7 @@ export class StandaloneAgentServer {
       const proposals = Array.isArray(body.proposals)
         ? body.proposals.map((p, idx) => ({
             id: p.id || `p-${idx + 1}`,
-            action: p.action || "create",
+            action: proposalAction(p),
             task_id: p.task_id ?? null,
             title: p.title ?? "",
             description: p.description ?? null,

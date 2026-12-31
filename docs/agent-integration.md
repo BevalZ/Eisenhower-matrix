@@ -25,7 +25,7 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 }
 ```
 
-**版本范围**　本文以[桌面版 v3.13.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.0) 为准。此版本新增接入权限、精简简报、一致分页、增量读取、工作交接、持久回执、跨页预演、阻塞链解释和查重。升级时，请同时更新 Bridge、MCP、CLI 和 Skill。当前服务的能力以 `/v1/health` 为准。
+**版本范围**　本文以[桌面版 v3.13.1](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.13.1) 为准。v3.13.1 支持[从回收站恢复任务的提案](#从回收站恢复任务)。v3.13.0 新增接入权限、精简简报、一致分页、增量读取、工作交接、持久回执、跨页预演、阻塞链解释和查重。升级时，请同时更新 Bridge、MCP、CLI 和 Skill。当前服务的能力以 `/v1/health` 为准。
 
 ### 本机接入权限
 
@@ -74,7 +74,7 @@ Eisenhower Matrix 现已升级为 **Agent 友好型四象限任务管理器**，
 | `eisenhower_get_learning_stats` | 查看分类纠偏统计 |
 | `eisenhower_restore_tasks` | 按编号恢复已删除任务 |
 | `eisenhower_open_popup` | **直接弹出迷你交互小窗口**（支持 `board`/`focus`/`pick`/`review`，`wait: true` 可同步等待用户操作并返回结果） |
-| `eisenhower_propose_changes` | **对话提案人机协同**：将 Agent 整理的新增/修改/移动/完成/删除提案弹到小窗口让用户勾选微调，确认后自动入库并把最终结果与用户附言返给 Agent |
+| `eisenhower_propose_changes` | 在小窗审核新增、修改、移动、完成、删除和恢复等提案。用户预演并确认后回传结果与附言 |
 | `eisenhower_poll_events` | 拉取用户在小窗口主动发给 Agent 的消息、选中的任务和历史提交事件 |
 | `eisenhower_close_popup` | 关闭/隐藏迷你小窗口 |
 | `eisenhower_check_update` | 直接检查官方 GitHub Releases 最新版本，发现更新时自动写入缓存供下次启动提示 |
@@ -217,6 +217,21 @@ eisenhower_draft_history(mode="split", source_id=1, target_task_id=5, source_ids
 ```
 
 上面的操作可以交给 `eisenhower_preview_changes`。备注类型为 `progress`、`decision` 或 `retrospective`，默认仅在详情展示。移出任务组传 `group_id=null`。无活跃成员时可用 `archive_group` 归档，传 `archived=false` 恢复。单项归档用 `update` 设置 `archived=true`，只允许完成或取消的任务。
+
+### 从回收站恢复任务
+
+先用 `eisenhower_list_tasks(deleted_only=true)` 查找原任务，确认所在组和标题。在允许提案的模式下，将查询返回的整数 `id` 填到 `task_id`，再把下面的参数传给 `eisenhower_propose_changes`。示例中的 43 换成实际编号。
+
+```json
+{
+  "proposals": [{"action": "restore", "task_id": 43}],
+  "wait": true
+}
+```
+
+小窗标为「恢复」。预演显示原任务的层级编号和实际标题。提案的 `title` 仅供识别，可省略。恢复不改名，不分配新编号，也不能同时设置任务关系。确认后用回执的 `applied_task_ids` 核对原任务。使用 CLI 时可运行 `node agent/cli.mjs popup --proposals '[{"action":"restore","task_id":43}]' --wait`。
+
+v3.13.1 起，桌面和独立服务在 `/v1/health` 返回 `restore_proposals: true`。缺少该标记时，新版 MCP 和 CLI 会拒绝送审并返回 `UNSUPPORTED`。旧版桌面若把恢复显示成「新增」，请取消，升级并重启桌面应用、独立服务和外部 Agent。不要自动改走直接写入。新增提案请省略 `task_id`，未识别的动作会被拒绝。
 
 ### 确认、冲突与迟到的回复
 

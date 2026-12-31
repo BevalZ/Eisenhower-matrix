@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { duplicateIndex } from "../../agent/insights.mjs";
+import proposalActions from "../../agent/proposal-actions.json";
 import { numberOf, parentNumber, taskNumber } from "../taskNumber";
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import BatchPreview from "./BatchPreview.vue";
@@ -60,19 +61,6 @@ const quickAdd = reactive<{ open: boolean; title: string; quadrant: Quadrant; bu
 });
 
 const QUADRANTS: Quadrant[] = [1, 2, 3, 4];
-
-const ACTION_LABELS: Record<AgentProposal["action"], string> = {
-  create: "新增",
-  set_status: "改状态",
-  add_note: "添加备注",
-  create_group: "创建任务组",
-  archive_group: "归档或恢复组",
-  move_to_group: "移组",
-  update: "更新",
-  move: "移动",
-  complete: "完成",
-  delete: "删除",
-};
 
 const canEditBoard = computed(() => {
   const access = payload.value.access;
@@ -634,7 +622,7 @@ onUnmounted(() => {
           <div class="proposal-top">
             <label class="check-wrap">
               <input v-model="item.accepted" type="checkbox" />
-              <span class="action-tag" :class="`act-${item.action}`">{{ mergeTargets.has(item.id) ? '仅更新标题' : ACTION_LABELS[item.action] }}</span>
+              <span class="action-tag" :class="`act-${item.action}`">{{ mergeTargets.has(item.id) ? '仅更新标题' : proposalActions[item.action] }}</span>
               <span v-if="item.task_id">#{{ number(item.task_id) }}</span>
               <span v-if="item.ref" class="ref-label">@{{ item.ref }}</span>
             </label>
@@ -677,7 +665,8 @@ onUnmounted(() => {
             </div>
             <button type="button" class="link-btn" @click="item.accepted = !item.accepted">{{ item.accepted ? '跳过本条' : '仍然新增' }}</button>
           </details>
-          <template v-if="!mergeTargets.has(item.id)">
+          <p v-if="item.action === 'restore'" class="proposal-links">{{ item.title || '从回收站恢复原任务' }} · 原标题以预演为准</p>
+          <template v-else-if="!mergeTargets.has(item.id)">
           <p v-if="item.task_id && !item.title" class="proposal-links">{{ taskIndex.get(item.task_id)?.title }}</p>
           <p v-if="item.note" class="proposal-desc">{{ item.note.body }}{{ item.note.reusable ? ' · 供复用参考' : '' }}</p>
           <p v-if="item.status" class="proposal-links">状态 · {{ statusNames[item.status] }}</p>
@@ -1319,7 +1308,7 @@ fieldset.review-panel { border: 0; min-width: 0; padding: 0; margin: 0; }
   color: var(--primary);
 }
 
-.action-tag.act-complete { background: var(--success-light); color: var(--success); }
+.action-tag.act-complete, .action-tag.act-restore { background: var(--success-light); color: var(--success); }
 .action-tag.act-delete { background: var(--danger-light); color: var(--danger); }
 .action-tag.act-move { background: var(--warning-light); color: var(--warning); }
 

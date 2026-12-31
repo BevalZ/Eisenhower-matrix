@@ -22,8 +22,9 @@ it("删除和恢复历史来源时，用预演里的层级编号解释副本变�
   const source = { id: 2, title: "原步骤", before: state("1.10"), after: null };
   const copy = { id: 4, title: "当前步骤", before: state("3.1", 2), after: state("3.1") };
   expect(await review([source, copy])).toContain("历史来源 #1.10 将不可见");
-  expect(await review([source, copy].map(c => ({ ...c, before: c.after, after: c.before }))))
-    .toContain("历史来源 #1.10 将恢复可见");
+  const restored = await review([source, copy].map(c => ({ ...c, before: c.after, after: c.before })));
+  expect(restored).toContain("恢复 #1.10 · 原步骤");
+  expect(restored).toContain("历史来源 #1.10 将恢复可见");
 });
 
 it("移动时保留新旧编号，来源不变时不提示来源变动", async () => {

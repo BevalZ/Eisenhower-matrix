@@ -806,6 +806,7 @@ fn open_agent_popup(
     state: tauri::State<AppState>,
 ) -> Result<AgentPopupPayload, String> {
     let mut next = payload.unwrap_or_default();
+    agent::validate_proposals(&next.proposals)?;
     let policy=agent::access::Policy::current(&state.db)?;
     next.access=Some(policy.describe(&state.db,false)?);
     if policy.limited() {next.session_id=format!("{}{}",policy.prefix,uuid::Uuid::new_v4());}

@@ -33,6 +33,7 @@ mod desktop {
         ("reads.mjs", include_str!("../../agent/reads.mjs")),
         ("db.mjs", include_str!("../../agent/db.mjs")),
         ("planning.mjs", include_str!("../../agent/planning.mjs")),
+        ("proposal-actions.json", include_str!("../../agent/proposal-actions.json")),
         ("preview-labels.mjs", include_str!("../../agent/preview-labels.mjs")),
         ("reusable-notes.sql", include_str!("../../agent/reusable-notes.sql")),
         ("workspace.sql", include_str!("../../agent/workspace.sql")),
@@ -424,7 +425,7 @@ mod desktop {
             for entry in std::fs::read_dir(source).unwrap() {
                 let path = entry.unwrap().path();
                 let name = path.file_name().unwrap().to_str().unwrap();
-                if name.ends_with(".sql") || (name.ends_with(".mjs") && !name.ends_with(".test.mjs")) {
+                if name == "proposal-actions.json" || name.ends_with(".sql") || (name.ends_with(".mjs") && !name.ends_with(".test.mjs")) {
                     let bundled = BUNDLED_FILES.iter().find(|(file, _)| *file == name);
                     let (_, content) = bundled.unwrap_or_else(|| panic!("Missing Agent file: {name}"));
                     assert_eq!(*content, std::fs::read_to_string(&path).unwrap(), "{name}");

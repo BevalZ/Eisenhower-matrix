@@ -81,7 +81,8 @@ description: 通过 Eisenhower Matrix 查询待办、调研项目进展、梳理
    - `eisenhower_get_learning_stats`：获取用户的分类纠偏学习画像（总纠偏次数、命中率、重要性/紧急性偏差及最近 10 条纠偏明细），用于对齐个人优先级标准。
    - `eisenhower_list_tasks`：精确筛选与排序任务列表，支持 `quadrant`、`done`、`include_done`、`overdue`、`has_due`、`recurring`、`tag` / `tags`、`due_after` / `due_before`、`due_within_hours`、`created_after` / `created_before`、`completed_after` / `completed_before`、`deleted_only`、`include_deleted`、`sort`（`priority` / `due_asc` / `created_desc` / `created_asc` / `completed_desc`）、`q`、`ids`、`limit`。默认仅返回未完成任务；按 `completed_after`/`completed_before` 复盘已完成任务时若省略 `done` 会自动查已完成项。
    - `eisenhower_get_stats`：轻量级基础统计（完成率、各象限分布、近 7 天趋势、逾期数）。
-   - `eisenhower_propose_changes`（核心）：把从对话整理的 `create` / `update` / `move` / `complete` / `delete` 提案推送到**置顶迷你小窗口**，让用户勾选与微调象限后一键落库并把最终结果与附言同步回传给 Agent（默认 `wait: true`，支持 `recurrence`）。
+   - 用 `eisenhower_propose_changes` 送审 `create`、`update`、`move`、`complete`、`delete`、`restore` 等提案。用户勾选并预演后确认，默认等待回复。
+   - 从回收站恢复时，先用 `eisenhower_list_tasks(deleted_only=true)` 核对原任务。把整数 `id` 填到提案的 `task_id`，例如 `{"action":"restore","task_id":43}`。无需标题。遇到 `UNSUPPORTED` 或预演显示「新增」时停止，提示用户取消并升级桌面和 Agent，不能改用新增或自动直接写入。
    - `eisenhower_open_popup`：弹出迷你小窗口支持 `board`（浏览/速记）、`focus`（聚焦指定象限或任务）、`pick`（让用户多选任务并附言回传给 Agent）、`review`（审核提案）。
    - `eisenhower_batch_mutate`：在单次 SQLite 原子事务中批量执行最多 100 条混合操作（`create`/`update`/`move`/`complete`/`delete`/`restore`），用户明确授权批量整理时优先使用，省轮次且失败自动回滚。
    - `eisenhower_create_tasks` / `eisenhower_update_task` / `eisenhower_reorder_tasks` / `eisenhower_delete_task` / `eisenhower_restore_tasks`：用户明确授权直接执行时，创建/更新（支持 `recurrence` 与 `tags`）、排序、软删除或从回收站恢复任务。

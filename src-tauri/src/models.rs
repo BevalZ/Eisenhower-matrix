@@ -799,7 +799,7 @@ where
 pub struct AgentProposal {
     #[serde(default)]
     pub id: String,
-    /// "create" | "update" | "complete" | "delete" | "move"
+    /// Validated against the shared agent/proposal-actions.json action names.
     #[serde(default = "default_proposal_action")]
     pub action: String,
     #[serde(default)]

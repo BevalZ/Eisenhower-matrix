@@ -127,7 +127,7 @@ pub(super) fn commit(
         return Err("无效的审核操作".into());
     }
     let ops = if action == "submitted" {
-        proposal_ops(&input.accepted_proposals)
+        proposal_ops(&input.accepted_proposals)?
     } else {
         Vec::new()
     };

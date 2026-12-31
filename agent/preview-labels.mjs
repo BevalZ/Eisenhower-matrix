@@ -14,6 +14,7 @@ export function previewLabels(preview, tasks) {
     const from = before?.display_id;
     const to = after?.display_id;
     if (provisional.has(id)) return to?.includes(".") ? "新增 #" + to : "新增";
+    if (!before && after) return "恢复 #" + (to || id);
     if (from && to && from !== to) return "#" + from + " → #" + to;
     return "#" + (to || from || id);
   }

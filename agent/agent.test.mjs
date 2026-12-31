@@ -1227,7 +1227,7 @@ test("bundled MCP and update checks use the desktop version without a source che
   const installed = path.join(dir, "agent");
   fs.mkdirSync(installed);
   for (const file of fs.readdirSync(__dirname)) {
-    if ((file.endsWith(".mjs") && !file.endsWith(".test.mjs")) || file.endsWith(".sql")) {
+    if ((file.endsWith(".mjs") && !file.endsWith(".test.mjs")) || file.endsWith(".sql") || file === "proposal-actions.json") {
       fs.copyFileSync(path.join(__dirname, file), path.join(installed, file));
     }
   }
@@ -2145,6 +2145,12 @@ test("EisenhowerBridgeClient skips redundant /v1/health probes and auto-reconnec
     await assert.rejects(executeTool(client, "eisenhower_get_triage", { group_id: "example" }), /不支持简报/);
     await assert.rejects(client.call("/v1/context?group_id=example"), /不支持简报/);
     await assert.rejects(executeTool(client, "eisenhower_open_popup", { task_notes: { 1: "注意" } }), /不支持精简分页/);
+    await assert.rejects(executeTool(client, "eisenhower_propose_changes", {
+      proposals: [{ action: "restore", task_id: 1, title: "不能误建" }], wait: false,
+    }), /UNSUPPORTED.*恢复提案/);
+    await assert.rejects(client.call("/v1/popup", {
+      method: "POST", body: { proposals: [{ action: "restroe", title: "不能误建" }] },
+    }), /不支持的提案操作/);
     assert.equal(srv1.getHealthHits(), 1);
     assert.equal(srv1.getDataHits(), 3);
 
@@ -2347,6 +2353,13 @@ test("StandaloneAgentServer caches static files with stat revalidation and uses 
       submitRes.selected_tasks.map((t) => t.id),
       [batchRes.created[1].id, batchRes.created[0].id],
     );
+
+    // A stale dist/ may still have a popup that turns restore into create.
+    const open = await fetch(url + "/v1/popup", { method: "POST", headers,
+      body: JSON.stringify({ no_browser: true, proposals: [{ action: "restore", task_id: 1 }] }) });
+    assert.ok(open.ok);
+    const popup = await fetch(server.popupUrl());
+    assert.doesNotMatch(await popup.text(), /v2-updated/);
   } finally {
     await server.stop();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -2498,6 +2511,66 @@ test("links are durable, symmetric, removable and atomic even for mixed graph cy
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("MCP restore proposals keep the original task through preview, cancellation and confirmation", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const post = (route, body) => client.call("/v1/popup" + route, { method: "POST", body });
+  try {
+    const { result } = await handleRpcMessage(client, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const schema = result.tools.find(t => t.name === "eisenhower_propose_changes").inputSchema;
+    assert.ok(schema.properties.proposals.items.properties.action.enum.includes("restore"));
+    assert.equal((await client.call("/v1/health")).restore_proposals, true);
+    const db = client.standalone.db;
+    db.executeBatchOps([{ action: "create", title: "原任务", description: "保留", quadrant: 4 }]);
+    db.executeBatchOps([{ action: "delete", id: 1 }]);
+    for (const cancel of [true, false]) {
+      const { session_id } = await executeTool(client, "eisenhower_propose_changes", {
+        proposals: [{ id: "card-2", action: "restore", task_id: 1, ...(cancel ? {} : { title: "仅作提示" }) }],
+        no_browser: true, wait: false,
+      });
+      const { proposals } = await client.call("/v1/popup/state");
+      assert.equal(proposals[0].action, "restore");
+      const body = { session_id, accepted_proposals: proposals };
+      const preview = await post("/preview", body);
+      assert.deepEqual(preview.provisional_ids, []);
+      assert.equal(preview.changes[0].id, 1);
+      assert.equal(preview.changes[0].title, "原任务");
+      assert.equal(db.getTasks().length, 0);
+      const receipt = await post("/submit", { ...body, action: cancel ? "cancelled" : "submitted",
+        preconditions: preview.preconditions });
+      assert.deepEqual(receipt.applied_task_ids, cancel ? [] : [1]);
+      assert.equal(db.getTasks().length, cancel ? 0 : 1);
+    }
+    const task = db.getTask(1);
+    assert.deepEqual([task.title, task.description, task.quadrant], ["原任务", "保留", 4]);
+  } finally { await client.close(); }
+});
+
+test("invalid proposals cannot replace a pending review or turn a restore into a create", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  try {
+    await client.ensureConnected();
+    const server = client.standalone;
+    const post = async (route, body) => {
+      const res = await fetch(server.url + "/v1/popup" + route, {
+        method: "POST", headers: { Authorization: "Bearer " + server.token }, body: JSON.stringify(body),
+      });
+      const reply = await res.json();
+      if (!res.ok) throw new Error(reply.error);
+      return reply;
+    };
+    const original = await post("", { proposals: [{ title: "兼容省略操作" }], no_browser: true });
+    assert.equal(original.payload.proposals[0].action, "create");
+    for (const proposal of [{ action: "unknown" }, { action: "" }, { action: "restore" }, { action: "create", task_id: 1 }]) {
+      await assert.rejects(post("", { no_browser: true, proposals: [{ ...proposal, title: "不能误建" }] }), /提案|task_id/);
+    }
+    assert.equal(server.currentPopup.session_id, original.session_id);
+    const stale = { accepted_proposals: [{ action: "create", task_id: 1, title: "误认的恢复" }] };
+    await assert.rejects(post("/preview", stale), /task_id/);
+    await assert.rejects(post("/submit", stale), /task_id/);
+    assert.equal(server.db.getTasks().length, 0);
+  } finally { await client.close(); }
 });
 
 test("review keeps sparse updates, resolves selected refs, rolls back orphaned proposals and advertises MCP schemas", async () => {

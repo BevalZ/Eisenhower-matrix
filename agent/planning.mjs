@@ -3,6 +3,19 @@ import { isActionable } from "./workspace.mjs";
 
 const SCOPED_EDGES = fs.readFileSync(new URL("./scoped-edges.sql", import.meta.url), "utf8");
 const EDGES = fs.readFileSync(new URL("./task-edges.sql", import.meta.url), "utf8");
+export const proposalActions = JSON.parse(fs.readFileSync(new URL("./proposal-actions.json", import.meta.url), "utf8"));
+
+export function proposalAction({ action = "create", task_id }) {
+  if (typeof action !== "string" || !Object.hasOwn(proposalActions, action)) {
+    throw new Error("不支持的提案操作，请核对 action 或升级服务。");
+  }
+  if (action === "restore" && (!Number.isSafeInteger(task_id) || task_id < 1)) {
+    throw new Error("恢复提案需要原任务的整数 task_id。");
+  }
+  // Older popups could relabel a restore as create while retaining the target.
+  if (action === "create" && task_id != null) throw new Error("新增提案不能指定 task_id，请核对操作并升级小窗。");
+  return action;
+}
 
 export function hasLinks(input) {
   return ["parent_id", "depends_on_ids", "related_ids"].some((key) => input[key] !== undefined);

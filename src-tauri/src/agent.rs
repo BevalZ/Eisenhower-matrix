@@ -601,10 +601,31 @@ pub fn hide_popup_window() {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn hide_popup_window() {}
 
+pub(crate) fn validate_proposals(proposals: &[AgentProposal]) -> Result<(), String> {
+    static ACTIONS: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let actions = ACTIONS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../agent/proposal-actions.json"))
+            .expect("invalid proposal-actions.json")
+    });
+    for p in proposals {
+        if !actions.contains_key(&p.action) {
+            return Err("不支持的提案操作，请核对 action 或升级服务。".into());
+        }
+        if p.action == "restore" && p.task_id.unwrap_or(0) < 1 {
+            return Err("恢复提案需要原任务的整数 task_id。".into());
+        }
+        if p.action == "create" && p.task_id.is_some() {
+            return Err("新增提案不能指定 task_id，请核对操作并升级小窗。".into());
+        }
+    }
+    Ok(())
+}
+
 // Proposal IDs label cards, while task_id identifies the task to change.
 // Preview and submit must perform the very same sparse updates.
-fn proposal_ops(proposals: &[AgentProposal]) -> Vec<AgentBatchOp> {
-    proposals.iter().map(|p| AgentBatchOp {
+fn proposal_ops(proposals: &[AgentProposal]) -> Result<Vec<AgentBatchOp>, String> {
+    validate_proposals(proposals)?;
+    Ok(proposals.iter().map(|p| AgentBatchOp {
         action: p.action.clone(),
         task_id: p.task_id,
         title: Some(p.title.clone()),
@@ -619,11 +640,11 @@ fn proposal_ops(proposals: &[AgentProposal]) -> Vec<AgentBatchOp> {
         workspace: p.workspace.clone(),
         links: p.links.clone(),
         ..Default::default()
-    }).collect()
+    }).collect())
 }
 
 pub fn preview_proposals(db: &Db, proposals: &[AgentProposal], cursor: Option<&str>) -> Result<crate::planning::Preview, String> {
-    db.preview_agent_page(&proposal_ops(proposals), cursor)
+    db.preview_agent_page(&proposal_ops(proposals)?, cursor)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -892,6 +913,7 @@ async fn dispatch_bridge(
                 "task_workspace": true,
                 "guarded_batches": true,
                 "preview_pages": true,
+                "restore_proposals": true,
                 "agent_reads": true,
                 "history_reads": true,
                 "change_feed": true,
@@ -1124,13 +1146,17 @@ async fn dispatch_bridge(
             let session_id = if policy.limited() {
                 let conn = db.conn.lock().map_err(err_500)?;
                 if !input.proposals.is_empty() {
-                    policy.ops(&conn,&proposal_ops(&input.proposals),true).map_err(err_400)?;
+                    let ops = proposal_ops(&input.proposals).map_err(err_400)?;
+                    policy.ops(&conn, &ops, true).map_err(err_400)?;
                 }
                 let mut ids=input.task_ids.clone();
                 for key in input.task_notes.keys() {ids.push(key.parse::<i64>().map_err(err_400)?);}
                 policy.ids(&conn,&ids).map_err(err_400)?;
                 format!("{}{}",policy.prefix,uuid::Uuid::new_v4())
-            } else {reviews::open(db, &input.session_id).map_err(err_400)?};
+            } else {
+                validate_proposals(&input.proposals).map_err(err_400)?;
+                reviews::open(db, &input.session_id).map_err(err_400)?
+            };
             let payload = agent.set_popup_payload(AgentPopupPayload {
                 access: Some(policy.describe(db,false).map_err(err_400)?),
                 session_id,
@@ -1736,6 +1762,11 @@ mod tests {
         let ids = |arr: &Value| json!(arr.as_array().unwrap().iter()
             .map(|t| t["id"].as_i64().unwrap()).collect::<Vec<_>>());
         assert_eq!(call("GET", "/v1/health", Value::Null).await.unwrap()["task_planning"], true);
+        assert_eq!(call("GET", "/v1/health", Value::Null).await.unwrap()["restore_proposals"], true);
+        for invalid in [json!({"action":"unknown"}), json!({"action":"restore"}), json!({"action":"create","task_id":3})] {
+            let err = call("POST", "/v1/popup", json!({"proposals":[invalid]})).await.unwrap_err();
+            assert_eq!(err.0, "400 Bad Request");
+        }
         let result = call("POST", "/v1/tasks", fixture.clone()).await.unwrap();
         let tasks = &result["created"];
         assert_eq!(tasks[0]["plan"], fixture["first_plan"]);
@@ -1845,7 +1876,17 @@ mod tests {
         ] {
             assert!(call("POST", "/v1/tasks/preview", json!({"ops":[op]})).await.is_err());
         }
-        db.restore_tasks(&[3]).unwrap();
+        let accepted = json!([{"id":"card","action":"restore","task_id":3,"title":"仅作提示"}]);
+        let preview = call("POST", "/v1/popup/preview", json!({"accepted_proposals":accepted})).await.unwrap();
+        assert_eq!(preview["provisional_ids"], json!([]));
+        assert_eq!(preview["changes"][0]["id"], 3);
+        assert_eq!(preview["changes"][0]["title"], tasks[2]["title"]);
+        assert_eq!(db.get_deleted_tasks().unwrap().len(), 1);
+        let submission = call("POST", "/v1/popup/submit", json!({
+            "accepted_proposals":accepted,"preconditions":preview["preconditions"]
+        })).await.unwrap();
+        assert_eq!(submission["applied_task_ids"], json!([3]));
+        assert_eq!(db.get_tasks().unwrap().len(), tasks.as_array().unwrap().len());
         assert_eq!(db.get_task(4).unwrap().unwrap().plan.unwrap().blocked_by_ids, vec![3]);
     }
 

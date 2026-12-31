@@ -1,0 +1,13 @@
+{
+  "create": "新增",
+  "update": "更新",
+  "move": "移动",
+  "complete": "完成",
+  "delete": "删除",
+  "restore": "恢复",
+  "create_group": "创建任务组",
+  "archive_group": "归档或恢复组",
+  "add_note": "添加备注",
+  "set_status": "改状态",
+  "move_to_group": "移组"
+}
