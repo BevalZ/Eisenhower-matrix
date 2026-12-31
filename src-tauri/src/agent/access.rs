@@ -343,6 +343,49 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn deleting_or_restoring_a_source_requires_access_to_affected_copies() {
+        let db = Db::open_in_memory().unwrap();
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../agent/fixtures/access.json")).unwrap();
+        let apply = |ops: Value| {
+            db.execute_batch_ops(&serde_json::from_value::<Vec<_>>(ops).unwrap())
+                .unwrap()
+        };
+        let source_group = apply(fixture["setup"].clone()).created_group_ids[0].clone();
+        let copy_group = apply(fixture["outside"].clone()).created_group_ids[0].clone();
+        let source = db.get_task(3).unwrap().unwrap();
+        let copy = apply(json!([{
+            "action":"create","title":"新一轮资料","group_id":copy_group,
+            "origin_id":source.id,"origin_updated_at":source.updated_at
+        }]))
+        .created_ids[0];
+        let groups = json!([source_group, copy_group]);
+        for (action, before, after) in [
+            ("delete", Some(source.id), None),
+            ("restore", None, Some(source.id)),
+        ] {
+            let body: crate::agent::BatchOpsApiInput =
+                serde_json::from_value(json!({"ops":[{"action":action,"id":source.id}]})).unwrap();
+            set(&db, "direct", json!([source_group]));
+            assert!(db
+                .preview_agent_page(&body.ops, None)
+                .is_err_and(|e| e.contains("ACCESS_DENIED")));
+            assert!(commit(&db, &body).is_err_and(|e| e.contains("ACCESS_DENIED")));
+            assert_eq!(db.get_task(copy).unwrap().unwrap().origin_id, before);
+
+            set(&db, "direct", groups.clone());
+            let page = json!(db.preview_agent_page(&body.ops, None).unwrap());
+            assert_eq!(page["affected_count"], 2);
+            let change = &page["changes"][1];
+            assert_eq!(change["id"], copy);
+            assert_eq!(change["before"]["origin_id"], json!(before));
+            assert_eq!(change["after"]["origin_id"], json!(after));
+            commit(&db, &body).unwrap();
+            assert_eq!(db.get_task(copy).unwrap().unwrap().origin_id, after);
+        }
+    }
+
     #[tokio::test]
     async fn limited_access_filters_evidence_and_rejects_cross_group_writes() {
         let db = Arc::new(Db::open_in_memory().unwrap());

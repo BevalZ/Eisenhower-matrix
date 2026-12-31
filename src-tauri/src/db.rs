@@ -5225,6 +5225,99 @@ mod tests {
     }
 
     #[test]
+    fn moving_or_detaching_a_task_rechecks_grandchildren_before_renumbering() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch_ops(&workspace_ops("setup")).unwrap();
+        for (parent, change, before, after) in [
+            (
+                Some(5),
+                json!([{"action":"create","title":"新检查项","parent_id":2}]),
+                "1.1.1",
+                "5.1.1.1",
+            ),
+            (
+                None,
+                json!([{"action":"update","id":6,"title":"更改检查项"}]),
+                "5.1.1.1",
+                "1.1.1",
+            ),
+        ] {
+            let ops: Vec<AgentBatchOp> = serde_json::from_value(json!([
+                {"action":"update","task_id":1,"parent_id":parent}
+            ]))
+            .unwrap();
+            let preview = db.preview_batch_ops(&ops).unwrap();
+            execute_workspace(&db, change).unwrap();
+            let err = db
+                .commit_batch(&ops, Some(&preview.preconditions), None)
+                .unwrap_err();
+            assert!(err.contains("已变化"));
+            assert_eq!(find(&db, 6).display_id, before);
+            let fresh = db.preview_batch_ops(&ops).unwrap();
+            db.commit_batch(&ops, Some(&fresh.preconditions), None)
+                .unwrap();
+            assert_eq!(find(&db, 6).display_id, after);
+        }
+    }
+
+    #[test]
+    fn restore_rechecks_dependencies_that_became_visible_after_preview() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch_ops(&workspace_ops("setup")).unwrap();
+        for (id, other) in [(2, 3), (3, 2)] {
+            db.delete_tasks_batch(&[2, 3]).unwrap();
+            let ops: Vec<AgentBatchOp> =
+                serde_json::from_value(json!([{"action":"restore","id":id}])).unwrap();
+            let preview = db.preview_batch_ops(&ops).unwrap();
+            db.restore_tasks(&[other]).unwrap();
+            let err = db
+                .commit_batch(&ops, Some(&preview.preconditions), None)
+                .unwrap_err();
+            assert!(err.contains("已变化"));
+            assert_eq!(db.get_deleted_tasks().unwrap()[0].id, id);
+            let fresh = db.preview_batch_ops(&ops).unwrap();
+            db.commit_batch(&ops, Some(&fresh.preconditions), None)
+                .unwrap();
+            assert_eq!(find(&db, 3).plan.unwrap().blocked_by_ids, [2]);
+        }
+    }
+
+    #[test]
+    fn split_of_a_grandchild_rechecks_reusable_notes_on_the_historical_root() {
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch_ops(&workspace_ops("setup")).unwrap();
+        execute_workspace(
+            &db,
+            json!([{"action":"update","id":3,"parent_id":2,"depends_on_ids":[]}]),
+        )
+        .unwrap();
+        db.execute_batch_ops(&workspace_ops("finish")).unwrap();
+        let ops: Vec<AgentBatchOp> = serde_json::from_value(json!([{
+            "action":"create","title":"核对清单","parent_id":5,
+            "origin_id":3,"origin_updated_at":find(&db,3).updated_at,
+            "target_id":5,"target_updated_at":find(&db,5).updated_at
+        }]))
+        .unwrap();
+        let preview = db.preview_batch_ops(&ops).unwrap();
+        execute_workspace(
+            &db,
+            json!([{"action":"add_note","id":1,"note":{"body":"暂停发布","reusable":true}}]),
+        )
+        .unwrap();
+        let err = db
+            .commit_batch(&ops, Some(&preview.preconditions), None)
+            .unwrap_err();
+        assert!(err.contains("复用备注 #1"));
+        let fresh = db.preview_batch_ops(&ops).unwrap();
+        db.commit_batch(&ops, Some(&fresh.preconditions), None)
+            .unwrap();
+        assert_eq!(find(&db, 6).origin_id, Some(3));
+    }
+
+    #[test]
     fn history_resolves_forward_dependencies_in_the_same_transaction() {
         use serde_json::json;
         let db = Db::open_in_memory().unwrap();

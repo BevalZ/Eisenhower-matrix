@@ -336,5 +336,19 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, [1, 2, 3, 5]);
         assert_eq!(words("𠮷野家 v2"), ["𠮷野", "野家"]);
+
+        let copies = json!([
+            {"action":"create","title":"本轮验收","parent_id":5,"ref":"parent"},
+            {"action":"create","title":"校验","parent_id":"@parent",
+             "origin_id":3,"origin_updated_at":db.get_task(3).unwrap().unwrap().updated_at}
+        ]);
+        db.execute_batch_ops(&serde_json::from_value::<Vec<_>>(copies).unwrap())
+            .unwrap();
+        let repeated = reads::snapshot(&db, |c| scope(c, &input)).unwrap();
+        assert!(repeated["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["origin_id"] == 3 && row["plan"]["parent_id"] == 6));
     }
 }

@@ -2939,6 +2939,250 @@ test("guarded batches reject stale inbound links and dates, replay committed IDs
   } finally { await client.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("review rejects newly added grandchildren before a move can silently renumber a second page", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const post = (path, body) => client.call("/v1/" + path, { method: "POST", body });
+  try {
+    await post("tasks/batch", { ops: [
+      { action: "create", title: "上架", ref: "root" },
+      { action: "create", title: "验收", parent_id: "@root" },
+      { action: "create", title: "发布" },
+    ] });
+    const proposals = [{ action: "update", task_id: 1, parent_id: 3 }];
+    const { session_id } = await post("popup", { proposals, no_browser: true });
+    const preview = cursor => post("popup/preview", { accepted_proposals: proposals, cursor });
+    const submit = preconditions => post("popup/submit", { session_id, accepted_proposals: proposals, preconditions });
+    const first = await preview();
+    assert.equal(first.affected_count, 3);
+    await post("tasks/batch", { ops: Array.from({ length: 38 }, (_, i) =>
+      ({ action: "create", title: "检查 " + i, parent_id: 2 })) });
+    const stale = await submit(first.preconditions);
+    assert.equal(stale.outcome, "failed");
+    assert.equal(client.standalone.db.getTask(4).display_id, "1.1.1");
+    const next = await preview();
+    assert.equal(next.affected_count, 41);
+    assert.ok(next.next_cursor);
+    assert.equal((await submit((await preview(next.next_cursor)).preconditions)).outcome, "applied");
+    assert.equal(client.standalone.db.getTask(4).display_id, "3.1.1.1");
+  } finally { await client.close(); }
+});
+
+test("detaching a subtree watches descendants through deleted parents and ignores unrelated edits", () => {
+  const db = new AgentTaskDb(":memory:");
+  try {
+    db.executeBatchOps([
+      { action: "create", title: "发布", ref: "root" },
+      { action: "create", title: "上架", ref: "stage", parent_id: "@root" },
+      { action: "create", title: "验收", ref: "checks", parent_id: "@stage" },
+      { action: "create", title: "清单", parent_id: "@checks" },
+      { action: "create", title: "其他计划" },
+    ]);
+    db.executeBatchOps([{ action: "delete", id: 3 }]);
+    const ops = [{ action: "update", task_id: 2, parent_id: null }];
+    const preview = () => db.executeBatchOps(ops, true).preconditions;
+    const commit = preconditions => db.executeBatchOps(ops, false, { preconditions });
+    const first = preview();
+    db.executeBatchOps([{ action: "update", id: 4, title: "新清单" }]);
+    assert.throws(() => commit(first), /任务 #4/);
+    assert.equal(db.getTask(4).display_id, "1.1.1.1");
+    const next = preview();
+    db.executeBatchOps([{ action: "update", id: 5, title: "另一个计划" }]);
+    commit(next);
+    assert.equal(db.getTask(4).display_id, "2.1.1");
+  } finally { db.close(); }
+});
+
+test("restore previews detect newly visible dependencies in both directions", () => {
+  const db = new AgentTaskDb(":memory:");
+  try {
+    db.executeBatchOps([
+      { action: "create", title: "审核", ref: "review" },
+      { action: "create", title: "上架", depends_on_ids: ["@review"] },
+    ]);
+    for (const id of [1, 2]) {
+      const other = 3 - id;
+      db.executeBatchOps([1, 2].map(id => ({ action: "delete", id })));
+      const ops = [{ action: "restore", id }];
+      const first = db.executeBatchOps(ops, true);
+      assert.equal(first.affected_count, 1);
+      db.executeBatchOps([{ action: "restore", id: other }]);
+      assert.throws(() => db.executeBatchOps(ops, false, first), /已变化/);
+      const next = db.executeBatchOps(ops, true);
+      assert.equal(next.affected_count, 2);
+      db.executeBatchOps(ops, false, next);
+      assert.deepEqual(db.getTask(2).plan.blocked_by_ids, [1]);
+    }
+  } finally { db.close(); }
+});
+
+test("split of a single nested step guards its historical root and reusable notes", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const batch = ops => tool("batch_mutate", { ops });
+  const draft = () => tool("draft_history", { mode: "split", source_id: 1, target_task_id: 4, source_ids: [3] });
+  const commit = ({ ops, preview }) => tool("batch_mutate", { ops, preconditions: preview.preconditions });
+  try {
+    await batch([
+      { action: "create", title: "上次发布", ref: "release" },
+      { action: "create", title: "安装验证", ref: "check", parent_id: "@release" },
+      { action: "create", title: "核对清单", parent_id: "@check" },
+      { action: "create", title: "本次发布" },
+    ]);
+    await batch([3, 2, 1].map(id => ({ action: "complete", id })));
+    const first = await draft();
+    await batch([{ action: "add_note", id: 1, note: { body: "暂停发布", reusable: true } }]);
+    await assert.rejects(commit(first), /复用备注 #1/);
+    const second = await draft();
+    await batch([{ action: "update", id: 1, title: "上次发版" }]);
+    await assert.rejects(commit(second), /任务 #1/);
+    const latest = await draft();
+    await batch([{ action: "add_note", id: 1, note: { body: "个人记录" } }]);
+    assert.deepEqual((await commit(latest)).created_ids, [5]);
+  } finally { await client.close(); }
+});
+
+test("moving a task rechecks reserved child numbers and the destination path", () => {
+  const db = new AgentTaskDb(":memory:");
+  try {
+    db.executeBatchOps([
+      { action: "create", title: "准备" },
+      { action: "create", title: "其他" },
+      { action: "create", title: "交付", ref: "root" },
+      { action: "create", title: "验收", parent_id: "@root" },
+    ]);
+    const ops = [{ action: "update", id: 1, parent_id: 4 }];
+    const preview = () => db.executeBatchOps(ops, true);
+    const commit = page => db.executeBatchOps(ops, false, page);
+    const first = preview();
+    assert.equal(first.changes[0].after.display_id, "3.1.1");
+    db.executeBatchOps([{ action: "update", id: 2, parent_id: 4 }, { action: "update", id: 2, parent_id: null }]);
+    assert.throws(() => commit(first), /已变化/);
+    const second = preview();
+    assert.equal(second.changes[0].after.display_id, "3.1.2");
+    db.executeBatchOps([{ action: "update", id: 3, parent_id: 2 }]);
+    assert.throws(() => commit(second), /已变化/);
+    assert.equal(db.getTask(1).display_id, "1");
+    commit(preview());
+    assert.equal(db.getTask(1).display_id, "2.1.1.2");
+  } finally { db.close(); }
+});
+
+test("deleting or restoring a history source previews all copies and guards new ones", async () => {
+  const { client, db, group, outside, post } = await setupAccess();
+  try {
+    const copy = i => ({ action: "create", title: "复用步骤 " + i, group_id: outside,
+      origin_id: 3, origin_updated_at: db.getTask(3).updated_at });
+    const remove = [{ action: "delete", id: 3 }];
+    const first = await post("tasks/preview", { ops: remove });
+    db.executeBatchOps(Array.from({ length: 40 }, (_, i) => copy(i)));
+    await assert.rejects(post("tasks/batch", { ops: remove, preconditions: first.preconditions }), /已变化/);
+    for (const action of ["delete", "restore"]) {
+      const ops = [{ action, id: 3 }];
+      setTestAccess(db, "direct", [group]);
+      await assert.rejects(post("tasks/preview", { ops }), /ACCESS_DENIED/);
+      await assert.rejects(post("tasks/batch", { ops }), /ACCESS_DENIED/);
+      setTestAccess(db, "direct", [group, outside]);
+      const page = await post("tasks/preview", { ops });
+      assert.equal(page.affected_count, 41);
+      assert.ok(page.next_cursor);
+      const last = await post("tasks/preview", { ops, cursor: page.next_cursor });
+      const [before, after] = action === "delete" ? [3, null] : [null, 3];
+      const copies = [...page.changes.slice(1), ...last.changes];
+      assert.equal(copies.length, 40);
+      for (const change of copies) {
+        assert.equal(change.before.origin_id, before);
+        assert.equal(change.after.origin_id, after);
+      }
+      await post("tasks/batch", { ops, preconditions: last.preconditions });
+      assert.equal(db.getTask(9).origin_id, after);
+    }
+  } finally { await client.close(); }
+});
+
+test("repeat splits reuse nested copies and attach later selections to their copied parent", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const run = ops => tool("batch_mutate", { ops });
+  const draft = extra => tool("draft_history", { mode: "split", source_id: 1, target_task_id: 5, ...extra });
+  try {
+    await run([
+      { action: "create", title: "历史发布", ref: "root" },
+      { action: "create", title: "验收", ref: "check", parent_id: "@root" },
+      { action: "create", title: "签名", ref: "sign", parent_id: "@check" },
+      { action: "create", title: "安装", parent_id: "@check", depends_on_ids: ["@sign"] },
+      { action: "create", title: "本次发布" },
+    ]);
+    await run([3, 4, 2, 1].map(id => ({ action: "complete", id })));
+    const selection = { source_ids: [2, 3] };
+    await run((await draft(selection)).ops);
+    const repeated = await draft(selection);
+    assert.deepEqual(repeated.ops, []);
+    assert.deepEqual(repeated.skipped.map(s => [s.id, s.existing_id]), [[2, 6], [3, 7]]);
+    await run([{ action: "update", id: 6, title: "本轮验收" }, { action: "update", id: 7, title: "校验签名" }]);
+    const gap = await draft({ source_ids: [3, 4] });
+    assert.deepEqual(gap.ops, []);
+    assert.equal(gap.missing[0].existing_id, 7);
+    const remaining = await draft({ source_ids: [3, 4], dependency_map: { 3: 7 } });
+    assert.deepEqual(remaining.ops[0].depends_on_ids, [7]);
+    assert.deepEqual(remaining.ops.map(op => [op.origin_id, op.parent_id]), [[4, 6]]);
+    await run(remaining.ops);
+    assert.deepEqual((await draft()).ops, []);
+    assert.deepEqual((await tool("list_tasks", { parent_id: 6 })).tasks.map(t => t.id).sort(), [7, 8]);
+  } finally { await client.close(); }
+});
+
+test("split ignores canceled, deleted or unrelated copies and same titles on other branches", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const run = ops => tool("batch_mutate", { ops });
+  const draft = target_task_id => tool("draft_history", { mode: "split", source_id: 1, target_task_id });
+  try {
+    await run([
+      { action: "create", title: "历史发布", ref: "root" },
+      { action: "create", title: "验收", ref: "check", parent_id: "@root" },
+      { action: "create", title: "安装", parent_id: "@check" },
+      { action: "create", title: "另一轮" },
+      { action: "create", title: "本次发布", ref: "target" },
+      { action: "create", title: "手动步骤", ref: "manual", parent_id: "@target" },
+      { action: "create", title: "安装", parent_id: "@manual" },
+    ]);
+    await run([3, 2, 1].map(id => ({ action: "complete", id })));
+    await run((await draft(4)).ops);
+    const { created_ids } = await run((await draft(5)).ops);
+    assert.deepEqual(created_ids, [10, 11]);
+    await run([{ action: "set_status", id: 11, status: "canceled" }]);
+    const replacement = await draft(5);
+    assert.deepEqual(replacement.ops.map(op => [op.origin_id, op.parent_id]), [[3, 10]]);
+    await run(replacement.ops);
+    await run([{ action: "delete", id: 12 }]);
+    assert.deepEqual((await draft(5)).ops.map(op => [op.origin_id, op.parent_id]), [[3, 10]]);
+  } finally { await client.close(); }
+});
+
+test("a renamed nested dependency can be suggested but still requires explicit replacement", async () => {
+  const client = new EisenhowerBridgeClient({ dbPath: ":memory:", preferStandalone: true });
+  const tool = (name, args) => executeTool(client, "eisenhower_" + name, args);
+  const run = ops => tool("batch_mutate", { ops });
+  const draft = extra => tool("draft_history", { mode: "split", source_id: 1, target_task_id: 5, ...extra });
+  try {
+    await run([
+      { action: "create", title: "上次发布", ref: "root" },
+      { action: "create", title: "验收", ref: "check", parent_id: "@root" },
+      { action: "create", title: "签名", ref: "sign", parent_id: "@check" },
+      { action: "create", title: "安装", parent_id: "@check", depends_on_ids: ["@sign"] },
+      { action: "create", title: "本次发布" },
+    ]);
+    await run([3, 4, 2, 1].map(id => ({ action: "complete", id })));
+    await run((await draft({ source_ids: [2, 3], title_overrides: { 3: "校验签名" } })).ops);
+    const gap = await draft({ source_ids: [4] });
+    assert.deepEqual(gap.ops, []);
+    assert.equal(gap.missing[0].existing_id, 7);
+    const linked = await draft({ source_ids: [4], dependency_map: { 3: 7 } });
+    assert.deepEqual(linked.ops[0].depends_on_ids, [7]);
+    assert.equal(linked.ops[0].parent_id, 6);
+  } finally { await client.close(); }
+});
+
 test("guarded review checks only reusable source notes and commits the final selection once", async () => {
   const { dir, dbPath } = tempDbPath();
   const client = new EisenhowerBridgeClient({ dbPath, preferStandalone: true });
