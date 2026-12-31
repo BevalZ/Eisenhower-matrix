@@ -11,7 +11,7 @@
 
 ## 0. 当前状态
 
-**main 未发布 · WebDAV 自动同步**　设置 → WebDAV 可查看本机上次成功时间、当前状态和重试入口。保存服务器配置后可按需开启自动同步，默认关闭，间隔默认 60 分钟。启动和本机变更各有独立开关。应用退出后停止，外部每小时同步与 Tailscale 定时器未改动。见第 7 节的 10 步提交和 CI 记录。
+**main 未发布 · WebDAV 自动同步**　设置 → WebDAV 可查看本机上次成功时间、当前状态和重试入口。保存服务器配置后可按需开启自动同步，默认关闭，间隔默认 60 分钟。启动和本机变更各有独立开关。应用退出后停止，外部每小时同步与 Tailscale 定时器未改动。见第 7 节的 10 步提交和 CI 记录。第 25 轮新增双端落盘冒烟，使用独立临时库和本机回环服务。
 
 **[桌面版 v3.14.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.14.0) 新增 CLI 阅读视图，独立小窗与桌面 Agent 共用样式和审核规则。** 远端附注标签、CI 和 Release 均指向 [`067bceb`](https://github.com/BevalZ/Eisenhower-matrix/commit/067bceb3272529f0c4dde42beb87f9687c76ddab)。在终端查看简报可用 `node agent/cli.mjs triage --brief --pretty`。脚本继续使用默认 JSON。
 
@@ -165,6 +165,7 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 - **WebDAV 进度**　`webdav_cursor_v2` 只记录已上传或与远端逐项核对过的快照。任务、删除记录、备注、组和时间戳在同一 SQLite 读事务中获取。导入或合并旧时间戳的记录时，在写事务内更新 `webdav_revision`。上传后读到的新版本仅用于标记待上传和安排补传。只有匹配的强 ETag 游标能发起条件下载。
 - **WebDAV 状态**　`webdav_last_success_at` 表示本机上次成功时间。`webdav_last_version` 记录当时核对过的版本，和当前任务、备注、组及 AI 配置的版本比较以识别待上传。`webdav_last_error` 只保存错误类别。切换地址或账号时清空本机状态并关闭自动同步。覆盖恢复始终单独手动确认。
 - **WebDAV 重试**　启用后间隔可设 1 至 1440 分钟。启动触发延迟 3 秒。启用变更触发后，每 2 秒采样一次已提交版本，观察到变化后静默 5 秒再合并。暂时性网络错误和 HTTP 408、429、500、502 至 504 最多追加 3 次自动重试，分别等待 15、60、300 秒。等待时释放锁，每次重读远端。手动同步和改设置会中断等待。
+- **双端验证隔离**　[落盘冒烟](src-tauri/src/webdav/tests.rs)在随机临时目录下新建 `a/tasks.db` 和 `b/tasks.db`，两端关闭 AI 密钥发送。重开数据库时保留已存目标，重复保存目标会清空 ETag 游标。服务端仅绑定 `127.0.0.1` 随机端口，测试结束回收临时目录。
 - **任务关系**。API 使用本地数字 ID，`tasks.links` 和同步协议 v3 使用稳定 UID。旧协议更新普通字段时保留关系。关系或被引用任务变化可触发全量刷新，详见 [性能报告](docs/performance.md)。
 - **子任务编号**　`display_id` 按字符串处理，`14.10` 和 `14.1` 是两个任务。备份查询可能走优先级索引，不能按返回行顺序重新编号。整库恢复时在同一事务中清空 `task_child_slots`、预留备份里的序号，再插入任务。合并时只给版本较新的记录预留空闲号，原有映射优先，缺号或冲突交给 [共享触发器](agent/workspace.sql) 续号。
 - **Agent 查询**　看板内部的 `get_tasks_delta` 与 Agent 的 `get_changes` 各有自己的位置。后者由 [SQLite 触发器](agent/workspace.sql)记录本机变更，按稳定 UID 合并。分页期间遇到 `STALE_CURSOR` 丢弃旧页，增量遇到 `reset_required` 重建基线。即使没有写入，跨日也须重新计算到期项。指定任务组的概览自动使用简报。
@@ -199,7 +200,7 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 
 ## 7. 待办与已知问题
 
-**WebDAV 自动同步清单已完成 10 步。** 真实双设备 WebDAV 尚未验证。Android 真机、签名与全仓精简继续暂停。
+**WebDAV 自动同步清单已完成 10 步。** 已补充两个独立 SQLite 库的回环冒烟。下一步待用独立测试文件核对真实服务的强 ETag 和过期条件写入，再做双设备验证。Android 真机、签名与全仓精简继续暂停。
 
 | 步骤 | 改动 | 提交 | CI |
 |---|---|---|---|
@@ -232,6 +233,11 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 ---
 
 ## 8. 变更日志（新的一轮追加在最上面）
+
+### 第 25 轮 · 2026-12-31 · WebDAV 双端落盘冒烟
+
+- [`3704ee0`](https://github.com/BevalZ/Eisenhower-matrix/commit/3704ee04cd5baadeb210c86d349f4ea7e8328f0a) 增加 `webdav::tests::two_disk_boards_resume_a_failed_automatic_upload_after_restart`，由 main CI 的 Rust 测试运行。按第 6 节查询本轮推送提交，核对该测试行的 `ok`。本地检查 Rust 格式、差异和依赖锁，软件包版本未变。
+- 两端从同一父任务各建一个本地编号为 1.1 的子项，并各写一条备注。B 合并后上传遇到 503。重开 B 核对原游标、失败状态和合并数据，再按新 ETag 补传。两端再次打开后检查 3 个任务的 UID、2 条备注和各自的 1.1、1.2 编号。后两次同步只允许条件 GET。远端为回环模拟，未连接真实网盘或用户数据库。
 
 ### 第 24 轮 · 2026-12-31 · WebDAV 自动调度与状态
 
