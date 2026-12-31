@@ -356,6 +356,9 @@ function switchAiProvider(next: AiProvider) {
 useAppEvent("settings-changed", () => {
   void loadSettings().then(syncAiFormFromSettings).catch(() => {});
 });
+useAppEvent("tasks-changed", () => {
+  if (activeTab.value === "sync") void loadSettings().catch(() => {});
+});
 
 async function saveAi() {
   aiMsg.value = "";

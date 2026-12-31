@@ -348,7 +348,35 @@ pub enum Mode {
     Automatic,
 }
 
-pub async fn sync(
+pub async fn run(app: &tauri::AppHandle, mode: Mode) -> Result<SyncResult, Failure> {
+    use tauri::{Emitter, Manager};
+    let state = app.state::<crate::AppState>();
+    // Resolve the saved target only after imports, restores and previous runs have finished.
+    let _guard = state.webdav_lock.lock().await;
+    let db = &state.db;
+    if mode == Mode::Automatic && !schedule::Schedule::load(db)?.enabled {
+        return Err(Failure::Failed("自动同步已关闭".into()));
+    }
+    let before = db.webdav_version().ok();
+    let result = match crate::webdav_credentials(&state) {
+        Ok((url, username, password)) => sync(db, &url, &username, &password, mode).await,
+        Err(message) => {
+            let error = Failure::Failed(message);
+            error.record(db);
+            Err(error)
+        }
+    };
+    // A failed PUT can follow a committed merge. Other windows need that update too.
+    if before.is_none() || before != db.webdav_version().ok() {
+        let _ = app.emit("tasks-changed", ());
+    }
+    if mode == Mode::Automatic {
+        let _ = app.emit("webdav-status-changed", ());
+    }
+    result
+}
+
+async fn sync(
     db: &Db,
     url: &str,
     username: &str,

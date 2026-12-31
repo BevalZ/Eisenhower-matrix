@@ -23,6 +23,10 @@ impl Default for Schedule {
 }
 
 impl Schedule {
+    pub fn load(db: &Db) -> Result<Self, String> {
+        Ok(Self::parse(db.get_setting(KEY)?.as_ref()))
+    }
+
     pub fn parse(value: Option<&String>) -> Self {
         value
             .and_then(|value| serde_json::from_str::<Self>(value).ok())

@@ -33,6 +33,9 @@ function onVisibilityChange() {
   if (!document.hidden && remoteRefreshPending) refreshRemoteTasks();
 }
 useAppEvent("tasks-changed", refreshRemoteTasks);
+useAppEvent("webdav-status-changed", () => {
+  void loadSettings().catch((err) => showError("读取同步状态失败", err));
+});
 useAppEvent("open-quick-capture", () => {
   showQuickCapture.value = true;
 });
