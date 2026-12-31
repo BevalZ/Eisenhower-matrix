@@ -270,6 +270,7 @@ const webdavHasPassword = ref(false);
 const webdavSaved = ref(false);
 const syncMsg = ref("");
 const dataMsg = ref("");
+const importFile = ref<HTMLInputElement | null>(null);
 const webdavState = computed(() => webdavStatus(settings.value.webdav_status));
 const schedule = reactive<WebdavSchedule>({
   enabled: false, interval_minutes: 60, on_startup: true, on_change: true,
@@ -847,10 +848,8 @@ async function doRestore() {
           <div class="section">
             <label class="section-label">导入恢复</label>
             <p class="hint">从 JSON 备份文件恢复任务（将覆盖当前所有数据）。</p>
-            <label class="btn btn-ghost import-btn">
-              <input type="file" accept=".json" @change="doImport" hidden />
-              选择文件导入
-            </label>
+            <input ref="importFile" type="file" accept=".json" @change="doImport" hidden />
+            <button type="button" class="btn btn-ghost import-btn" @click="importFile?.click()">选择文件导入</button>
             <p v-if="dataMsg" class="sync-msg">{{ dataMsg }}</p>
           </div>
         </div>
@@ -1263,7 +1262,8 @@ h3 { font-size: 16px; font-weight: 700; }
 .status.ok .dot { background: var(--success); }
 .status.warn { background: var(--warning-light); color: var(--warning); }
 .status.warn .dot { background: var(--warning); }
-.import-btn { cursor: pointer; width: fit-content; }
+.import-btn { width: fit-content; scroll-margin-block: 8px; }
+.import-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .sync-row { display: flex; gap: 8px; flex-wrap: wrap; }
 .sync-msg {
   font-size: 12px;
