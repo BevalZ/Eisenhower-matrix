@@ -658,12 +658,12 @@ async function doRestore() {
         </button>
       </div>
 
-      <div class="tabs">
-        <button class="tab" :class="{ active: activeTab === 'general' }" @click="activeTab = 'general'">常规</button>
-        <button class="tab" :class="{ active: activeTab === 'data' }" @click="activeTab = 'data'">数据</button>
-        <button class="tab" :class="{ active: activeTab === 'sync' }" @click="activeTab = 'sync'">WebDAV</button>
-        <button class="tab" :class="{ active: activeTab === 'tailscale' }" @click="openTailscale">多端</button>
-        <button v-if="!isMobile" class="tab" :class="{ active: activeTab === 'agent' }" @click="openAgentTab">Agent</button>
+      <div class="tabs" role="group" aria-label="设置分类">
+        <button class="tab" :aria-pressed="activeTab === 'general'" @click="activeTab = 'general'">常规</button>
+        <button class="tab" :aria-pressed="activeTab === 'data'" @click="activeTab = 'data'">数据</button>
+        <button class="tab" :aria-pressed="activeTab === 'sync'" @click="activeTab = 'sync'">WebDAV</button>
+        <button class="tab" :aria-pressed="activeTab === 'tailscale'" @click="openTailscale">多端</button>
+        <button v-if="!isMobile" class="tab" :aria-pressed="activeTab === 'agent'" @click="openAgentTab">Agent</button>
       </div>
 
       <div :key="activeTab" class="tab-content">
@@ -1163,7 +1163,7 @@ h3 { font-size: 16px; font-weight: 700; }
   transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .tab:hover { color: var(--text); }
-.tab.active {
+.tab[aria-pressed="true"] {
   background: var(--surface);
   color: var(--text);
   box-shadow: var(--shadow-sm), 0 0 0 1px var(--border);
@@ -1173,7 +1173,10 @@ h3 { font-size: 16px; font-weight: 700; }
   outline-offset: -2px;
 }
 [data-theme="dark"] .tabs { background: rgba(0, 0, 0, 0.18); }
-[data-theme="dark"] .tab.active { background: var(--surface-2); }
+[data-theme="dark"] .tab[aria-pressed="true"] { background: var(--surface-2); }
+@media (forced-colors: active) {
+  .tab[aria-pressed="true"] { text-decoration: underline; }
+}
 @media (max-width: 420px) {
   .tab { padding-inline: 4px; }
 }
