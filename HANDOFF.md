@@ -11,6 +11,8 @@
 
 ## 0. 当前状态
 
+**main 未发布 · WebDAV 自动同步阶段 1**　[上次成功时间](https://github.com/BevalZ/Eisenhower-matrix/commit/15fb49faed702d20667eb471f29359e1afda6447)已接入设置页。WebDAV 仍为手动合并，外部每小时同步和应用内 Tailscale 定时同步保持原状。下一步先区分冲突、失败和待上传状态。Android 真机与签名工作、全仓精简已暂停。
+
 **[桌面版 v3.14.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.14.0) 新增 CLI 阅读视图，独立小窗与桌面 Agent 共用样式和审核规则。** 远端附注标签、CI 和 Release 均指向 [`067bceb`](https://github.com/BevalZ/Eisenhower-matrix/commit/067bceb3272529f0c4dde42beb87f9687c76ddab)。在终端查看简报可用 `node agent/cli.mjs triage --brief --pretty`。脚本继续使用默认 JSON。
 
 本版验证见第 22 轮。操作示例见[终端阅读视图](docs/agent-integration.md#终端阅读视图)和[独立小窗截图](docs/agent-integration.md#独立小窗)。[恢复提案](docs/agent-integration.md#从回收站恢复任务)与旧版兼容性见第 21 轮，审核和历史拆分见第 19 轮及[性能对照](docs/performance.md#审核与历史拆分复测)。
@@ -147,6 +149,7 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 | `planning.rs` / [`agent/planning.mjs`](agent/planning.mjs) | 关系、等待项、循环校验与预演差异。两端共用 [`task-edges.sql`](agent/task-edges.sql) 和 [关联任务测试数据](agent/fixtures/linked-tasks.json) |
 | `binding.rs` | 把 Node 运行时和 Skill 嵌入桌面应用。新增运行时模块或 SQL 文件时同时更新嵌入清单 |
 | `sync.rs` | Tailscale 状态读取、TCP 同步服务（`POST /v1/sync`，Bearer 密钥）、HTTP 请求解析 |
+| [`webdav.rs`](src-tauri/src/webdav.rs) | 单文件下载、合并、条件写入、冲突重试与本机同步时间，入口在 `lib.rs` 的 `sync_to_webdav` |
 | `agent.rs`、[agent/](src-tauri/src/agent/) | 本地回环 Agent Bridge、审核小窗与事件队列。子模块分管读取、历史、增量、交接、审核结果和权限，独立服务中的对应模块见 [Agent 交接](AGENT_HANDOFF.md) |
 | [webdav.rs](src-tauri/src/webdav.rs) | WebDAV 下载、条件写入、冲突重试及进度缓存。见 [HTTP 回归测试](src-tauri/src/webdav/tests.rs) |
 | `jevai.rs` / `openai.rs` | 两家 AI 的分类调用与解析（共用 `classification()` 做偏置校准） |
@@ -160,6 +163,7 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 - **同步合并**　`merge_workspace` 对普通任务按每 2000 条一个事务处理。带关系、任务组或备注的载荷在同一事务内合并。`remote_schema < 1` 时保留本地 `due_at`。
 - **WebDAV 并发**　新文件用 `If-None-Match: *`，已有文件用本轮下载的强 ETag 作为 `If-Match`。遇到 412 只重试一次，每次都重新下载并合并。首次读取没有 ETag 的已有文件时，`If-Match: *` 只能检查文件仍存在。冲突后缺少版本号、版本号无效或再次遇到 412 时停止上传。
 - **WebDAV 进度**　`webdav_cursor_v2` 只记录已上传或与远端逐项核对过的快照。任务、删除记录、备注、组和时间戳在同一 SQLite 读事务中获取。导入或合并旧时间戳的记录时，在写事务内更新 `webdav_revision`。上传后读到的新版本只能用于提示用户再次同步。旧版 `webdav_last_*` 记录不再用于跳过下载。
+- **WebDAV 时间**　`webdav_last_success_at` 仅供本机显示，按毫秒记录单轮成功时间。上传期间的新修改仍可能待发，判断进度要看游标和本机版本。切换地址或账号时一并清空时间。写时间失败只追加提示，避免重复上传。
 - **任务关系**。API 使用本地数字 ID，`tasks.links` 和同步协议 v3 使用稳定 UID。旧协议更新普通字段时保留关系。关系或被引用任务变化可触发全量刷新，详见 [性能报告](docs/performance.md)。
 - **子任务编号**　`display_id` 按字符串处理，`14.10` 和 `14.1` 是两个任务。备份查询可能走优先级索引，不能按返回行顺序重新编号。整库恢复时在同一事务中清空 `task_child_slots`、预留备份里的序号，再插入任务。合并时只给版本较新的记录预留空闲号，原有映射优先，缺号或冲突交给 [共享触发器](agent/workspace.sql) 续号。
 - **Agent 查询**　看板内部的 `get_tasks_delta` 与 Agent 的 `get_changes` 各有自己的位置。后者由 [SQLite 触发器](agent/workspace.sql)记录本机变更，按稳定 UID 合并。分页期间遇到 `STALE_CURSOR` 丢弃旧页，增量遇到 `reset_required` 重建基线。即使没有写入，跨日也须重新计算到期项。指定任务组的概览自动使用简报。
@@ -194,7 +198,17 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 
 ## 7. 待办与已知问题
 
-**下一步验证各平台安装升级、原生审核的边界场景和真实 WebDAV 双设备同步。** 见[工作区使用说明](docs/task-workspace.md)和[验收建议](AGENT_HANDOFF.md#下一步开发建议)。
+**当前优先应用内 WebDAV 自动同步，已完成第 1 步。** 后续建议按以下顺序分步短验，优先复用[回环测试](src-tauri/src/webdav/tests.rs)。覆盖恢复保留手动确认。
+
+2. 为 WebDAV 返回结构化结果，区分冲突、失败和仍待上传的修改。
+3. 设置页显示最近结果、冲突提示和重试入口。
+4. 保存本机自动同步开关与间隔，默认关闭。
+5. 已有文件缺少强 ETag 时阻止自动覆盖。
+6. 手动和自动合并共用后端执行入口，合并后通知窗口刷新。上传失败时也可能已提交下载内容。
+7. 接入可取消的间隔定时器。
+8. 接入启动同步。
+9. 对本机已提交的版本变化做防抖，保留同步中产生的修改并补跑。
+10. 为暂时性失败加有限退避重试，保留待上传版本。
 
 | 领域 | 当前边界及后续验证 |
 |---|---|
@@ -214,6 +228,11 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 ---
 
 ## 8. 变更日志（新的一轮追加在最上面）
+
+### 第 23 轮 · 2026-12-31 · WebDAV 本机上次成功时间
+
+- `15fb49f` 在上传成功、无需上传、304 核对成功后记录时间，设置页复用 `get_settings` 显示。失败或覆盖恢复不推进时间，重新保存相同目标保留记录。尚未接入自动触发。
+- 本地通过设置页模板解析、4 种显示状态冒烟、两份 Rust 文件格式检查和 `git diff --check`。[回环测试](src-tauri/src/webdav/tests.rs)新增成功和目标变更用例，补充连续 412 与 503 断言。按第 6 节用本轮推送的 main 提交查询 CI。未使用真实网盘或设备。
 
 ### 第 22 轮 · 2026-12-31 · v3.14.0 终端阅读视图与审核小窗
 
