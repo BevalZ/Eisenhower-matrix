@@ -139,7 +139,7 @@ impl Dav {
             }
         };
         tokio::select! {
-            result = sync(db, &url, "", "") => result,
+            result = sync(db, &url, "", "") => result.map_err(Failure::message),
             _ = server => unreachable!(),
             _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("WebDAV test timed out"),
         }
@@ -247,6 +247,36 @@ async fn last_success_tracks_upload_read_only_and_not_modified_rounds() {
 }
 
 #[tokio::test]
+async fn status_follows_local_edits_failed_upload_and_retry_without_an_etag() {
+    let mut dav = Dav::new().await;
+    let db = Db::open_in_memory().unwrap();
+    let status = || crate::read_settings(&db).unwrap().webdav_status;
+    save_target(&db, &dav.url(), "").unwrap();
+    assert_eq!(status(), None);
+    add(&db, "first", None);
+    assert_eq!(status(), Some(Status::Pending));
+    dav.tags = false;
+    dav.round(&db).await;
+    assert_eq!(status(), Some(Status::Synced));
+    add(&db, "next", None);
+    dav.interleave(&db, |_, req| {
+        if matches!(req, Replace(_)) {
+            add(&db, "during upload", None);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(status(), Some(Status::Pending));
+    dav.reject_upload = true;
+    dav.interleave(&db, |_, _| {}).await.unwrap_err();
+    assert_eq!(status(), Some(Status::Failed));
+    dav.reject_upload = false;
+    dav.round(&db).await;
+    assert_eq!(status(), Some(Status::Synced));
+    assert_eq!(dav.titles(), ["during upload", "first", "next"]);
+}
+
+#[tokio::test]
 async fn retry_uses_fresh_etag_and_stops_on_a_second_conflict() {
     let mut dav = Dav::new().await;
     let a = Db::open_in_memory().unwrap();
@@ -256,6 +286,7 @@ async fn retry_uses_fresh_etag_and_stops_on_a_second_conflict() {
     dav.round(&b).await;
     let previous = a.get_setting(CURSOR).unwrap();
     a.set_setting(LAST_SUCCESS_AT, "1").unwrap();
+    a.set_setting("webdav_url", &dav.url()).unwrap();
     add(&a, "local", None);
     let err = dav
         .interleave(&a, |srv, req| {
@@ -267,6 +298,10 @@ async fn retry_uses_fresh_etag_and_stops_on_a_second_conflict() {
         .await
         .unwrap_err();
     assert!(err.contains("再次"));
+    assert_eq!(
+        crate::read_settings(&a).unwrap().webdav_status,
+        Some(Status::Conflict)
+    );
     assert_eq!(
         dav.requests,
         [

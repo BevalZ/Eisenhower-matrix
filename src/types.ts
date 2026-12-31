@@ -92,6 +92,7 @@ export interface Settings {
   api_key_configured: boolean;
   theme: string;
   webdav_configured: boolean;
+  webdav_status?: "synced" | "pending" | "conflict" | "failed" | null;
   webdav_last_success_at?: number | null;
   ai_provider?: AiProvider;
   ai_base_url?: string;

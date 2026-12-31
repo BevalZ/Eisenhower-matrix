@@ -1,13 +1,76 @@
 use crate::db::{self, Db};
 use crate::models::{SyncEnvelope, SyncResult, SyncTask, WorkspaceData, SYNC_SCHEMA};
 use crate::secrets;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 // Recheck the full file once after upgrading. Earlier cursors could include
 // edits made during GET that were never part of an upload.
 const CURSOR: &str = "webdav_cursor_v2";
 pub(crate) const LAST_SUCCESS_AT: &str = "webdav_last_success_at";
+
+const LAST_VERSION: &str = "webdav_last_version";
+const LAST_ERROR: &str = "webdav_last_error";
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Synced,
+    Pending,
+    Conflict,
+    Failed,
+}
+
+pub fn status(db: &Db, settings: &HashMap<String, String>) -> Result<Option<Status>, String> {
+    if !settings.contains_key("webdav_url") {
+        return Ok(None);
+    }
+    match settings.get(LAST_ERROR).map(String::as_str) {
+        Some("conflict") => return Ok(Some(Status::Conflict)),
+        Some("failed") => return Ok(Some(Status::Failed)),
+        _ => {}
+    }
+    let current = LocalVersion::read(db)?;
+    let previous = settings
+        .get(LAST_VERSION)
+        .and_then(|value| serde_json::from_str::<LocalVersion>(value).ok());
+    Ok(match previous {
+        Some(version) if version == current => Some(Status::Synced),
+        None if current == LocalVersion::default() => None,
+        _ => Some(Status::Pending),
+    })
+}
+
+#[derive(Debug)]
+pub enum Failure {
+    Conflict(String),
+    Failed(String),
+    Temporary(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl Failure {
+    pub fn message(self) -> String {
+        match self {
+            Self::Conflict(message) | Self::Failed(message) | Self::Temporary(message) => message,
+        }
+    }
+
+    pub fn record(&self, db: &Db) {
+        // Store only the category. Keep the original error and the last uploaded version.
+        let code = if matches!(self, Self::Conflict(_)) {
+            "conflict"
+        } else {
+            "failed"
+        };
+        let _ = db.set_setting(LAST_ERROR, code);
+    }
+}
 
 pub fn save_target(db: &Db, url: &str, username: &str) -> Result<(), String> {
     // ETags are local to the resource. Even unrelated files can share a tag.
@@ -18,7 +81,7 @@ pub fn save_target(db: &Db, url: &str, username: &str) -> Result<(), String> {
     ];
     let previous_user = db.get_setting("webdav_username")?.unwrap_or_default();
     if db.get_setting("webdav_url")?.as_deref() != Some(url) || previous_user != username {
-        updates.push((LAST_SUCCESS_AT, ""));
+        updates.extend([(LAST_SUCCESS_AT, ""), (LAST_VERSION, ""), (LAST_ERROR, "")]);
     }
     db.set_settings_batch(&updates)
 }
@@ -42,7 +105,7 @@ fn client() -> Result<&'static reqwest::Client, String> {
     crate::http::client_no_redirect()
 }
 
-fn status_error(status: reqwest::StatusCode) -> String {
+fn status_error(status: reqwest::StatusCode) -> Failure {
     let hint = match status.as_u16() {
         401 | 403 => "，请检查账号和密码（坚果云等服务需使用「应用专用密码」，不是登录密码）",
         404 | 409 => "，请确认地址中的文件夹已在网盘里创建",
@@ -51,7 +114,22 @@ fn status_error(status: reqwest::StatusCode) -> String {
         500..=599 => "，服务器暂时出错，请稍后再试",
         _ => "",
     };
-    format!("WebDAV 返回错误: {}{}", status, hint)
+    let message = format!("WebDAV 返回错误: {}{}", status, hint);
+    match status.as_u16() {
+        408 | 429 | 500..=504 => Failure::Temporary(message),
+        412 => Failure::Conflict(message),
+        _ => Failure::Failed(message),
+    }
+}
+
+fn network_error(error: reqwest::Error) -> Failure {
+    if error.is_timeout() {
+        Failure::Temporary("WebDAV 连接超时，请稍后重试".into())
+    } else if error.is_builder() {
+        Failure::Failed("无法构建 WebDAV 请求，请检查配置".into())
+    } else {
+        Failure::Temporary("WebDAV 连接中断，请检查网络后重试".into())
+    }
 }
 
 enum WebdavDownload {
@@ -94,7 +172,7 @@ async fn upload(
     password: &str,
     body: String,
     condition: WriteCondition<'_>,
-) -> Result<WebdavUpload, String> {
+) -> Result<WebdavUpload, Failure> {
     validate_url(url)?;
     let client = client()?;
     let req = client
@@ -107,11 +185,7 @@ async fn upload(
         WriteCondition::Replace(tag) => req.header(reqwest::header::IF_MATCH, tag),
         WriteCondition::Existing => req.header(reqwest::header::IF_MATCH, "*"),
     };
-    let resp = req
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| format!("WebDAV 连接失败: {}", e))?;
+    let resp = req.body(body).send().await.map_err(network_error)?;
 
     if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
         return Ok(WebdavUpload::PreconditionFailed);
@@ -129,7 +203,7 @@ async fn download_with_etag(
     username: &str,
     password: &str,
     if_none_match: Option<&str>,
-) -> Result<WebdavDownload, String> {
+) -> Result<WebdavDownload, Failure> {
     validate_url(url)?;
     let client = client()?;
     let mut req = client
@@ -139,17 +213,16 @@ async fn download_with_etag(
     if let Some(tag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.header(reqwest::header::IF_NONE_MATCH, tag);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("WebDAV 连接失败: {}", e))?;
+    let resp = req.send().await.map_err(network_error)?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(WebdavDownload::NotFound);
     }
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
         if if_none_match.is_none() {
-            return Err("WebDAV 未返回文件内容，请检查服务器后重试".into());
+            return Err(Failure::Failed(
+                "WebDAV 未返回文件内容，请检查服务器后重试".into(),
+            ));
         }
         return Ok(WebdavDownload::NotModified);
     }
@@ -157,13 +230,16 @@ async fn download_with_etag(
         return Err(status_error(resp.status()));
     }
     let etag = extract_etag(resp.headers());
-    let body = resp.text().await.map_err(|e| e.to_string())?;
+    let body = resp.text().await.map_err(network_error)?;
     Ok(WebdavDownload::Found { body, etag })
 }
 
 /// Download the payload from the WebDAV server; `None` if the file doesn't exist yet.
 pub async fn download(url: &str, username: &str, password: &str) -> Result<Option<String>, String> {
-    match download_with_etag(url, username, password, None).await? {
+    match download_with_etag(url, username, password, None)
+        .await
+        .map_err(Failure::message)?
+    {
         WebdavDownload::Found { body, .. } => Ok(Some(body)),
         WebdavDownload::NotFound | WebdavDownload::NotModified => Ok(None),
     }
@@ -176,7 +252,7 @@ struct Cursor {
     version: LocalVersion,
 }
 
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct LocalVersion {
     watermark: i64,
     revision: i64,
@@ -184,9 +260,21 @@ struct LocalVersion {
 }
 
 impl LocalVersion {
+    fn read(db: &Db) -> Result<Self, String> {
+        let (watermark, revision) = db.webdav_version()?;
+        let ai_saved_at = db
+            .get_setting("ai_saved_at")?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        Ok(Self {
+            watermark,
+            revision,
+            ai_saved_at,
+        })
+    }
+
     fn current(&self, db: &Db) -> Result<bool, String> {
-        Ok(db.webdav_version()? == (self.watermark, self.revision)
-            && db.ai_config_snapshot()?.3 == self.ai_saved_at)
+        Ok(*self == Self::read(db)?)
     }
 
     fn save(self, db: &Db, etag: Option<String>) -> Result<(), String> {
@@ -225,11 +313,20 @@ fn covers_snapshot(tasks: &[SyncTask], workspace: &WorkspaceData, local: &SyncEn
     })
 }
 
-fn completed(db: &Db, mut message: String, task_count: usize) -> SyncResult {
+fn completed(db: &Db, version: LocalVersion, mut message: String, task_count: usize) -> SyncResult {
     // A status write failure must not turn a completed transfer into a retry.
     let now = chrono::Utc::now().timestamp_millis();
-    if db.set_setting(LAST_SUCCESS_AT, &now.to_string()).is_err() {
-        message.push_str("。本机未能保存本次同步时间");
+    let saved = serde_json::to_string(&version)
+        .map_err(|e| e.to_string())
+        .and_then(|json| {
+            db.set_settings_batch(&[
+                (LAST_SUCCESS_AT, &now.to_string()),
+                (LAST_VERSION, &json),
+                (LAST_ERROR, ""),
+            ])
+        });
+    if saved.is_err() {
+        message.push_str("。本机未能保存本次同步状态");
     }
     SyncResult {
         success: true,
@@ -243,7 +340,15 @@ pub async fn sync(
     url: &str,
     username: &str,
     password: &str,
-) -> Result<SyncResult, String> {
+) -> Result<SyncResult, Failure> {
+    let result = merge(db, url, username, password).await;
+    if let Err(failure) = &result {
+        failure.record(db);
+    }
+    result
+}
+
+async fn merge(db: &Db, url: &str, username: &str, password: &str) -> Result<SyncResult, Failure> {
     let cursor = db
         .get_setting(CURSOR)?
         .and_then(|value| serde_json::from_str::<Cursor>(&value).ok());
@@ -268,12 +373,18 @@ pub async fn sync(
         let (remote_body, remote_etag) = match download {
             WebdavDownload::NotModified => {
                 // Local edits made while awaiting a 304 still need an upload.
-                if let Some(c) = conditional {
-                    if !c.version.current(db)? {
-                        continue;
-                    }
+                let version = conditional
+                    .ok_or_else(|| Failure::Failed("WebDAV 未返回文件内容".into()))?
+                    .version;
+                if !version.current(db)? {
+                    continue;
                 }
-                return Ok(completed(db, "WebDAV 已是最新，无需传输".into(), 0));
+                return Ok(completed(
+                    db,
+                    version,
+                    "WebDAV 已是最新，无需传输".into(),
+                    0,
+                ));
             }
             WebdavDownload::NotFound => (None, None),
             WebdavDownload::Found { body, etag } => (Some(body), etag),
@@ -312,7 +423,7 @@ pub async fn sync(
             } else {
                 format!("同步完成，本机更新了 {applied} 条{ai_note}，远端无需重写")
             };
-            return Ok(completed(db, message, applied));
+            return Ok(completed(db, version, message, applied));
         }
         drop((incoming, workspace));
         let condition = match (missing, remote_etag.as_deref()) {
@@ -320,16 +431,16 @@ pub async fn sync(
             (false, Some(tag)) if strong_etag(tag) => WriteCondition::Replace(tag),
             (false, None) if !retried => WriteCondition::Existing,
             (false, Some(_)) => {
-                return Err(
+                return Err(Failure::Conflict(
                     "WebDAV 返回的版本号无法保护写入，已停止上传。请检查服务器是否支持强 ETag"
                         .into(),
-                )
+                ))
             }
             (false, None) => {
-                return Err(
+                return Err(Failure::Conflict(
                     "WebDAV 冲突后未返回文件版本，已停止上传。请检查其他设备的同步状态后重试"
                         .into(),
-                )
+                ))
             }
         };
         let uploaded = snapshot
@@ -342,7 +453,9 @@ pub async fn sync(
         match upload(url, username, password, body, condition).await? {
             WebdavUpload::PreconditionFailed if !retried => retried = true,
             WebdavUpload::PreconditionFailed => {
-                return Err("WebDAV 文件再次被其他设备修改，本机更改尚未上传，请稍后重试".into());
+                return Err(Failure::Conflict(
+                    "WebDAV 文件再次被其他设备修改，本机更改尚未上传，请稍后重试".into(),
+                ));
             }
             WebdavUpload::Uploaded { etag } => {
                 // Only the uploaded snapshot can advance the cursor. The live
@@ -359,7 +472,7 @@ pub async fn sync(
                 if !version.current(db)? {
                     message.push_str("。上传期间本机有新修改，请再次同步");
                 }
-                return Ok(completed(db, message, applied));
+                return Ok(completed(db, version, message, applied));
             }
         }
     }

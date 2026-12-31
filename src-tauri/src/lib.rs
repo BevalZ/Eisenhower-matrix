@@ -152,6 +152,7 @@ fn read_settings(db: &Db) -> Result<Settings, String> {
         api_key_configured: view.configured,
         theme,
         webdav_configured,
+        webdav_status: webdav::status(db, &map)?,
         webdav_last_success_at: map
             .get(webdav::LAST_SUCCESS_AT)
             .and_then(|value| value.parse().ok())
@@ -1105,8 +1106,13 @@ fn webdav_credentials(state: &AppState) -> Result<(String, String, String), Stri
 async fn sync_to_webdav(state: tauri::State<'_, AppState>) -> Result<SyncResult, String> {
     // Serialize WebDAV operations only. Board and Agent writes can continue during HTTP.
     let _guard = state.webdav_lock.lock().await;
-    let (url, username, password) = webdav_credentials(&state)?;
-    webdav::sync(&state.db, &url, &username, &password).await
+    let (url, username, password) = webdav_credentials(&state)
+        .map_err(webdav::Failure::Failed)
+        .inspect_err(|error| error.record(&state.db))
+        .map_err(webdav::Failure::message)?;
+    webdav::sync(&state.db, &url, &username, &password)
+        .await
+        .map_err(webdav::Failure::message)
 }
 
 #[tauri::command]
