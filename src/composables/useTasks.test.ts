@@ -18,6 +18,21 @@ const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve()
 beforeEach(() => { vi.resetModules(); vi.mocked(invoke).mockReset(); });
 
 describe("task store", () => {
+  it("captures the version before confirmation and does not restore on cancellation", async () => {
+    const { restoreFromWebdav } = (await import("./useSettingsActions")).useSettingsActions();
+    vi.mocked(invoke).mockResolvedValueOnce("old:1").mockResolvedValueOnce("new:2");
+    await expect(restoreFromWebdav(() => {
+      expect(invoke).toHaveBeenCalledWith("webdav_restore_version");
+      return false;
+    })).resolves.toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const conflict = new Error("本机数据已变化");
+    vi.mocked(invoke).mockRejectedValueOnce(conflict);
+    await expect(restoreFromWebdav(() => true)).rejects.toBe(conflict);
+    expect(invoke).toHaveBeenLastCalledWith("restore_from_webdav", { expectedVersion: "new:2" });
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
   it("skips the ID index on empty reads and keeps it live across edits and moves", async () => {
     const store = (await import("./useTasks")).useTasks();
     let reads = 0;

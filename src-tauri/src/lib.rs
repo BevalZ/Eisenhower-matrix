@@ -1126,29 +1126,21 @@ async fn sync_to_webdav(app: tauri::AppHandle) -> Result<SyncResult, String> {
 }
 
 #[tauri::command]
-async fn restore_from_webdav(state: tauri::State<'_, AppState>) -> Result<SyncResult, String> {
+async fn webdav_restore_version(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    run_db(state, |db| db.webdav_restore_version()).await
+}
+
+#[tauri::command]
+async fn restore_from_webdav(
+    state: tauri::State<'_, AppState>,
+    expected_version: String,
+) -> Result<SyncResult, String> {
     let _guard = state.webdav_lock.lock().await;
     let (endpoint, username, password) = webdav_credentials(&state)?;
     let json = webdav::download(&endpoint, &username, &password)
         .await?
         .ok_or("WebDAV 上还没有备份文件")?;
-    // 单次 JSON 解析同时提取任务备份与 AI 配置，避免大文件二次反序列化。
-    let (backup, remote_ai) = db::parse_webdav_backup(&json)?;
-    // 覆盖本机任务的同时也把 AI 配置带过来（「用 WebDAV 覆盖本机」的语义）
-    let ai_changed = match remote_ai.as_ref() {
-        Some(ai) => secrets::apply_remote_ai(&state.db, ai)?,
-        None => false,
-    };
-    let count = state.db.restore_webdav_parsed(&backup)?;
-    Ok(SyncResult {
-        success: true,
-        message: if ai_changed {
-            format!("已从 WebDAV 恢复 {count} 个任务，并更新了 AI 配置")
-        } else {
-            format!("已从 WebDAV 恢复 {count} 个任务")
-        },
-        task_count: count,
-    })
+    webdav::restore(&state.db, &json, &expected_version)
 }
 
 
@@ -1409,6 +1401,7 @@ pub fn run() {
             get_auto_backup_info,
             open_backup_dir,
             sync_to_webdav,
+            webdav_restore_version,
             restore_from_webdav,
             minimize_to_ball,
             restore_from_ball,

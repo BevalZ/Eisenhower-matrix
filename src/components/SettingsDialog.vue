@@ -622,12 +622,13 @@ async function syncPeers() {
 
 async function doRestore() {
   if (syncing.value) return;
-  if (!confirm("「恢复」会丢弃本机所有任务，完全替换为 WebDAV 上的版本（日常同步请用「与 WebDAV 同步」）。确定继续？")) return;
   webdavAction.value = "restore";
   syncMsg.value = "";
   try {
-    const r = await restoreFromWebdav();
-    syncMsg.value = r.message;
+    const r = await restoreFromWebdav(() =>
+      confirm("「恢复」会丢弃本机所有任务，完全替换为 WebDAV 上的版本（日常同步请用「与 WebDAV 同步」）。确定继续？"),
+    );
+    if (r) syncMsg.value = r.message;
   } catch (e) {
     syncMsg.value = `恢复失败: ${errorText(e)}`;
   } finally {

@@ -348,16 +348,32 @@ impl Db {
     #[allow(dead_code)]
     pub fn restore_webdav(&self, json: &str) -> Result<usize, String> {
         let (backup, _) = parse_webdav_backup(json)?;
-        self.restore_webdav_parsed(&backup)
+        self.restore_webdav_parsed(&backup, &self.webdav_restore_version()?)
     }
 
-    /// Overwrites local tasks with an already-parsed WebDAV backup to avoid re-deserializing JSON.
-    pub fn restore_webdav_parsed(&self, backup: &BackupData) -> Result<usize, String> {
-        self.import_backup(backup)?;
+    pub fn webdav_restore_version(&self) -> Result<String, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        restore_version(&conn)
+    }
+
+    pub fn restore_webdav_parsed(
+        &self,
+        backup: &BackupData,
+        expected_version: &str,
+    ) -> Result<usize, String> {
+        self.replace_backup(backup, Some(expected_version))?;
         Ok(backup.tasks.iter().filter(|t| t.deleted_at.is_none()).count())
     }
 
     fn import_backup(&self, backup: &BackupData) -> Result<usize, String> {
+        self.replace_backup(backup, None)
+    }
+
+    fn replace_backup(
+        &self,
+        backup: &BackupData,
+        expected_version: Option<&str>,
+    ) -> Result<usize, String> {
         if backup.version != 1 && backup.version != 2 {
             return Err(format!("不支持的备份版本: {}", backup.version));
         }
@@ -380,7 +396,15 @@ impl Db {
             validate_unit_score("紧急性", task.urgency_score)?;
         }
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        // Reserve the writer before checking, including against standalone Agent connections.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if let Some(expected) = expected_version {
+            if restore_version(&tx)? != expected {
+                return Err("本机数据已变化，已停止覆盖并保留本机修改。请先检查任务，再重新确认恢复。".into());
+            }
+        }
         let device = self.device_id_with_conn(&tx)?;
         let now = Utc::now().timestamp_millis();
         tx.execute_batch("DELETE FROM task_events; DELETE FROM task_comments; DELETE FROM task_groups; DELETE FROM batch_receipts; DELETE FROM agent_reviews;").map_err(|e|e.to_string())?;
@@ -2643,6 +2667,13 @@ fn bump_webdav_revision(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// The change log also tracks notes, groups and edits with older timestamps.
+// Keep the revision opaque across IPC so JS never rounds a SQLite sequence.
+fn restore_version(conn: &Connection) -> Result<String, String> {
+    conn.query_row("SELECT epoch || ':' || rev FROM agent_revision", [], |row| row.get(0))
+        .map_err(|e| e.to_string())
 }
 
 fn webdav_revision(conn: &Connection) -> Result<i64, String> {

@@ -76,8 +76,10 @@ export function useSettingsActions() {
     return result;
   }
 
-  async function restoreFromWebdav(): Promise<SyncResult> {
-    const result = await invoke<SyncResult>("restore_from_webdav");
+  async function restoreFromWebdav(confirmRestore: () => boolean): Promise<SyncResult | null> {
+    const expectedVersion = await invoke<string>("webdav_restore_version");
+    if (!confirmRestore()) return null;
+    const result = await invoke<SyncResult>("restore_from_webdav", { expectedVersion });
     await Promise.all([reloadTasksFully(), loadSettings()]);
     return result;
   }

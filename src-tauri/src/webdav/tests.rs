@@ -908,3 +908,58 @@ fn jianguoyun_still_rejects_weak_and_ambiguous_versions() {
     headers.append(ETAG, "abcD_eFghi-jKlmN00001Q".parse().unwrap());
     assert!(matches!(endpoint.etag(&headers), Etag::Invalid));
 }
+
+#[test]
+fn restore_rejects_concurrent_writes_and_allows_fresh_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tasks.db");
+    let local = Db::open(path.clone()).unwrap();
+    let agent = Db::open(path).unwrap();
+    let remote = Db::open_in_memory().unwrap();
+    add(&remote, "remote", None);
+    let backup = remote.export_all().unwrap();
+    let id = add(&local, "original", None).id;
+
+    for change in ["add", "edit", "note", "group", "delete"] {
+        let version = local.webdav_restore_version().unwrap();
+        match change {
+            "add" => { add(&agent, "added", None); }
+            "edit" => {
+                agent.conn.lock().unwrap().execute(
+                    "UPDATE tasks SET title = 'edited' WHERE id = ?1", [id],
+                ).unwrap();
+            }
+            "note" => note(&agent, id, "during download"),
+            "group" => batch(&agent, json!([{"action":"create_group","title":"new group"}])),
+            "delete" => agent.delete_task(id).unwrap(),
+            _ => unreachable!(),
+        }
+        let latest = local.webdav_restore_version().unwrap();
+        let err = restore(&local, &backup, &version).err().expect("stale restore");
+        assert!(err.contains("本机数据已变化"), "{change}: {err}");
+        assert_eq!(local.webdav_restore_version().unwrap(), latest);
+        assert_eq!(task(&local, "added").title, "added");
+    }
+
+    let fresh = local.webdav_restore_version().unwrap();
+    let result = restore(&local, &backup, &fresh).unwrap();
+    assert_eq!(result.task_count, 1);
+    assert_eq!(local.get_tasks().unwrap()[0].title, "remote");
+    assert!(restore(&local, &backup, &fresh).is_err());
+}
+
+#[test]
+fn rejected_restore_does_not_adopt_remote_ai() {
+    let local = Db::open_in_memory().unwrap();
+    let before = local.webdav_restore_version().unwrap();
+    add(&local, "keep me", None);
+    let backup = json!({
+        "schema": 4, "device_id": "remote", "tasks": [],
+        "ai": {"provider":"openai", "model":"remote-model", "base_url":"https://example.org",
+               "capabilities":"", "saved_at":123456}
+    });
+    let err = restore(&local, &backup.to_string(), &before).err().expect("stale restore");
+    assert!(err.contains("本机数据已变化"), "{err}");
+    assert_eq!(local.get_setting("ai_saved_at").unwrap(), None);
+    assert_eq!(task(&local, "keep me").title, "keep me");
+}

@@ -584,5 +584,22 @@ async fn merge(
     }
 }
 
+pub(super) fn restore(db: &Db, json: &str, expected_version: &str) -> Result<SyncResult, String> {
+    let (backup, remote_ai) = db::parse_webdav_backup(json)?;
+    let count = db.restore_webdav_parsed(&backup, expected_version)?;
+    // Applying remote settings may touch the OS credential store. A rejected restore
+    // must never reach it, and a later failure must not suggest repeating the overwrite.
+    let suffix = match remote_ai.as_ref().map(|ai| secrets::apply_remote_ai(db, ai)) {
+        Some(Ok(true)) => "，并更新了 AI 配置",
+        Some(Err(_)) => "。AI 配置未能完全恢复，请在设置中检查，无需再次覆盖任务",
+        _ => "",
+    };
+    Ok(SyncResult {
+        success: true,
+        message: format!("已从 WebDAV 恢复 {count} 个任务{suffix}"),
+        task_count: count,
+    })
+}
+
 #[cfg(test)]
 mod tests;
