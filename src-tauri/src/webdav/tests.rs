@@ -19,6 +19,7 @@ struct Dav {
     body: Option<String>,
     version: usize,
     tags: bool,
+    jianguoyun: bool,
     omit_put_tag: bool,
     reject_upload: bool,
     requests: Vec<Request>,
@@ -31,6 +32,7 @@ impl Dav {
             body: None,
             version: 0,
             tags: true,
+            jianguoyun: false,
             omit_put_tag: false,
             reject_upload: false,
             requests: vec![],
@@ -39,6 +41,14 @@ impl Dav {
 
     fn url(&self) -> String {
         format!("http://{}/tasks.json", self.listener.local_addr().unwrap())
+    }
+
+    fn tag(&self) -> String {
+        if self.jianguoyun {
+            format!("abcD_eFghi-jKlmN{:05}Q", self.version)
+        } else {
+            format!("\"v{}\"", self.version)
+        }
     }
 
     fn write(&mut self, body: String) {
@@ -119,7 +129,7 @@ impl Dav {
                 };
                 before(self, &request);
                 assert!(self.requests.len() < 6, "unbounded retries");
-                let current = format!("\"v{}\"", self.version);
+                let current = self.tag();
                 let status = match &request {
                     Get(_) if self.body.is_none() => 404,
                     Get(Some(tag)) if *tag == current => 304,
@@ -134,7 +144,7 @@ impl Dav {
                 };
                 self.requests.push(request);
                 let tag = if self.tags && (status == 200 || (status == 201 && !self.omit_put_tag)) {
-                    format!("ETag: \"v{}\"\r\n", self.version)
+                    format!("ETag: {}\r\n", self.tag())
                 } else {
                     String::new()
                 };
@@ -621,6 +631,42 @@ async fn two_disk_boards_resume_a_failed_automatic_upload_after_restart() {
     }
     assert_eq!(dav.version, 3);
     sandbox.close().unwrap();
+}
+
+#[tokio::test]
+async fn jianguoyun_matches_the_bare_version_and_remerges_after_a_race() {
+    let mut dav = Dav::new().await;
+    dav.jianguoyun = true;
+    let a = Db::open_in_memory().unwrap();
+    let b = Db::open_in_memory().unwrap();
+    add(&a, "local", None);
+    add(&b, "peer", None);
+    dav.replace_from(&b);
+    let initial = dav.tag();
+    let mut newer = String::new();
+    dav.interleave(&a, |srv, req| {
+        if matches!(req, Replace(_)) && srv.version == 1 {
+            add(&b, "concurrent", None);
+            srv.replace_from(&b);
+            newer = srv.tag();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        dav.requests,
+        [Get(None), Replace(initial), Get(None), Replace(newer)]
+    );
+    assert_eq!(dav.titles(), ["concurrent", "local", "peer"]);
+    assert!(a.get_setting(CURSOR).unwrap().is_none());
+
+    add(&a, "automatic", None);
+    let current = dav.tag();
+    dav.run(&a, Mode::Automatic, |_, _| {}).await.unwrap();
+    assert_eq!(dav.requests, [Get(None), Replace(current)]);
+    assert_eq!(dav.titles(), ["automatic", "concurrent", "local", "peer"]);
+    dav.round(&a).await;
+    assert_eq!(dav.requests, [Get(None)]);
 }
 
 #[tokio::test]
