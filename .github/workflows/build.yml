@@ -9,22 +9,64 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [windows-latest, macos-15-intel, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 684b2690cc82918a718876fa11216307feff2b71
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 54706d98771bcfb419c111a7c97f94e3c632feb6
+          path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Windows'
         with:
-          workspaces: "./src-tauri -> target"
+          node-version: 22
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config
-      - name: Test sync against local fixtures
-        working-directory: src-tauri
-        run: cargo test --locked --lib -- webdav::tests::reproduce_v3140 sync::baseline_status::reproduce_v3140 --nocapture
+      - name: Test v3.14.0 with loopback WebDAV and CLI output samples
+        id: before
+        working-directory: baseline
+        shell: bash
+        run: |
+          set -eu
+          git rev-parse HEAD
+          args=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            npm ci
+            npm run build
+            args=(--release)
+          fi
+          cd src-tauri
+          cargo test --locked "${args[@]}" --lib -- webdav::tests::reproduce_v3140 sync::baseline_status::reproduce_v3140 --nocapture
+      - name: Verify both fixes at the release commit
+        if: ${{ !cancelled() }}
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -eu
+          git rev-parse HEAD
+          args=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            npm ci
+            npm run build
+            args=(--release)
+          fi
+          cd src-tauri
+          cargo test --locked "${args[@]}" --lib -- webdav::tests:: sync::tests::tailscale_status --nocapture
+      - name: Report Windows application startup errors
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=(Get-Date).AddMinutes(-30)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'eisenhower_matrix_lib' } | Select-Object -First 2 -ExpandProperty Message
