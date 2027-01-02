@@ -35,6 +35,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config
+      - name: Give Windows test executables Tauri's Common Controls manifest
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($tree in @('baseline','candidate')) {
+            Push-Location "$tree/src-tauri"
+            cargo fetch --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $manifest = Get-Item "$env:USERPROFILE/.cargo/registry/src/*/tauri-build-2.7.0/src/windows-app-manifest.xml" | Select-Object -First 1
+            if (-not $manifest) { throw "Tauri manifest unavailable" }
+            Copy-Item $manifest.FullName -Destination "test.manifest"
+            $build = @'
+          fn main() {
+              tauri_build::build();
+              println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+              println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}/test.manifest", env!("CARGO_MANIFEST_DIR"));
+          }
+          '@
+            Set-Content -Path build.rs -Value $build -Encoding utf8
+            git diff --exit-code -- src
+            Pop-Location
+          }
       - name: Test v3.14.0 with loopback WebDAV and CLI output samples
         id: before
         working-directory: baseline
@@ -42,14 +64,14 @@ jobs:
         run: |
           set -eu
           git rev-parse HEAD
-          args=()
+          args=(--locked)
           if [[ "$RUNNER_OS" == Windows ]]; then
             npm ci
             npm run build
-            args=(--release)
+            args+=(--release)
           fi
           cd src-tauri
-          cargo test --locked "${args[@]}" --lib -- webdav::tests::reproduce_v3140 sync::baseline_status::reproduce_v3140 --nocapture
+          cargo test "${args[@]}" --lib -- webdav::tests::reproduce_v3140 sync::baseline_status::reproduce_v3140 --nocapture
       - name: Verify both fixes at the release commit
         if: ${{ !cancelled() }}
         working-directory: candidate
@@ -57,14 +79,14 @@ jobs:
         run: |
           set -eu
           git rev-parse HEAD
-          args=()
+          args=(--locked)
           if [[ "$RUNNER_OS" == Windows ]]; then
             npm ci
             npm run build
-            args=(--release)
+            args+=(--release)
           fi
           cd src-tauri
-          cargo test --locked "${args[@]}" --lib -- webdav::tests:: sync::tests::tailscale_status --nocapture
+          cargo test "${args[@]}" --lib -- webdav::tests:: sync::tests::tailscale_status --nocapture
       - name: Report Windows application startup errors
         if: failure() && runner.os == 'Windows'
         shell: pwsh
