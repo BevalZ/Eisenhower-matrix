@@ -57,7 +57,7 @@
 
 ## 功能特性
 
-**[桌面版 v3.14.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.14.0)** 让 CLI 的[独立小窗](docs/agent-integration.md#独立小窗)沿用桌面 Agent 的象限颜色、任务卡片和预演规则。终端运行 `node agent/cli.mjs triage --brief --pretty` 可直接查看今天能推进的任务。脚本继续使用默认 JSON。
+**[桌面版 v3.15.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.15.0)** 修复了坚果云上传失败和 Mac 上无法解析 Tailscale 状态的问题。在「设置 → WebDAV」可查看同步进度、重试失败的同步或开启[自动同步](#webdav-同步)。
 
 | 功能 | 说明 |
 |------|------|
@@ -127,13 +127,13 @@ node agent/cli.mjs resume
 
 ## 下载安装
 
-在 [Releases](https://github.com/BevalZ/Eisenhower-matrix/releases) 页面下载对应平台的安装包。
+在 [Releases](https://github.com/BevalZ/Eisenhower-matrix/releases/latest) 页面下载对应平台的安装包。可用同一页的 `SHA256SUMS.txt` 核对文件。
 
 | 平台 | 格式 | 文件名 |
 |------|------|--------|
-| Windows | NSIS 安装版 / 便携版 `.exe` | `Eisenhower Matrix_*_x64-setup.exe` / `*_x64_portable.exe` |
-| macOS | `.dmg` | `Eisenhower-Matrix_*.dmg` |
-| Linux | `.deb` / `.AppImage` | `eisenhower-matrix_*.deb` |
+| Windows x64 | NSIS 安装版 / 便携版 | `*_x64-setup.exe` / `*_x64_portable.exe` |
+| macOS | 磁盘映像 | Apple 芯片选 `*_aarch64.dmg`，Intel 选 `*_x64.dmg` |
+| Linux x64 | Debian 安装包 / AppImage | `*_amd64.deb` / `*_amd64.AppImage` |
 | Android | `.apk`（测试包见 Actions Artifacts） | `app-*-release.apk` / `app-*-debug.apk` |
 
 > **macOS 提示**：首次打开若提示"无法验证开发者"，请到「系统设置 → 隐私与安全性」点击「仍要打开」。
@@ -274,18 +274,15 @@ base64 -w0 upload-keystore.jks > keystore.b64      # Windows: [Convert]::ToBase6
 
 **同步前请确认是否发送 AI 密钥。** 「设置 → WebDAV → 同步时发送当前 AI 服务的 API Key」默认开启，同时影响 WebDAV 和多端同步。开启后，已保存的当前密钥会随任务发出，并以明文写入 WebDAV 文件。关闭后，本机仍会发送模型和接口地址等配置。这个开关不会删除已上传的副本，也不会阻止接收其他设备发来的密钥。
 
-在「WebDAV 同步」标签页填入：
-- **服务器地址**：完整的备份文件路径，如 `https://dav.example.com/eisenhower/backup.json`
-- **用户名 / 密码**：WebDAV 凭证
+在「设置 → WebDAV」填入完整的备份文件地址（如 `https://dav.example.com/eisenhower/backup.json`）、用户名和密码，然后点「保存配置」。先在网盘创建对应文件夹，首次同步会自动创建缺失的文件。
 
-点击「与 WebDAV 同步」后，应用会下载远端文件，分别合并任务、备注和任务组，按需上传合并结果。如果远端文件不存在，应用会创建它。同一条记录的修改按下文的多端同步规则处理。
+**坚果云**　地址以 `https://dav.jianguoyun.com/dav/` 开头，后接文件夹和文件名。密码栏填写应用专用密码。v3.15.0 支持坚果云返回的无引号版本号。如果旧版报「版本号无法保护写入」，可先在「设置 → 数据」导出 JSON 备份。升级后保留原来的文件地址，点「与 WebDAV 同步」或「重试同步」，无需删除远端文件。
 
-**v3.13.0 改进了并发同步。** 升级后首次同步会重新核对远端文件，补传旧版本可能漏掉的本机记录。
+**手动同步**　点「与 WebDAV 同步」下载并合并任务、备注和任务组，按需上传合并结果。同一条记录的修改按下文的多端同步规则处理。设置页显示本机上次成功时间和当前状态。若提示上传期间有新修改，再同步一次即可补传。
 
-- 服务器支持强 ETag（文件版本标识）和条件写入时，遇到冲突会重新下载、合并并重试一次。再次冲突时会停止上传，已合并的内容保留在本机。请等其他设备完成后，再点「与 WebDAV 同步」。
-- **坚果云**　使用官方地址 `https://dav.jianguoyun.com/dav/`，在后面加上文件夹和文件名。v3.14.0 遇到无引号的版本号时会提示「版本号无法保护写入」。含修复的测试版会把坚果云的版本号原样用于条件写入。升级后保留原来的文件地址，点「与 WebDAV 同步」或「重试同步」即可，无需删除远端文件。
-- 如果提示上传期间有新修改，请再同步一次，把这部分修改也传到远端。
-- 服务器不提供 ETag 时，请让设备轮流同步。如果服务器只返回弱 ETag，应用无法确认写入时文件仍是原版本，会停止覆盖。
+**自动同步**　默认关闭。保存服务器配置后，勾选「在本机自动同步 WebDAV」，设置间隔（1 至 1440 分钟，默认 60 分钟），按需选择启动时同步或本机修改后同步，点「保存自动同步设置」。应用退出后停止。更换地址或账号后需要重新开启。临时网络故障最多自动重试三次。
+
+**多人或多设备写入**　应用使用本次下载的强 ETag 或坚果云版本号保护上传。文件已被其他设备修改时会重新下载、合并并重试一次。再次冲突会停止上传并保留本机修改，请等其他设备完成后再重试。如果服务器完全不提供 ETag，自动同步不会覆盖已有文件，手动同步时请让设备轮流操作。弱 ETag 无法保护覆盖写入。
 
 **「用 WebDAV 覆盖本机」仅用于恢复。** 它会用远端内容替换本机任务，未上传的修改可能丢失。旧版备份文件也可以读取。
 
@@ -297,6 +294,8 @@ base64 -w0 upload-keystore.jks > keystore.b64      # Windows: [Convert]::ToBase6
 2. 打开设置的「多端」页，填写**相同的同步密钥**和**相同的端口**（默认 `47321`）。
 3. 两台设备都点击「开始接受同步」。应用会监听本机 Tailscale 地址，并大约每 45 秒与在线设备自动对齐；也可以手动同步某一台或全部在线设备。
 4. Tailscale ACL 需要允许设备之间访问该 TCP 端口。macOS 首次监听时，系统可能会询问是否允许应用接受网络连接。
+
+**Mac 设备列表为空时**，请确认本机已启动并登录 Tailscale，在「设置 → 多端」点「刷新设备」。v3.15.0 从访达启动时也会使用 [Tailscale 命令行模式](https://tailscale.com/docs/reference/tailscale-cli?tab=macos)。如果仍提示找不到命令，请检查 Tailscale 的命令行工具是否已启用。
 
 合并时保留修改时间较晚的任务，时间相同时按设备 ID 决定。删除记录也会同步。WebDAV 登录密码不会写入任务同步数据。若不希望通过多端同步发送 AI 密钥，请在每台设备的「设置 → WebDAV」中关闭对应开关。
 

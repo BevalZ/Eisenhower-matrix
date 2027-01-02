@@ -24,15 +24,20 @@ on:
 
 env:
   RELEASE_BODY: |
-    ## 本次更新（v3.14.0）
+    ## 本次更新（v3.15.0）
 
-    **CLI 增加终端阅读视图，独立审核小窗沿用桌面 Agent 的样式和确认流程。**
+    **修复了坚果云 WebDAV 上传失败和 Mac 上无法解析 Tailscale 状态的问题。**
 
-    - 运行 `node agent/cli.mjs triage --brief --pretty` 查看今日重点和阻塞原因。用 `list --pretty` 查看任务编号、优先级和截止时间。默认 JSON 输出保持兼容。
-    - 通过 CLI 或 MCP 打开的内置浏览器小窗支持浅色、深色和窄窗布局。四种象限、Agent 理由、任务关系和已选数量分开展示。滚动时可以直接回复。
-    - 审核提案时，取消被引用的前置任务会提示缺失的引用。改选后需要重新预演，查看全部影响后才能确认。
+    - **坚果云**　Windows、macOS 和 Linux 现在都能识别坚果云官方 WebDAV 地址返回的无引号版本号。上传时如果其他设备改了文件，应用会重新下载、合并并重试一次。再次冲突会停止上传，保留本机修改。
+    - **WebDAV 自动同步**　在「设置 → WebDAV」查看本机上次同步成功时间和待上传状态。自动同步默认关闭，可设置间隔，也可选择在启动时或本机修改后同步。退出应用后停止。
+    - **Mac 多端同步**　从访达启动应用时会明确调用 Tailscale 命令行模式。若状态命令返回空内容或无效数据，会继续尝试其他安装路径。更新后可在「设置 → 多端」点「刷新设备」。
+    - **设置窗口**　改进了窄窗口布局、键盘操作、页签选中提示和长错误信息的显示。
 
-    更新后重启桌面应用、外部 Agent 和独立服务。阅读视图省略提交条件，脚本仍使用默认 JSON。查看[小窗截图和命令示例](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.14.0/docs/agent-integration.md#终端阅读视图)或[提需求的术语速查表](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.14.0/docs/requesting-changes.md)。
+    ### 遇到「版本号无法保护写入」的用户
+
+    建议先在「设置 → 数据」导出 JSON 备份。升级后保留原来的坚果云文件地址，点「与 WebDAV 同步」或「重试同步」。**请勿用 WebDAV 覆盖本机**，以免丢失尚未上传的修改。
+
+    同步前请检查「同步时发送当前 AI 服务的 API Key」开关。该选项默认开启，已保存的密钥会以明文写入 WebDAV 文件。[查看同步设置](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.15.0/README.md#webdav-同步)
 
     ## 桌面版下载
 
@@ -43,7 +48,7 @@ env:
     | Linux x64 | `.AppImage` 或 `.deb` |
     | 完整性校验 | `SHA256SUMS.txt` |
 
-    已从源码安装的用户可在项目目录运行 `node agent/cli.mjs upgrade`。首次通过 Agent 安装请参考[安装指南](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.14.0/AGENT_INSTALL.md)。
+    已从源码安装的用户可在项目目录运行 `node agent/cli.mjs upgrade`。首次通过 Agent 安装请参考[安装指南](https://github.com/BevalZ/Eisenhower-matrix/blob/v3.15.0/AGENT_INSTALL.md)。
 
 jobs:
   plan:

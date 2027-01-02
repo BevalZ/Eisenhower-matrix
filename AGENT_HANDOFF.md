@@ -1,5 +1,7 @@
 # Eisenhower Matrix · Agent 开发交接
 
+**[桌面版 v3.15.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.15.0)** 更新 [WebDAV](README.md#webdav-同步) 与 [Tailscale](README.md#tailscale-多端同步) 同步。内置 Agent 文件和接口沿用 v3.14.0。
+
 **[桌面版 v3.14.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.14.0) 新增终端阅读视图，独立小窗与桌面 Agent 共用样式和审核规则。** 标签指向 `067bceb`。见[命令示例](docs/agent-integration.md#终端阅读视图)、[小窗截图](docs/agent-integration.md#独立小窗)和[需求术语速查表](docs/requesting-changes.md)。发布验证见 [HANDOFF.md](HANDOFF.md) 第 22 轮。
 
 v3.13.1 修复了小窗把恢复提案误作新增的问题。先查回收站，再按[恢复提案示例](docs/agent-integration.md#从回收站恢复任务)传入原任务的整数 `task_id`。预演若显示「新增」，请取消并升级、重启桌面应用和相关 Agent 服务。

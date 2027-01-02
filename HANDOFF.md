@@ -11,7 +11,9 @@
 
 ## 0. 当前状态
 
-**main 未发布 · WebDAV 自动同步**　设置 → WebDAV 可查看本机上次成功时间、当前状态和重试入口。保存服务器配置后可按需开启自动同步，默认关闭，间隔默认 60 分钟。启动和本机变更各有独立开关。应用退出后停止，外部每小时同步与 Tailscale 定时器未改动。见第 7 节的 10 步提交和 CI 记录。第 25 轮新增双端落盘冒烟，使用独立临时库和本机回环服务。
+**[桌面版 v3.15.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.15.0)**　集成坚果云条件写入修复 `a06b588`、Mac Tailscale 状态修复 `61da474`、WebDAV 自动同步和设置页改进。升级时保留原地址，在「设置 → WebDAV」点「与 WebDAV 同步」或「重试同步」，不要覆盖本机未上传的修改。发布前验证见第 26、27 轮。
+
+**WebDAV 自动同步**　默认关闭，间隔默认 60 分钟。启动和本机变更各有独立开关。应用退出后停止，外部每小时同步与 Tailscale 定时器未改动。见第 7 节的 10 步提交和 CI 记录。第 25 轮新增双端落盘冒烟，使用独立临时库和本机回环服务。
 
 **[桌面版 v3.14.0](https://github.com/BevalZ/Eisenhower-matrix/releases/tag/v3.14.0) 新增 CLI 阅读视图，独立小窗与桌面 Agent 共用样式和审核规则。** 远端附注标签、CI 和 Release 均指向 [`067bceb`](https://github.com/BevalZ/Eisenhower-matrix/commit/067bceb3272529f0c4dde42beb87f9687c76ddab)。在终端查看简报可用 `node agent/cli.mjs triage --brief --pretty`。脚本继续使用默认 JSON。
 
@@ -161,7 +163,9 @@ python scripts/ci.py log <job_id> "错误|error"     # 过滤日志
 - **数据目录**：桌面沿用 `dirs` 的历史路径（老数据不能丢），手机用 `app_data_dir`；改这里等于迁移用户数据，先想清楚。
 - **迁移顺序**：`ensure_sync_columns` 里先补 uid/时间列 → 修重复 uid → 再建唯一索引；索引建失败会让 `Db::open` panic。
 - **同步合并**　`merge_workspace` 对普通任务按每 2000 条一个事务处理。带关系、任务组或备注的载荷在同一事务内合并。`remote_schema < 1` 时保留本地 `due_at`。
-- **WebDAV 并发**　首次创建用 `If-None-Match: *`，自动替换已有文件必须使用本轮下载的强 ETag。手动同步首次遇到无 ETag 的已有文件仍用 `If-Match: *`，这只能验证文件存在，需避免并发写入。412 后重新下载、合并并重试一次。缺少安全版本或再次冲突时停止上传。
+- **Mac Tailscale**　[官方客户端](https://tailscale.com/docs/reference/tailscale-cli?tab=macos)兼作图形应用和命令行工具。仅给查询状态的子进程设置 `TAILSCALE_BE_CLI=1`。成功退出仍需解析出带 `BackendState` 的完整 JSON，空输出或无效数据才换路径。已停止或未登录是有效状态。测试用虚构设备，不依赖真实 tailnet。
+- **WebDAV 并发**　首次创建用 `If-None-Match: *`，替换已有文件时用本轮下载的强 ETag 或下述坚果云版本号。只有手动同步首次下载时完全缺少 ETag 才用 `If-Match: *`，这只能验证文件存在，需避免并发写入。412 后重新下载、合并并重试一次。版本不可用或再次冲突时停止上传。
+- **坚果云 ETag**　仅对 `https://dav.jianguoyun.com/dav/` 下的文件接受单个无引号版本号（ASCII 字母、数字、下划线和连字符）。按原值发送 `If-Match`，补引号可能导致 412。该值不进游标，下次仍读完整文件。弱标签、通配符、重复字段和空值都不能授权替换。见[回环测试](src-tauri/src/webdav/tests.rs)和[坚果云条件请求实测记录](https://github.com/yetone/magpie/issues/4927#issuecomment-6608356823)。
 - **WebDAV 进度**　`webdav_cursor_v2` 只记录已上传或与远端逐项核对过的快照。任务、删除记录、备注、组和时间戳在同一 SQLite 读事务中获取。导入或合并旧时间戳的记录时，在写事务内更新 `webdav_revision`。上传后读到的新版本仅用于标记待上传和安排补传。只有匹配的强 ETag 游标能发起条件下载。
 - **WebDAV 状态**　`webdav_last_success_at` 表示本机上次成功时间。`webdav_last_version` 记录当时核对过的版本，和当前任务、备注、组及 AI 配置的版本比较以识别待上传。`webdav_last_error` 只保存错误类别。切换地址或账号时清空本机状态并关闭自动同步。覆盖恢复始终单独手动确认。
 - **WebDAV 重试**　启用后间隔可设 1 至 1440 分钟。启动触发延迟 3 秒。启用变更触发后，每 2 秒采样一次已提交版本，观察到变化后静默 5 秒再合并。暂时性网络错误和 HTTP 408、429、500、502 至 504 最多追加 3 次自动重试，分别等待 15、60、300 秒。等待时释放锁，每次重读远端。手动同步和改设置会中断等待。
@@ -223,7 +227,8 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 | Agent 入口 | `--pretty` 供阅读，省略提交条件。自动化使用默认 JSON，按[预演与确认规则](docs/agent-integration.md#确认冲突与迟到的回复)核对末页 `preconditions`。独立页面支持勾选、查重和确认。要编辑单条提案的标题、象限或优先级，请用桌面小窗。 |
 | 层级编号 | 两台设备离线时分别给同一父任务添加子项，恢复连接并双向同步。检查各自原有编号不变、同库内无重号、按编号能找到正确任务。旧备份无法还原未记录的历史序号。 |
 | 实机回归 | 在目标平台安装桌面包，检查中文输入、跨页选取历史步骤、版本冲突后重新预演和多选移组。Android 本轮未构建，仍需检查冷启动、触屏拖拽、横屏、移动网络下的 AI 和 WebDAV。 |
-| 工作区同步 | 用独立测试文件和虚构任务确认服务端返回强 ETag、拒绝过期条件写入。两台设备分别新增子项和备注，检查重试、归档组恢复和删除撤销。没有强 ETag 的已有文件不会自动上传。无 ETag 时如需手动同步，应先确认其他写入方已停。 |
+| Mac 多端同步 | 从访达打开应用后在「设置 → 多端」刷新设备，验证官方客户端和命令行工具的连接、停止和重新登录。实机测试应避免分享包含真实设备信息的状态 JSON。 |
+| 工作区同步 | 用独立文件和虚构任务实测坚果云返回的版本号，确认过期版本被拒绝，重新合并后两端都能读到各自新增的子项和备注。另查归档组恢复和删除撤销。已有文件缺少可用版本号时不会自动上传。无 ETag 时如需手动同步，应先确认其他写入方已停。 |
 | 隐私与备份 | `sync_ai_key` 默认开启时，AI 密钥可随同步写入 WebDAV 明文文件。可在设置里关闭发送。Android 凭据仍存应用私有数据库，后续评估系统密钥库。正式签名备份应单独保管，历史说明见第 6 轮。 |
 | 同步与历史 | 桌面对等同步已有按设备水位增量和全量回退，`sync_all_peers` 仍串行。全量传输要关注 16 MiB 限制与已完成墓碑增长。WebDAV 整库恢复可能重排本地 ID，恢复后重新查询再操作。 |
 | 启动失败 | 桌面启动在创建 WebView 前预注册 `AppState`，首次打开数据库失败会在 `setup` 重试。两次均失败时仍需设计可恢复的错误提示，保留启动顺序以免重现窗口抢跑。 |
@@ -233,6 +238,18 @@ Agent 示例使用隔离数据库，见 [Agent 开发手册](AGENT_HANDOFF.md)�
 ---
 
 ## 8. 变更日志（新的一轮追加在最上面）
+
+### 第 27 轮 · 2027-01-02 · Mac Tailscale 状态与桌面版 v3.15.0
+
+- 旧版桌面程序在虚拟显示器中能列出模拟设备，给同一份状态 JSON 加一行提示后设备消失。[`61da474`](https://github.com/BevalZ/Eisenhower-matrix/commit/61da474774aacae919b6f4cc023f3b75887a1446) 修复 macOS 子进程模式、状态解析和无效输出时的路径回退。保留 5 秒超时和 100.64.0.0/10 地址限制。新增解析及子进程测试。
+- [旧版三平台对照](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/53276911122)使用 v3.14.0 原有业务代码，仅在独立验证分支更换测试和构建步骤。新版包含第 26 轮坚果云修复和默认关闭的自动同步。未连接真实网盘或 tailnet。
+
+### 第 26 轮 · 2027-01-02 · 坚果云 WebDAV 条件写入
+
+- [修复前测试 4edadd1](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/53272780902) 中，`jianguoyun_matches_the_bare_version_and_remerges_after_a_race` 复现「版本号无法保护写入」，其余 136 项 Rust 测试通过，1 项忽略。[a06b588](https://github.com/BevalZ/Eisenhower-matrix/commit/a06b588e9065903924fe821d06882b1e16101ccf) 将版本号识别限定到坚果云官方 WebDAV 地址。手动、自动同步共用条件写入和一次冲突重试。
+- [Desktop Build 测试](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/53273328666/job/164978881628) 通过前端 123 项、Agent 93 项和 Rust 139 项，另有 1 项手动性能基准按设计忽略。回环测试断言收到 412 后重新下载、重新合并、用新版本号重试，两端先后的三项修改全部保留。下次自动同步使用新下载的版本号。另测官方地址识别、无效和重复版本号。
+- [Mac 构建](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/53273328666/job/164980860130) 的两份 ZIP 与 Actions 记录的 SHA-256 一致。两份 DMG 均通过完整性检查，已核对应用标识、Mach-O 架构、46 份内置文件和坚果云匹配规则。对照同版本正式包，确认该正式版不含修复。测试阶段未改远端 `main`、标签或 Release。未在 Mac 实机或真实坚果云账号上验证。
+- 用 [Linux 测试包](https://github.com/BevalZ/Eisenhower-matrix/actions/runs/53273328666/job/164980860193)和 v3.14.0 正式包共用一份隔离的临时库。普通回环服务器返回无引号版本号时复现旧版报错，新版保留原配置和三条任务。改用强 ETag 后，点击「重试同步」遇到一次 412，重新合并后两端都有四条任务。连续两次 412 后停止上传，重启再试，两端七条任务一致。启动自动同步时拒绝弱 ETag，恢复有效版本后由本机修改触发同步，十条任务一致，SQLite 完整性检查通过。坚果云专用的无引号写入由上面的 Rust 测试覆盖。
 
 ### 第 25 轮 · 2026-12-31 · WebDAV 双端落盘冒烟
 
