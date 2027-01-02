@@ -93,7 +93,12 @@ pub fn save_target(db: &Db, url: &str, username: &str) -> Result<(), String> {
     db.set_settings_batch(&updates)
 }
 
-pub fn validate_url(url: &str) -> Result<(), String> {
+pub struct DavEndpoint {
+    url: reqwest::Url,
+    jianguoyun: bool,
+}
+
+pub fn parse_endpoint(url: &str) -> Result<DavEndpoint, String> {
     let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "WebDAV 地址无效".to_string())?;
     match parsed.scheme() {
         "https" | "http" => {}
@@ -105,7 +110,14 @@ pub fn validate_url(url: &str) -> Result<(), String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("请把账号密码填在单独的字段，不要写进地址".into());
     }
-    Ok(())
+    let jianguoyun = parsed.scheme() == "https"
+        && parsed.host_str() == Some("dav.jianguoyun.com")
+        && parsed.port().is_none()
+        && parsed.path().starts_with("/dav/");
+    Ok(DavEndpoint {
+        url: parsed,
+        jianguoyun,
+    })
 }
 
 fn client() -> Result<&'static reqwest::Client, String> {
@@ -142,20 +154,50 @@ fn network_error(error: reqwest::Error) -> Failure {
 enum WebdavDownload {
     NotFound,
     NotModified,
-    Found { body: String, etag: Option<String> },
+    Found { body: String, etag: Etag },
 }
 
 enum WebdavUpload {
-    Uploaded { etag: Option<String> },
+    Uploaded { etag: Etag },
     PreconditionFailed,
 }
 
-fn extract_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    headers
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+enum Etag {
+    Missing,
+    Invalid,
+    Strong(String),
+    Jianguoyun(String),
+}
+
+impl DavEndpoint {
+    fn etag(&self, headers: &reqwest::header::HeaderMap) -> Etag {
+        let mut values = headers.get_all(reqwest::header::ETAG).iter();
+        let Some(value) = values.next() else {
+            return Etag::Missing;
+        };
+        // A malformed or repeated field must never enable the manual missing-tag fallback.
+        let Ok(tag) = value.to_str() else {
+            return Etag::Invalid;
+        };
+        let tag = tag.trim();
+        if values.next().is_some() {
+            return Etag::Invalid;
+        }
+        if strong_etag(tag) {
+            return Etag::Strong(tag.to_owned());
+        }
+        // Nutstore compares its unquoted, URL-safe token verbatim in If-Match.
+        // Adding quotes causes a 412. Only use it for this download's PUT.
+        if self.jianguoyun
+            && !tag.is_empty()
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Etag::Jianguoyun(tag.to_owned());
+        }
+        Etag::Invalid
+    }
 }
 
 // A wildcard or a list would test a different condition than the specific
@@ -174,16 +216,15 @@ enum WriteCondition<'a> {
 }
 
 async fn upload(
-    url: &str,
+    endpoint: &DavEndpoint,
     username: &str,
     password: &str,
     body: String,
     condition: WriteCondition<'_>,
 ) -> Result<WebdavUpload, Failure> {
-    validate_url(url)?;
     let client = client()?;
     let req = client
-        .put(url.trim())
+        .put(endpoint.url.clone())
         .timeout(TIMEOUT)
         .basic_auth(username, Some(password))
         .header("Content-Type", "application/json");
@@ -200,21 +241,20 @@ async fn upload(
     if !resp.status().is_success() {
         return Err(status_error(resp.status()));
     }
-    let etag = extract_etag(resp.headers());
+    let etag = endpoint.etag(resp.headers());
     Ok(WebdavUpload::Uploaded { etag })
 }
 
 /// Download the payload from the WebDAV server with optional `If-None-Match` fast-path.
 async fn download_with_etag(
-    url: &str,
+    endpoint: &DavEndpoint,
     username: &str,
     password: &str,
     if_none_match: Option<&str>,
 ) -> Result<WebdavDownload, Failure> {
-    validate_url(url)?;
     let client = client()?;
     let mut req = client
-        .get(url.trim())
+        .get(endpoint.url.clone())
         .timeout(TIMEOUT)
         .basic_auth(username, Some(password));
     if let Some(tag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
@@ -236,14 +276,18 @@ async fn download_with_etag(
     if !resp.status().is_success() {
         return Err(status_error(resp.status()));
     }
-    let etag = extract_etag(resp.headers());
+    let etag = endpoint.etag(resp.headers());
     let body = resp.text().await.map_err(network_error)?;
     Ok(WebdavDownload::Found { body, etag })
 }
 
 /// Download the payload from the WebDAV server; `None` if the file doesn't exist yet.
-pub async fn download(url: &str, username: &str, password: &str) -> Result<Option<String>, String> {
-    match download_with_etag(url, username, password, None)
+pub async fn download(
+    endpoint: &DavEndpoint,
+    username: &str,
+    password: &str,
+) -> Result<Option<String>, String> {
+    match download_with_etag(endpoint, username, password, None)
         .await
         .map_err(Failure::message)?
     {
@@ -284,8 +328,8 @@ impl LocalVersion {
         Ok(*self == Self::read(db)?)
     }
 
-    fn save(self, db: &Db, etag: Option<String>) -> Result<(), String> {
-        let Some(etag) = etag.filter(|tag| strong_etag(tag)) else {
+    fn save(self, db: &Db, etag: Etag) -> Result<(), String> {
+        let Etag::Strong(etag) = etag else {
             return db.delete_setting(CURSOR);
         };
         let cursor = Cursor {
@@ -366,7 +410,7 @@ pub async fn run(app: &tauri::AppHandle, mode: Mode) -> Result<SyncResult, Failu
     }
     let before = db.webdav_version().ok();
     let result = match crate::webdav_credentials(&state) {
-        Ok((url, username, password)) => sync(db, &url, &username, &password, mode).await,
+        Ok((endpoint, username, password)) => sync(db, &endpoint, &username, &password, mode).await,
         Err(message) => {
             let error = Failure::Failed(message);
             error.record(db);
@@ -387,12 +431,12 @@ pub async fn run(app: &tauri::AppHandle, mode: Mode) -> Result<SyncResult, Failu
 
 async fn sync(
     db: &Db,
-    url: &str,
+    endpoint: &DavEndpoint,
     username: &str,
     password: &str,
     mode: Mode,
 ) -> Result<SyncResult, Failure> {
-    let result = merge(db, url, username, password, mode).await;
+    let result = merge(db, endpoint, username, password, mode).await;
     if let Err(failure) = &result {
         failure.record(db);
     }
@@ -401,7 +445,7 @@ async fn sync(
 
 async fn merge(
     db: &Db,
-    url: &str,
+    endpoint: &DavEndpoint,
     username: &str,
     password: &str,
     mode: Mode,
@@ -421,7 +465,7 @@ async fn merge(
         // the full file, re-merge it and protect the PUT with its new version.
         let conditional = probe.take();
         let download = download_with_etag(
-            url,
+            endpoint,
             username,
             password,
             conditional.map(|c| c.etag.as_str()),
@@ -443,7 +487,7 @@ async fn merge(
                     0,
                 ));
             }
-            WebdavDownload::NotFound => (None, None),
+            WebdavDownload::NotFound => (None, Etag::Missing),
             WebdavDownload::Found { body, etag } => (Some(body), etag),
         };
 
@@ -483,22 +527,22 @@ async fn merge(
             return Ok(completed(db, version, message, applied));
         }
         drop((incoming, workspace));
-        let condition = match (missing, remote_etag.as_deref()) {
+        let condition = match (missing, &remote_etag) {
             (true, _) => WriteCondition::Create,
-            (false, Some(tag)) if strong_etag(tag) => WriteCondition::Replace(tag),
-            (false, None) if !retried && mode == Mode::Manual => WriteCondition::Existing,
-            (false, None) if !retried => {
+            (false, Etag::Strong(tag) | Etag::Jianguoyun(tag)) => WriteCondition::Replace(tag),
+            (false, Etag::Missing) if !retried && mode == Mode::Manual => WriteCondition::Existing,
+            (false, Etag::Missing) if !retried => {
                 return Err(Failure::Conflict(
                     "服务器未提供强 ETag，已停止自动上传。本机修改已保留。".into(),
                 ))
             }
-            (false, Some(_)) => {
+            (false, Etag::Invalid) => {
                 return Err(Failure::Conflict(
-                    "WebDAV 返回的版本号无法保护写入，已停止上传。请检查服务器是否支持强 ETag"
+                    "WebDAV 返回的版本号无法保护写入，已停止上传。本机修改已保留，请检查服务器是否支持强 ETag"
                         .into(),
                 ))
             }
-            (false, None) => {
+            (false, Etag::Missing) => {
                 return Err(Failure::Conflict(
                     "WebDAV 冲突后未返回文件版本，已停止上传。请检查其他设备的同步状态后重试"
                         .into(),
@@ -512,7 +556,7 @@ async fn merge(
             .count();
         let body = serde_json::to_string(&snapshot).map_err(|e| e.to_string())?;
         drop(snapshot);
-        match upload(url, username, password, body, condition).await? {
+        match upload(endpoint, username, password, body, condition).await? {
             WebdavUpload::PreconditionFailed if !retried => retried = true,
             WebdavUpload::PreconditionFailed => {
                 return Err(Failure::Conflict(
@@ -528,7 +572,7 @@ async fn merge(
                 } else {
                     format!("同步完成，本机更新了 {applied} 条{ai_note}，上传了 {uploaded} 个任务")
                 };
-                if !missing && remote_etag.is_none() {
+                if !missing && matches!(remote_etag, Etag::Missing) {
                     message.push_str("。服务器未提供版本号，请避免多台设备同时同步");
                 }
                 if !version.current(db)? {

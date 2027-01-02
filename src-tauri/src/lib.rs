@@ -548,7 +548,7 @@ async fn save_webdav(
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let url = config.url.trim().to_string();
-    webdav::validate_url(&url)?;
+    webdav::parse_endpoint(&url)?;
     let username = config.username.trim().to_string();
     let password = config.password;
     let _guard = state.webdav_lock.lock().await;
@@ -1109,12 +1109,13 @@ async fn import_data(json: String, state: tauri::State<'_, AppState>) -> Result<
 
 // ---- WebDAV Sync ----
 
-/// Saved WebDAV connection details: (url, username, password).
-fn webdav_credentials(state: &AppState) -> Result<(String, String, String), String> {
+/// Saved WebDAV connection details with a validated endpoint.
+fn webdav_credentials(state: &AppState) -> Result<(webdav::DavEndpoint, String, String), String> {
     let url = state.db.get_setting("webdav_url")?.ok_or("未配置 WebDAV")?;
+    let endpoint = webdav::parse_endpoint(&url)?;
     let username = state.db.get_setting("webdav_username")?.unwrap_or_default();
     let password = secrets::get(&state.db, secrets::WEBDAV_PASSWORD)?.unwrap_or_default();
-    Ok((url, username, password))
+    Ok((endpoint, username, password))
 }
 
 #[tauri::command]
@@ -1127,8 +1128,8 @@ async fn sync_to_webdav(app: tauri::AppHandle) -> Result<SyncResult, String> {
 #[tauri::command]
 async fn restore_from_webdav(state: tauri::State<'_, AppState>) -> Result<SyncResult, String> {
     let _guard = state.webdav_lock.lock().await;
-    let (url, username, password) = webdav_credentials(&state)?;
-    let json = webdav::download(&url, &username, &password)
+    let (endpoint, username, password) = webdav_credentials(&state)?;
+    let json = webdav::download(&endpoint, &username, &password)
         .await?
         .ok_or("WebDAV 上还没有备份文件")?;
     // 单次 JSON 解析同时提取任务备份与 AI 配置，避免大文件二次反序列化。

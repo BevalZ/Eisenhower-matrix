@@ -14,6 +14,8 @@ enum Request {
 }
 use Request::*;
 
+const JIANGUOYUN_URL: &str = "https://dav.jianguoyun.com/dav/tasks.json";
+
 struct Dav {
     listener: TcpListener,
     body: Option<String>,
@@ -96,7 +98,11 @@ impl Dav {
         mut before: impl FnMut(&mut Self, &Request),
     ) -> Result<SyncResult, String> {
         self.requests.clear();
-        let url = self.url();
+        let mut endpoint = parse_endpoint(&self.url()).unwrap();
+        if self.jianguoyun {
+            // Use the real endpoint's ETag rules with loopback transport only.
+            endpoint.jianguoyun = parse_endpoint(JIANGUOYUN_URL).unwrap().jianguoyun;
+        }
         let server = async {
             loop {
                 let (mut socket, _) = self.listener.accept().await.unwrap();
@@ -158,7 +164,7 @@ impl Dav {
             }
         };
         tokio::select! {
-            result = sync(db, &url, "", "", mode) => result.map_err(Failure::message),
+            result = sync(db, &endpoint, "", "", mode) => result.map_err(Failure::message),
             _ = server => unreachable!(),
             _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("WebDAV test timed out"),
         }
@@ -840,10 +846,65 @@ async fn settings_only_edits_during_put_do_not_advance_the_uploaded_version() {
 }
 
 #[test]
-fn only_single_strong_validators_can_authorize_replacement() {
+fn only_single_quoted_validators_are_strong() {
     assert!(strong_etag("\"version,1\""));
     assert!(strong_etag("\"\""));
     for tag in ["*", "W/\"v1\"", "v1", "\"v1\", \"v2\"", "\"a b\""] {
         assert!(!strong_etag(tag));
     }
+}
+
+#[test]
+fn bare_etags_are_specific_to_the_jianguoyun_dav_endpoint() {
+    use reqwest::header::{HeaderMap, ETAG};
+    let mut headers = HeaderMap::new();
+    let bare = "abcD_eFghi-jKlmN00001Q";
+    headers.insert(ETAG, bare.parse().unwrap());
+    for url in [
+        JIANGUOYUN_URL,
+        "https://DAV.JIANGUOYUN.COM:443/dav/a/b.json",
+    ] {
+        assert!(matches!(
+            parse_endpoint(url).unwrap().etag(&headers),
+            Etag::Jianguoyun(tag) if tag == bare
+        ));
+    }
+    for url in [
+        "https://example.org/dav/tasks.json",
+        "https://dav.jianguoyun.com.example.org/dav/tasks.json",
+        "https://example.org/dav.jianguoyun.com/dav/tasks.json",
+        "http://dav.jianguoyun.com/dav/tasks.json",
+        "https://dav.jianguoyun.com:8443/dav/tasks.json",
+        "https://dav.jianguoyun.com/other/tasks.json",
+    ] {
+        assert!(
+            matches!(parse_endpoint(url).unwrap().etag(&headers), Etag::Invalid),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn jianguoyun_still_rejects_weak_and_ambiguous_versions() {
+    use reqwest::header::{HeaderMap, HeaderValue, ETAG};
+    let endpoint = parse_endpoint(JIANGUOYUN_URL).unwrap();
+    let mut headers = HeaderMap::new();
+    assert!(matches!(endpoint.etag(&headers), Etag::Missing));
+    for tag in [
+        "",
+        "*",
+        "W/\"v1\"",
+        "\"v1\", \"v2\"",
+        "abcD_eFghi,jKlmN00001Q",
+        "abcD_eFghi jKlmN00001Q",
+    ] {
+        headers.insert(ETAG, tag.parse().unwrap());
+        assert!(matches!(endpoint.etag(&headers), Etag::Invalid), "{tag:?}");
+    }
+    headers.insert(ETAG, HeaderValue::from_bytes(b"\xff").unwrap());
+    assert!(matches!(endpoint.etag(&headers), Etag::Invalid));
+    headers.insert(ETAG, "\"v1\"".parse().unwrap());
+    assert!(matches!(endpoint.etag(&headers), Etag::Strong(_)));
+    headers.append(ETAG, "abcD_eFghi-jKlmN00001Q".parse().unwrap());
+    assert!(matches!(endpoint.etag(&headers), Etag::Invalid));
 }
