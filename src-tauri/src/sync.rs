@@ -227,8 +227,8 @@ pub async fn tailscale_status() -> TailscaleStatus {
         mobile_status()
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    match tailscale_status_json().await {
-        Ok(raw) => parse_status(&raw),
+    match read_tailscale_status(TAILSCALE_BINS).await {
+        Ok(status) => status,
         Err(message) => TailscaleStatus {
             running: false,
             hostname: String::new(),
@@ -527,34 +527,29 @@ async fn sync_online(db: Arc<Db>) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn tailscale_bins() -> Vec<String> {
-    let mut bins = vec!["tailscale".to_string()];
+const TAILSCALE_BINS: &[&str] = &[
+    "tailscale",
     #[cfg(target_os = "macos")]
-    {
-        bins.push("/Applications/Tailscale.app/Contents/MacOS/Tailscale".into());
-        bins.push("/opt/homebrew/bin/tailscale".into());
-        bins.push("/usr/local/bin/tailscale".into());
-    }
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    #[cfg(target_os = "macos")]
+    "/opt/homebrew/bin/tailscale",
     #[cfg(target_os = "linux")]
-    {
-        bins.push("/usr/bin/tailscale".into());
-        bins.push("/usr/local/bin/tailscale".into());
-    }
+    "/usr/bin/tailscale",
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    "/usr/local/bin/tailscale",
     #[cfg(target_os = "windows")]
-    {
-        bins.push(r"C:\Program Files\Tailscale\tailscale.exe".into());
-    }
-    bins
-}
+    r"C:\Program Files\Tailscale\tailscale.exe",
+];
 
-/// Runs `tailscale status --json` off the async workers: the old `std::process` call blocked
-/// a runtime thread for the whole run, and a hung binary could freeze a sync round forever.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-async fn tailscale_status_json() -> Result<String, String> {
-    let mut last_error = "未找到 Tailscale".to_string();
-    for bin in tailscale_bins() {
-        let mut cmd = tokio::process::Command::new(&bin);
+async fn read_tailscale_status(bins: &[&str]) -> Result<TailscaleStatus, String> {
+    let mut failure = None;
+    for &bin in bins {
+        let mut cmd = tokio::process::Command::new(bin);
         cmd.args(["status", "--json"]);
+        // The Mac app doubles as the CLI. A Finder launch lacks terminal environment variables.
+        #[cfg(target_os = "macos")]
+        cmd.env("TAILSCALE_BE_CLI", "1");
         // Leaving the child behind on timeout would keep it running for the rest of the session.
         cmd.kill_on_drop(true);
         // A GUI app that spawns a console program gets a console window unless told otherwise;
@@ -566,40 +561,49 @@ async fn tailscale_status_json() -> Result<String, String> {
         }
         match tokio::time::timeout(TAILSCALE_TIMEOUT, cmd.output()).await {
             Ok(Ok(output)) if output.status.success() => {
-                return String::from_utf8(output.stdout)
-                    .map_err(|_| "Tailscale 输出不是 UTF-8".to_string());
+                if let Some(status) = std::str::from_utf8(&output.stdout)
+                    .ok()
+                    .and_then(parse_status)
+                {
+                    return Ok(status);
+                }
+                // Some launchers exit successfully without returning status. Try the next CLI.
+                failure = Some("Tailscale 未返回有效的状态 JSON。请确认命令行工具可用，重启 Tailscale 后刷新设备。");
             }
-            Ok(Ok(output)) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                last_error = format!("{bin} 执行失败：{}{}", stderr.trim(), stdout.trim());
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                failure.get_or_insert("读取 Tailscale 状态超时，请重启 Tailscale 后刷新设备。");
             }
-            Ok(Err(err)) => last_error = format!("{bin}：{err}"),
-            Err(_) => last_error = format!("{bin} 执行超时"),
+            _ => {
+                failure.get_or_insert("无法读取 Tailscale 状态，请确认已启动并登录 Tailscale。");
+            }
         }
     }
-    Err(format!(
-        "无法读取 Tailscale 状态。请安装 Tailscale 并登录同一 tailnet。{last_error}"
-    ))
+    Err(failure
+        .unwrap_or("未找到 Tailscale，请安装并启用命令行工具。")
+        .into())
 }
 
-fn parse_status(raw: &str) -> TailscaleStatus {
-    let value: Value = match serde_json::from_str(raw) {
-        Ok(value) => value,
-        Err(_) => {
-            return TailscaleStatus {
-                running: false,
-                hostname: String::new(),
-                ip: String::new(),
-                peers: Vec::new(),
-                message: "无法解析 Tailscale 状态".into(),
-            };
+fn parse_status(raw: &str) -> Option<TailscaleStatus> {
+    // Ignore complete diagnostic lines, but require one intact JSON document.
+    let mut raw = raw.trim_start().trim_start_matches('\u{feff}').trim_start();
+    while !raw.starts_with('{') {
+        let (line, rest) = raw.split_once('\n')?;
+        if line.starts_with('[') || line.contains('{') {
+            return None;
         }
-    };
-    let state = value.get("BackendState").and_then(Value::as_str).unwrap_or("");
-    let self_node = value.get("Self").cloned().unwrap_or(Value::Null);
-    let hostname = node_name(&self_node);
-    let ip = tailscale_ipv4(self_node.get("TailscaleIPs")).unwrap_or_default();
+        raw = rest.trim_start();
+    }
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let state = value.get("BackendState")?.as_str()?.trim();
+    if state.is_empty() {
+        return None;
+    }
+    let self_node = &value["Self"];
+    let hostname = node_name(self_node);
+    let ip = tailscale_ipv4(self_node.get("TailscaleIPs"))
+        .or_else(|| tailscale_ipv4(value.get("TailscaleIPs")))
+        .unwrap_or_default();
     let mut peers = Vec::new();
     if let Some(map) = value.get("Peer").and_then(Value::as_object) {
         for peer in map.values() {
@@ -622,18 +626,18 @@ fn parse_status(raw: &str) -> TailscaleStatus {
     let running = state == "Running" && !ip.is_empty();
     let message = if running {
         String::new()
-    } else if state.is_empty() {
-        "Tailscale 未运行".into()
+    } else if state == "Running" {
+        "Tailscale 已运行，但本机没有可用于同步的 Tailscale IPv4 地址。".into()
     } else {
         format!("Tailscale 状态：{state}")
     };
-    TailscaleStatus {
+    Some(TailscaleStatus {
         running,
         hostname,
         ip,
         peers,
         message,
-    }
+    })
 }
 
 fn node_name(node: &Value) -> String {
@@ -882,6 +886,102 @@ fn secrets_match(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tailscale_status_reads_cli_notices_and_keeps_only_tailnet_addresses() {
+        let json = r#"{
+            "BackendState": "Running",
+            "Self": {"HostName":"OfficeMac", "TailscaleIPs":["fd00::1","100.64.0.7"]},
+            "Peer": {
+                "first": {"HostName":"ExamplePC","Online":true,"OS":"windows","TailscaleIPs":["100.65.0.8"]},
+                "second": {"HostName":"Unrelated","Online":true,"TailscaleIPs":["192.168.1.2"]}
+            }
+        }"#;
+        for prefix in [
+            "",
+            "\u{feff}",
+            "Warning: CLI and server versions differ\r\n\n",
+        ] {
+            let status = parse_status(&format!("{prefix}{json}\n")).unwrap();
+            assert!(status.running);
+            assert_eq!(status.hostname, "OfficeMac");
+            assert_eq!(status.ip, "100.64.0.7");
+            assert_eq!(status.peers.len(), 1);
+            assert_eq!(status.peers[0].ip, "100.65.0.8");
+            assert!(status.peers[0].online);
+        }
+    }
+
+    #[test]
+    fn tailscale_status_distinguishes_inactive_states_from_bad_output() {
+        for state in ["Stopped", "NeedsLogin", "Starting"] {
+            let status =
+                parse_status(&format!(r#"{{"BackendState":"{state}","Self":null}}"#)).unwrap();
+            assert!(!status.running && status.message.contains(state));
+        }
+        let running =
+            parse_status(r#"{"BackendState":"Running","TailscaleIPs":["100.64.0.7"]}"#).unwrap();
+        assert!(running.running);
+        let ipv6 =
+            parse_status(r#"{"BackendState":"Running","TailscaleIPs":["fd00::1"]}"#).unwrap();
+        assert!(!ipv6.running && ipv6.message.contains("IPv4"));
+        for invalid in [
+            "",
+            "not JSON",
+            "{}",
+            "null",
+            r#"{"BackendState":""}"#,
+            r#"{"BackendState":42}"#,
+            r#"{"BackendState":"Running""#,
+            "{\n\"nested\":\n{\"BackendState\":\"Running\"}",
+            "{\"BackendState\":\"Stopped\"}\n{\"BackendState\":\"Running\"}",
+            "[\n{\"BackendState\":\"Running\"}\n]",
+        ] {
+            assert!(parse_status(invalid).is_none(), "{invalid:?}");
+        }
+    }
+
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    #[tokio::test]
+    async fn tailscale_status_tries_another_cli_after_empty_or_invalid_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let empty = script("empty", "exit 0");
+        let malformed = script("bad", "echo 'private fixture marker'");
+        let working = script(
+            "Tailscale",
+            r#"
+            [ "$*" = "status --json" ] || exit 2
+            if [ "$(uname -s)" = Darwin ]; then
+                [ "$TAILSCALE_BE_CLI" = "1" ] || exit 3
+            fi
+            echo '{"BackendState":"Running","Self":{"TailscaleIPs":["100.65.0.8"]}}'
+        "#,
+        );
+        let bad = [
+            empty.to_str().unwrap(),
+            malformed.to_str().unwrap(),
+            "/missing/tailscale",
+        ];
+        let error = read_tailscale_status(&bad).await.unwrap_err();
+        assert!(error.contains("JSON") && !error.contains("private fixture marker"));
+        let mut bins = bad.to_vec();
+        bins.push(working.to_str().unwrap());
+        let status = read_tailscale_status(&bins).await.unwrap();
+        assert!(status.running);
+        assert_eq!(status.ip, "100.65.0.8");
+        let offline = script("stopped", r#"echo '{"BackendState":"Stopped"}'"#);
+        let status = read_tailscale_status(&[offline.to_str().unwrap(), working.to_str().unwrap()])
+            .await
+            .unwrap();
+        assert!(!status.running && status.message.contains("Stopped"));
+    }
 
     fn sample_input(title: &str) -> TaskInput {
         TaskInput {

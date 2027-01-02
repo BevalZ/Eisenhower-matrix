@@ -931,7 +931,7 @@ async function doRestore() {
           <div class="section">
             <label class="section-label">Tailscale 同步</label>
             <p class="hint">两端登录同一个 tailnet，填写相同密钥和端口，并都点击「开始接受同步」。之后大约每 45 秒自动对齐，也可以手动同步。任务按修改时间合并，不会整库覆盖。系统时间需要大致准确。</p>
-            <div class="status" :class="tailscale?.running ? 'ok' : 'warn'">
+            <div class="status" role="status" :class="tailscale?.running ? 'ok' : 'warn'">
               <span class="dot"></span>
               <span v-if="tailscale?.running">本机 {{ tailscale.hostname }} · {{ tailscale.ip }}</span>
               <span v-else>{{ tailscale?.message || "尚未检查 Tailscale" }}</span>
