@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, reactive, ref, watch } from "vue";
 import TaskCard from "./TaskCard.vue";
 import QuadrantColumn, { type ColumnHandle } from "./QuadrantColumn.vue";
 const TaskEditDialog = defineAsyncComponent(() => import("./TaskEditDialog.vue"));
@@ -10,13 +10,15 @@ import { QUADRANT_META } from "../types";
 import { useTasks } from "../composables/useTasks";
 import { useBoardDrag } from "../composables/useBoardDrag";
 import { useDueReminders } from "../composables/useDueReminders";
-import { clampIndex, naturalIndex, planDrop, type TaskMove } from "../ordering";
+import { planDrop, type TaskMove } from "../ordering";
+import { taskTreeRows, type TaskTreeRow } from "../taskTree";
+import { treeDropTarget } from "../treeOrdering";
 
-import type { TaskGroup } from "../taskWorkspace";
+import { onBoard, type TaskGroup } from "../taskWorkspace";
 const props = defineProps<{ filterFn?: ((task: Task) => boolean) | null; selectedIds?: Set<number>; group?: TaskGroup }>();
 const emit = defineEmits<{ "new-task": []; "toggle-select": [id: number] }>();
 
-const { tasks, tasksLoaded, settings, toggleTaskDone, deleteTask, reorderTasks, holdRemoteRefresh, tasksByQuadrant } = useTasks();
+const { tasks, taskIndex, tasksLoaded, settings, toggleTaskDone, deleteTask, reorderTasks, holdRemoteRefresh, tasksByQuadrant } = useTasks();
 
 const quadrants: Quadrant[] = [1, 2, 3, 4];
 const layout: Record<Quadrant, { row: number; col: number }> = {
@@ -37,49 +39,78 @@ function registerColumn(q: Quadrant, handle: ColumnHandle | null) {
 const byStatus = computed(() => {
   const pending = {} as Record<Quadrant, Task[]>;
   const done = {} as Record<Quadrant, Task[]>;
+  const total = {} as Record<Quadrant, number>;
   const hasDue = {} as Record<Quadrant, boolean>;
   const fn = props.filterFn;
   for (const q of quadrants) {
     const p: Task[] = [];
     const d: Task[] = [];
     let due = false;
+    total[q] = 0;
     for (const t of tasksByQuadrant(q)) {
-      if (t.due_at != null) due = true;
       if (t.done) {
         if (!fn || fn(t)) d.push(t);
       } else {
+        total[q]++;
+        if (fn && !fn(t)) continue;
         p.push(t);
+        if (t.due_at != null) due = true;
       }
     }
     pending[q] = p;
     done[q] = d;
     hasDue[q] = due;
   }
-  return { pending, done, hasDue };
+  return { pending, done, hasDue, total };
 });
 
-const { dragging, slot, outside, settling, ghostSize, ghostEl, setZone, setBody, onPointerDown } =
+// A new search should show every match and leave the unfiltered board untouched.
+const boardFolds = reactive(new Set<number>());
+const filterFolds = reactive(new Set<number>());
+watch(() => props.filterFn, () => filterFolds.clear());
+const collapsed = computed(() => props.filterFn ? filterFolds : boardFolds);
+const visible = computed(() => {
+  const out = {} as Record<Quadrant, TaskTreeRow[]>;
+  for (const q of quadrants) out[q] = taskTreeRows(byStatus.value.pending[q], collapsed.value);
+  return out;
+});
+
+// Reveal only the path that exists in this view. Leave independent branches folded.
+function reveal(task: Task, q = task.quadrant, folds = collapsed.value) {
+  const seen = new Set<number>();
+  let id = task.plan?.parent_id;
+  while (folds.size && id != null && !seen.has(id)) {
+    const parent = taskIndex.value.get(id);
+    if (!parent || parent.quadrant !== q || parent.done || !onBoard(parent) || (props.filterFn && !props.filterFn(parent))) break;
+    seen.add(id);
+    folds.delete(id);
+    id = parent.plan?.parent_id;
+  }
+}
+
+const { dragging, preview, slot, outside, settling, ghostSize, ghostEl, setZone, setBody, onPointerDown } =
   useBoardDrag({
-    list: (q) => byStatus.value.pending[q],
-    commit: reorderTasks,
+    list(q, task) {
+      if (q === task.quadrant) return visible.value[q];
+      // The destination may already contain the card's parent or its children.
+      // A preview must not change the real expansion state if the drag is canceled.
+      const folds = new Set(collapsed.value);
+      reveal(task, q, folds);
+      return taskTreeRows([...byStatus.value.pending[q], task], folds);
+    },
+    commit(moves, task) {
+      const saved = reorderTasks(moves);
+      reveal(task);
+      return saved;
+    },
     lock: holdRemoteRefresh,
     geometry: (q) => columns[q],
   });
 
-// Cards per quadrant; while dragging, only the source quadrant filters out the dragged card.
-const rows = computed(() => {
-  const drag = dragging.value;
-  const fn = props.filterFn;
-  const out = {} as Record<Quadrant, Task[]>;
-  for (const q of quadrants) {
-    let list = byStatus.value.pending[q];
-    if (fn) list = list.filter(fn);
-    out[q] = drag && drag.quadrant === q ? list.filter((t) => t.id !== drag.id) : list;
-  }
-  return out;
-});
-
 const inlineQ = ref<Quadrant | null>(null);
+const inlineParent = ref<Task>();
+const drafts = reactive<Record<string, string>>({});
+const draftKey = computed(() => inlineParent.value?.id ?? `q${inlineQ.value}`);
 let inlineInst: { focusInput?: () => void } | null = null;
 function setInlineRef(el: unknown) {
   if (el && typeof el === "object" && "focusInput" in el) {
@@ -87,26 +118,29 @@ function setInlineRef(el: unknown) {
   }
 }
 
-function openInlineAdd(q: Quadrant) {
-  if (inlineQ.value === q) {
+function openInlineAdd(q: Quadrant, parent?: Task) {
+  if (inlineQ.value === q && inlineParent.value?.id === parent?.id) {
     inlineInst?.focusInput?.();
     return;
   }
   inlineQ.value = q;
+  inlineParent.value = parent;
+}
+
+function closeInlineAdd(child?: Task) {
+  const target = child ?? inlineParent.value;
+  delete drafts[draftKey.value];
+  inlineQ.value = null;
+  inlineParent.value = undefined;
+  if (child) reveal(child);
+  if (target) void focusTask(target.id, target.quadrant);
 }
 
 defineExpose({ openInlineAdd });
 
-function onCardPointerDown(e: PointerEvent, task: Task) {
-  if (!props.filterFn) onPointerDown(e, task);
-}
-
-// ---- Keyboard moves (1-4 = quadrant, Alt+↑/↓ = order) ----
-
 const liveMessage = ref("");
 const editing = ref<Task | null>(null);
 
-/** 点击象限空白处 = 新建任务（一律走 AI 向导，象限由 AI 判断，仍可在向导里微调）。 */
 // 触屏上拖拽结束后，浏览器可能补发一次 click；别让它顺手打开「新建任务」向导
 let suppressClickUntil = 0;
 watch(dragging, (now, prev) => {
@@ -122,32 +156,61 @@ function onBodyClick(q: Quadrant, e: MouseEvent) {
 }
 
 /** Bring a card into view (a windowed column may not have it mounted) and focus it. */
-async function focusTask(id: number, q: Quadrant) {
-  await columns[q]?.ensureVisible(id);
+async function focusTask(id: number, q: Quadrant, disclosure = false) {
   await nextTick();
-  document.querySelector<HTMLElement>(`[data-task-id="${id}"]`)?.focus();
+  await columns[q]?.ensureVisible(id);
+  const card = columns[q]?.body.querySelector<HTMLElement>(`[data-task-id="${id}"]`);
+  (disclosure ? card?.querySelector<HTMLButtonElement>(".tree-toggle") : card)?.focus();
 }
 
 function closeEditor() {
   const edited = editing.value;
   editing.value = null;
-  // Return focus to the card that was edited.
-  if (edited) void nextTick(() => void focusTask(edited.id, edited.quadrant));
+  if (edited) {
+    reveal(edited);
+    void focusTask(edited.id, edited.quadrant);
+  }
 }
 
-function applyKeyboardMoves(task: Task, moves: TaskMove[], message: string) {
-  if (!moves.length) return;
+function toggleChildren(task: Task) {
+  if (dragging.value) return;
+  if (!collapsed.value.delete(task.id)) collapsed.value.add(task.id);
+  // Crossing the virtualization threshold can remount the entire list.
+  void focusTask(task.id, task.quadrant, document.activeElement?.matches(".tree-toggle"));
+}
+
+function navigate(task: Task, key: string) {
+  const rows = visible.value[task.quadrant];
+  const i = rows.findIndex(row => row.task.id === task.id);
+  const row = rows[i];
+  if (!row) return;
+  if (key === "ArrowLeft") {
+    if (row.hasChildren && !row.collapsed) toggleChildren(task);
+    else if (row.depth && task.plan?.parent_id != null) void focusTask(task.plan.parent_id, task.quadrant);
+    return;
+  }
+  if (key === "ArrowRight") {
+    if (!row.hasChildren) return;
+    if (row.collapsed) return toggleChildren(task);
+  }
+  const next = rows[i + (key === "ArrowUp" ? -1 : 1)];
+  if (next) void focusTask(next.task.id, task.quadrant);
+}
+
+function applyKeyboardMoves(task: Task, moves: TaskMove[]) {
+  if (!moves.length || dragging.value) return;
   void reorderTasks(moves);
-  liveMessage.value = message;
-  // The card is re-mounted (other quadrant) or re-inserted (new order); keep keyboard focus on it.
-  void nextTick(() => void focusTask(task.id, task.quadrant));
+  reveal(task);
+  const q = task.quadrant;
+  const position = visible.value[q].findIndex(row => row.task.id === task.id);
+  liveMessage.value = `已移到「${QUADRANT_META[q].name}」` + (position < 0 ? "" : `第 ${position + 1} 位`);
+  void focusTask(task.id, q);
 }
 
 function moveToQuadrant(task: Task, q: Quadrant) {
   if (task.quadrant === q) return;
-  const list = tasksByQuadrant(q);
-  const index = clampIndex(list, task.done, naturalIndex(list, task));
-  applyKeyboardMoves(task, planDrop(task, q, list, index), `已移到「${QUADRANT_META[q].name}」第 ${index + 1} 位`);
+  // Keep the task's priority. The destination tree determines its natural position.
+  applyKeyboardMoves(task, [{ id: task.id, quadrant: q, priority: task.priority }]);
 }
 
 // Deadlines: minute clock for the badges, one reminder when a deadline gets close.
@@ -158,12 +221,11 @@ const { now } = useDueReminders(tasks, (task, q) => {
 }, tasksLoaded, desktopNotify);
 
 function nudge(task: Task, delta: -1 | 1) {
-  const full = tasksByQuadrant(task.quadrant);
-  const from = full.findIndex((t) => t.id === task.id);
-  const list = full.filter((t) => t.id !== task.id);
-  const to = clampIndex(list, task.done, from + delta);
-  if (from < 0 || to === from) return;
-  applyKeyboardMoves(task, planDrop(task, task.quadrant, list, to), `已移到第 ${to + 1} 位`);
+  const target = treeDropTarget(visible.value[task.quadrant], task.id);
+  if (!target) return;
+  const to = target.slots.indexOf(target.origin) + delta;
+  if (to < 0 || to > target.siblings.length) return;
+  applyKeyboardMoves(task, planDrop(task, task.quadrant, target.siblings, to));
 }
 </script>
 
@@ -198,19 +260,23 @@ function nudge(task: Task, delta: -1 | 1) {
               :aria-label="`在${QUADRANT_META[q].name}添加任务`"
               @click="openInlineAdd(q)"
             >+</button>
-            <span class="q-count">{{ filterFn ? `${rows[q].length}/${byStatus.pending[q].length}` : byStatus.pending[q].length }}</span>
+            <span class="q-count">{{ filterFn ? `${byStatus.pending[q].length}/${byStatus.total[q]}` : byStatus.total[q] }}</span>
           </div>
           <InlineQuickAdd
             v-if="inlineQ === q"
+            :key="draftKey"
+            v-model="drafts[draftKey]"
             :ref="setInlineRef"
+            :parent="inlineParent"
             :quadrant="q"
             :group="group"
-            @close="inlineQ = null"
-            @open-wizard="inlineQ = null; emit('new-task')"
+            @close="closeInlineAdd"
+            @open-wizard="closeInlineAdd(); emit('new-task')"
           />
           <QuadrantColumn
             :quadrant="q"
-            :rows="rows[q]"
+            :rows="preview(q)?.rows ?? visible[q]"
+            :slot-depth="preview(q)?.depth ?? 0"
             :slot-index="dragging && slot?.q === q ? slot.index : null"
             :ghost-height="ghostSize.height"
             :now="byStatus.hasDue[q] ? now : undefined"
@@ -219,7 +285,10 @@ function nudge(task: Task, delta: -1 | 1) {
             @toggle="toggleTaskDone"
             @remove="deleteTask"
             @select="emit('toggle-select', $event)"
-            @pointer-down="onCardPointerDown"
+            @toggle-children="toggleChildren"
+            @add-child="openInlineAdd(q, $event)"
+            @navigate="navigate"
+            @pointer-down="onPointerDown"
             @move-to="moveToQuadrant"
             @nudge="nudge"
             @edit="editing = $event"
@@ -240,14 +309,14 @@ function nudge(task: Task, delta: -1 | 1) {
         :class="{ settling, outside }"
         :style="{ width: ghostSize.width + 'px', height: ghostSize.height + 'px' }"
       >
-        <TaskCard :task="dragging" ghost />
+        <TaskCard :task="dragging" :now="now" ghost />
       </div>
     </Teleport>
 
     <TaskEditDialog v-if="editing" :task="editing" @close="closeEditor" />
 
     <p id="board-keyboard-help" class="sr-only">
-      按数字键 1 到 4 移到对应象限，Alt 加上下方向键调整顺序，Enter 编辑，空格切换完成，Delete 删除。
+      上下键浏览，左右键折叠或展开子任务，按数字键 1 到 4 移到对应象限，Alt 加上下方向键调整同级顺序，Enter 编辑，空格切换完成，Delete 删除。
     </p>
     <div class="sr-only" aria-live="polite">{{ liveMessage }}</div>
   </div>

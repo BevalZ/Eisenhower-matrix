@@ -56,7 +56,7 @@ function change(key: keyof TaskLinks, id: number, remove = false) {
 
 <template>
   <details class="links" :open="!!plan">
-    <summary>任务关系 <span v-if="task">#{{ taskNumber(task) }}</span>
+    <summary>任务关系 <span v-if="task" class="number" :title="'#' + taskNumber(task)">#{{ taskNumber(task) }}</span>
       <span v-if="plan?.blocked_by_ids.length"> · 等待 {{ plan.blocked_by_ids.length }} 项</span>
     </summary>
     <div v-for="row in relations" :key="row.label" class="group">
@@ -92,6 +92,7 @@ function change(key: keyof TaskLinks, id: number, remove = false) {
 <style scoped>
 .links { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; font-size: 12px; }
 summary { cursor: pointer; font-weight: 600; color: var(--text); }
+.number { display: inline-block; max-width: 50%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; vertical-align: bottom; }
 summary span, .hint { color: var(--text-secondary); font-weight: 400; }
 .search, .group, .item, .matches button { display: flex; gap: 8px; align-items: center; }
 .search, .group { margin-top: 10px; }

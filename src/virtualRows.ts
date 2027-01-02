@@ -1,4 +1,4 @@
-import type { Task } from "./types";
+import type { TaskTreeRow } from "./taskTree";
 import { lowerBound } from "./ordering";
 
 /**
@@ -27,13 +27,13 @@ export interface HeightAverages {
 
 /** Measured height where we have one, otherwise the average for that shape of card. */
 export function rowHeights(
-  rows: Task[],
+  rows: TaskTreeRow[],
   measured: Map<number, number>,
   averages: HeightAverages,
 ): number[] {
   const out = new Array<number>(rows.length);
   for (let i = 0; i < rows.length; i++) {
-    const task = rows[i];
+    const task = rows[i].task;
     out[i] = measured.get(task.id) ?? (task.description ? averages.described : averages.plain);
   }
   return out;
@@ -88,6 +88,17 @@ export function rowWindow(
 /** Index of the first row whose bottom edge is below `y`. */
 function firstRowAt(offsets: Float64Array, y: number): number {
   return lowerBound(offsets.length - 1, (i) => offsets[i + 1] > y);
+}
+
+/** Keep the same row under the viewport edge when new measurements resize the spacers. */
+export function anchoredScrollTop(before: Float64Array, after: Float64Array, top: number, viewport: number) {
+  const last = before.length - 1;
+  if (top <= 0) return 0;
+  if (top + viewport >= before[last] + LIST_PADDING - 1) {
+    return Math.max(0, after[last] + LIST_PADDING - viewport);
+  }
+  const anchor = firstRowAt(before, top);
+  return Math.max(0, top + after[anchor] - before[anchor]);
 }
 
 /**

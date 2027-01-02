@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  CARD_GAP, LIST_PADDING, rowHeights, rowOffsets, rowWindow, slotIndexAt,
+  anchoredScrollTop, CARD_GAP, LIST_PADDING, rowHeights, rowOffsets, rowWindow, slotIndexAt,
 } from "./virtualRows";
+import { taskTreeRows } from "./taskTree";
 import type { Task } from "./types";
 
 function task(id: number, description = ""): Task {
@@ -46,9 +47,20 @@ describe("quadrant windowing", () => {
   });
 
   it("estimates rows it has not measured yet", () => {
-    const rows = [task(1), task(2, "描述"), task(3)];
+    const rows = taskTreeRows([task(1), task(2, "描述"), task(3)], new Set());
     const measured = new Map([[1, 70]]);
     expect(rowHeights(rows, measured, { plain: 80, described: 120 })).toEqual([70, 120, 80]);
+  });
+
+  it("keeps the top row or the bottom edge in place after measuring taller nested cards", () => {
+    const before = uniform(500, 70);
+    const after = uniform(500, 120);
+    expect(anchoredScrollTop(before, after, 0, 400)).toBe(0);
+    const top = anchoredScrollTop(before, after, before[350] + 6, 400);
+    expect(top).toBe(after[350] + 6);
+    expect(anchoredScrollTop(after, before, top, 400)).toBe(before[350] + 6);
+    const bottom = anchoredScrollTop(before, after, before[500] + LIST_PADDING - 400, 400);
+    expect(bottom).toBe(after[500] + LIST_PADDING - 400);
   });
 
   it("maps a pointer to the slot between the rows it falls between", () => {

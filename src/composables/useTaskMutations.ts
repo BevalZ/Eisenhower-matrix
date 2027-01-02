@@ -10,6 +10,7 @@ import {
 } from "../types";
 import { useTasks } from "./useTasks";
 import { useToast } from "./useToast";
+import { isThirdLevelChild } from "../taskTree";
 
 export interface QuadrantCorrection {
   taskTitle: string;
@@ -54,8 +55,15 @@ export function useTaskMutations() {
   } = useTasks();
   const toast = useToast();
 
+  function notifyChildAdded(parentId: number | null | undefined) {
+    if (parentId != null && isThirdLevelChild(parentId, taskIndex.value)) {
+      toast.show("层数过多可能会影响任务");
+    }
+  }
+
   async function createTask(input: TaskInput): Promise<Task> {
     const task = await writeTasks<Task>("create_task", { input });
+    notifyChildAdded(input.parent_id);
     tasks.value = [...tasks.value, task];
     if (task.plan) await refreshPlans();
     return task;
@@ -65,7 +73,9 @@ export function useTaskMutations() {
     const task = taskIndex.value.get(input.id);
     if (!task) throw new Error("任务已被删除");
     const previous = task.quadrant;
+    const previousParent = task.plan?.parent_id;
     await writeTasks("update_task", { input });
+    if (input.parent_id !== previousParent) notifyChildAdded(input.parent_id);
     learnFromMove(task, previous, input.quadrant);
     await refreshPlans();
   }

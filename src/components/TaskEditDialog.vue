@@ -116,7 +116,7 @@ async function save() {
   <div class="overlay" @keydown.stop @click.self="close" @keydown.esc.stop="close">
     <form class="dialog anim-popIn" role="dialog" aria-modal="true" aria-labelledby="edit-title" @submit.prevent="save">
       <div class="head">
-        <h3 id="edit-title">任务详情 <small>#{{ taskNumber(task) }}</small></h3>
+        <h3 id="edit-title">任务详情 <small :title="'#' + taskNumber(task)">#{{ taskNumber(task) }}</small></h3>
         <button type="button" class="jump" @click="notes?.focus()">写备注</button>
         <button type="button" class="close-btn" aria-label="关闭" @click="close">
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>
@@ -198,7 +198,7 @@ async function save() {
         </div>
       </fieldset>
       <label class="field">
-        <span>优先级（0-100，决定象限内的顺序）</span>
+        <span>优先级（0-100，决定象限内同级任务的顺序）</span>
         <input v-model.number="form.priority" type="number" min="0" max="100" step="any" />
       </label>
       <label class="field">
@@ -285,9 +285,11 @@ small, .source { font-size: 12px; color: var(--text-secondary); font-weight: 400
   .pair { grid-template-columns: 1fr; }
   .due-row input { min-width: 0; }
 }
+.jump, .close-btn { flex-shrink: 0; }
 .jump { color: var(--primary); margin-left: auto; margin-right: 10px; font-size: 13px; }
 .head { display: flex; align-items: center; justify-content: space-between; }
-h3 { font-size: 16px; font-weight: 700; }
+h3 { display: flex; align-items: baseline; gap: 6px; min-width: 0; white-space: nowrap; font-size: 16px; font-weight: 700; }
+h3 small { overflow-x: auto; user-select: text; margin-right: 8px; }
 .close-btn {
   display: flex; align-items: center; justify-content: center;
   width: 28px; height: 28px;

@@ -3,15 +3,16 @@ import { nextTick, onMounted, ref } from "vue";
 import { parseQuickCapture } from "../quickCapture";
 import { useTaskMutations } from "../composables/useTaskMutations";
 import { useToast } from "../composables/useToast";
+import { taskNumber } from "../taskNumber";
 import type { TaskGroup } from "../taskWorkspace";
-import { UNSCORED, type Quadrant } from "../types";
+import { UNSCORED, type Quadrant, type Task } from "../types";
 
-const props = defineProps<{ quadrant: Quadrant; group?: TaskGroup }>();
-const emit = defineEmits<{ close: []; "open-wizard": [] }>();
+const props = defineProps<{ quadrant: Quadrant; group?: TaskGroup; parent?: Task }>();
+const emit = defineEmits<{ close: [child?: Task]; "open-wizard": [] }>();
 
 const { createTask } = useTaskMutations();
 const { showError } = useToast();
-const text = ref("");
+const text = defineModel<string>({ default: "" });
 const saving = ref(false);
 const inputEl = ref<HTMLInputElement | null>(null);
 
@@ -25,7 +26,7 @@ async function focusInput() {
 onMounted(() => void focusInput());
 
 function onBlur() {
-  if (!text.value.trim() && !saving.value) emit("close");
+  if (!props.parent && !text.value.trim() && !saving.value) emit("close");
 }
 
 async function submit() {
@@ -35,8 +36,9 @@ async function submit() {
   try {
     const parsed = parseQuickCapture(raw);
     const targetQ: Quadrant = parsed.quadrant ?? props.quadrant;
-    await createTask({
-      group_id: props.group?.uid,
+    const created = await createTask({
+      group_id: props.parent?.group_id ?? props.group?.uid,
+      parent_id: props.parent?.id,
       title: parsed.title || raw,
       description: "",
       quadrant: targetQ,
@@ -47,6 +49,7 @@ async function submit() {
       recurrence: parsed.recurrence,
     });
     text.value = "";
+    if (props.parent) emit("close", created);
   } catch (err) {
     showError("添加任务失败", err);
   } finally {
@@ -60,17 +63,24 @@ defineExpose({ focusInput });
 
 <template>
   <form class="inline-add" @submit.prevent="submit">
+    <div v-if="parent" class="parent">
+      <span :title="parent.title">添加子任务 · #{{ taskNumber(parent) }} {{ parent.title }}</span>
+      <button type="button" aria-label="取消添加子任务" :disabled="saving" @click="emit('close')">×</button>
+    </div>
     <input
       ref="inputEl"
       v-model="text"
       class="inline-input"
       type="text"
       :disabled="saving"
-      :placeholder="group ? '添加到「' + group.name + '」' : '写下任务，回车添加（可带 明天 18:00、每周）…'"
+      :aria-label="parent ? '子任务标题' : '任务标题'"
+      :placeholder="parent ? '子任务标题' : group ? '添加到「' + group.name + '」' : '写下任务，回车添加（可带 明天 18:00、每周）…'"
       @keydown.esc.stop.prevent="emit('close')"
       @blur="onBlur"
     />
+    <button v-if="parent" type="submit" class="inline-ai" :disabled="saving || !text.trim()">添加</button>
     <button
+      v-else
       type="button"
       class="inline-ai"
       title="拿不准象限？打开 AI 帮分向导"
@@ -82,6 +92,7 @@ defineExpose({ focusInput });
 <style scoped>
 .inline-add {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 6px 10px;
@@ -89,6 +100,16 @@ defineExpose({ focusInput });
   background: var(--surface);
   flex-shrink: 0;
 }
+.parent {
+  flex: 0 0 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.parent span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.parent button { width: 22px; height: 22px; font-size: 16px; color: inherit; }
 .inline-input {
   flex: 1;
   min-width: 0;

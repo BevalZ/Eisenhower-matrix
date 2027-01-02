@@ -1,25 +1,26 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, TransitionGroup } from "vue";
+import type { TaskTreeRow } from "../taskTree";
+import type { ColumnGeometry } from "../composables/useBoardDrag";
 import TaskCard from "./TaskCard.vue";
 import { QUADRANT_META, type Quadrant, type Task } from "../types";
 import {
   CARD_GAP, DEFAULT_HEIGHT, DEFAULT_HEIGHT_WITH_DESCRIPTION, LIST_PADDING, WINDOW_FROM,
-  rowHeights, rowOffsets, rowWindow, slotIndexAt, type HeightAverages,
+  anchoredScrollTop, rowHeights, rowOffsets, rowWindow, slotIndexAt, type HeightAverages,
 } from "../virtualRows";
 
 /** What the board needs from a column to run drag and keyboard moves. */
-export interface ColumnHandle {
+export interface ColumnHandle extends ColumnGeometry {
   body: HTMLElement;
-  /** Drop slot for a pointer at this viewport y, or null while every card is mounted. */
-  indexAtPointer: (clientY: number) => number | null;
   /** Scroll a card into view before focusing it (windowed columns only). */
   ensureVisible: (id: number) => Promise<void>;
 }
 
 const props = defineProps<{
   quadrant: Quadrant;
-  /** Board order, without the card being dragged. */
-  rows: Task[];
+  /** Visible preorder, excluding the moving branch. */
+  rows: TaskTreeRow[];
+  slotDepth: number;
   /** Index of the drop placeholder inside this column, or null. */
   slotIndex: number | null;
   ghostHeight: number;
@@ -30,6 +31,9 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   toggle: [id: number];
+  "toggle-children": [task: Task];
+  "add-child": [task: Task];
+  navigate: [task: Task, key: string];
   remove: [id: number];
   select: [id: number];
   "pointer-down": [e: PointerEvent, task: Task];
@@ -74,7 +78,7 @@ const bottomPad = computed(() => viewWindow.value.bottomPad);
 /** Rows arriving because the list scrolled must not replay the entrance animation. */
 const enter = computed(() => !windowed.value || !scrolled.value);
 
-type Row = { key: string; slot: true } | { key: string; slot: false; task: Task };
+type Row = { key: string; slot: true } | { key: string; slot: false; tree: TaskTreeRow };
 
 /** The mounted slice of the list, with the drop placeholder at its current slot. */
 const items = computed<Row[]>(() => {
@@ -84,8 +88,8 @@ const items = computed<Row[]>(() => {
   const out: Row[] = [];
   for (let i = start; i < end; i++) {
     if (slot === i) out.push({ key: "drop-slot", slot: true });
-    const task = props.rows[i];
-    out.push({ key: `t${task.id}`, slot: false, task });
+    const tree = props.rows[i];
+    out.push({ key: `t${tree.task.id}`, slot: false, tree });
   }
   if (slot === end) out.push({ key: "drop-slot", slot: true });
   return out;
@@ -118,8 +122,8 @@ function measure() {
   if (!el || !windowed.value) return;
   const hasDescById = new Map<number, boolean>();
   for (let i = windowStart.value; i < windowEnd.value; i++) {
-    const task = props.rows[i];
-    if (task) hasDescById.set(task.id, Boolean(task.description));
+    const task = props.rows[i].task;
+    hasDescById.set(task.id, Boolean(task.description));
   }
   let plain = 0;
   let plainCount = 0;
@@ -157,7 +161,17 @@ function measure() {
       changed = true;
     }
   }
-  if (changed) version.value++;
+  if (changed) refreshOffsets(el);
+}
+
+// A deep branch can be taller than the cards first measured at the top. Correct the
+// virtual window and its physical scroll position together, before the next paint.
+function refreshOffsets(el: HTMLElement) {
+  const before = offsets.value;
+  version.value++;
+  const top = anchoredScrollTop(before, offsets.value, el.scrollTop, el.clientHeight);
+  scrollTop.value = top;
+  if (Math.abs(top - el.scrollTop) > 0.5) void nextTick(() => { el.scrollTop = top; });
 }
 
 function forwardPointerDown(e: PointerEvent, task: Task) {
@@ -172,7 +186,18 @@ function forwardNudge(task: Task, delta: -1 | 1) {
 
 function handle(): ColumnHandle | null {
   const el = body.value;
-  return el ? { body: el, indexAtPointer, ensureVisible } : null;
+  return el ? { body: el, indexAtPointer, ensureVisible, restorePosition } : null;
+}
+
+function restorePosition(id: number, top: number) {
+  const el = body.value;
+  if (!el) return;
+  const start = windowed.value
+    ? offsets.value[props.rows.findIndex(row => row.task.id === id)]
+    : el.querySelector<HTMLElement>(`[data-task-id="${id}"]`)?.offsetTop;
+  if (start == null) return;
+  el.scrollTop = start - top;
+  scrollTop.value = el.scrollTop;
 }
 
 /** Pointer y (viewport coords) to a slot index; null while the column renders every card. */
@@ -189,7 +214,7 @@ function indexAtPointer(clientY: number): number | null {
 async function ensureVisible(id: number) {
   const el = body.value;
   if (!el || !windowed.value) return;
-  const index = props.rows.findIndex((task) => task.id === id);
+  const index = props.rows.findIndex(row => row.task.id === id);
   if (index < 0) return;
   const start = offsets.value[index] - LIST_PADDING;
   const end = offsets.value[index + 1] - LIST_PADDING;
@@ -215,7 +240,7 @@ onMounted(() => {
     if (!windowed.value) return;
     // A width change reflows every card, so the measured heights have to be refreshed.
     heights.clear();
-    version.value++;
+    refreshOffsets(el);
     scheduleMeasure();
   });
   observer.observe(el);
@@ -243,6 +268,7 @@ onBeforeUnmount(() => {
       :is="windowed ? 'div' : TransitionGroup"
       v-bind="windowed ? undefined : { tag: 'div', name: 'card', css: false }"
       class="q-list"
+      :style="windowed ? { minHeight: offsets[rows.length] - LIST_PADDING + 'px' } : undefined"
       role="list"
     >
       <div v-if="topPad" key="top-pad" class="v-pad" :style="{ height: topPad + 'px' }" aria-hidden="true"></div>
@@ -250,17 +276,23 @@ onBeforeUnmount(() => {
         <div
           v-if="row.slot"
           class="drop-slot"
-          :style="{ height: ghostHeight + 'px' }"
+          :style="{ height: ghostHeight + 'px', '--depth': slotDepth }"
           aria-hidden="true"
         ></div>
         <TaskCard
           v-else
-          :task="row.task"
+          :task="row.tree.task"
+          :depth="row.tree.depth"
+          :has-children="row.tree.hasChildren"
+          :collapsed="row.tree.collapsed"
           :enter="enter"
-          :now="row.task.due_at == null ? undefined : now"
-          :selected="selectedIds?.has(row.task.id)"
+          :now="row.tree.task.due_at == null ? undefined : now"
+          :selected="selectedIds?.has(row.tree.task.id)"
           @vue:updated="scheduleMeasure"
           @toggle="emit('toggle', $event)"
+          @toggle-children="emit('toggle-children', $event)"
+          @add-child="emit('add-child', $event)"
+          @navigate="(task, key) => emit('navigate', task, key)"
           @remove="emit('remove', $event)"
           @select="emit('select', $event)"
           @pointer-down="forwardPointerDown"
@@ -291,8 +323,12 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 10px;
 }
+/* WebKit can clamp scrollTop as the old slice unmounts. Keep the full height
+   throughout the patch and avoid even one frame of height interpolation. */
+.q-list, .v-pad { transition-property: none; }
 .v-pad { width: 100%; }
 .empty {
   display: flex;
@@ -315,6 +351,13 @@ onBeforeUnmount(() => {
 /* Siblings glide out of the way (FLIP via TransitionGroup move class). */
 .q-list > .card-move {
   transition: transform 0.2s var(--ease);
+}
+/* Keep increasing the inset on deep branches without squeezing out the controls. */
+.q-list > .task-card, .drop-slot {
+  margin-inline-start: min(calc(16px * var(--depth)), calc(var(--inset, 42%) * var(--depth) / (var(--depth) + 5)));
+}
+@media (max-width: 720px) {
+  .q-list { --inset: 26%; }
 }
 .drop-slot {
   box-sizing: border-box;

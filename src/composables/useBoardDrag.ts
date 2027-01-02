@@ -1,8 +1,9 @@
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import type { Quadrant, Task } from "../types";
+import type { TaskTreeRow } from "../taskTree";
+import { treeDropTarget } from "../treeOrdering";
 import {
   TOUCH_HOLD_MS,
-  clampIndex,
   edgeScrollSpeed,
   lowerBound,
   pickQuadrant,
@@ -24,13 +25,15 @@ export interface DropSlot {
 export interface ColumnGeometry {
   /** Drop slot for a pointer at this viewport y, or null when the column has every card mounted. */
   indexAtPointer: (clientY: number) => number | null;
+  /** Return a card to its previous position in this viewport on cancellation. */
+  restorePosition: (id: number, top: number) => void;
 }
 
 interface Options {
-  /** Quadrant in board order, including the dragged task. */
-  list: (q: Quadrant) => Task[];
+  /** Visible rows with the moving task included, even in a prospective destination. */
+  list: (q: Quadrant, task: Task) => TaskTreeRow[];
   /** Apply moves (optimistic part must run synchronously) and resolve once saved. */
-  commit: (moves: TaskMove[]) => Promise<void>;
+  commit: (moves: TaskMove[], task: Task) => Promise<void>;
   /** Called when a drag starts; the returned function is called after the drop is saved. */
   lock: () => () => void;
   /** Columns that window their lists answer the drop slot from stored offsets instead of the DOM. */
@@ -52,13 +55,17 @@ export function useBoardDrag(opts: Options) {
 
   const zones = new Map<Quadrant, HTMLElement>();
   const bodies = new Map<Quadrant, HTMLElement>();
-  // Stable during a drag: only the dragged card's source quadrant needs filtering.
-  const dropLists = computed(() => {
-    const drag = dragging.value;
-    return Object.fromEntries(([1, 2, 3, 4] as Quadrant[]).map((q) =>
-      [q, drag && drag.quadrant === q ? opts.list(q).filter((task) => task.id !== drag.id) : opts.list(q)],
-    )) as Record<Quadrant, Task[]>;
-  });
+  // Build a slot map lazily on first entry into each quadrant, once per drag.
+  function targetFor(q: Quadrant) {
+    return computed(() => {
+      const task = dragging.value;
+      return task && treeDropTarget(opts.list(q, task), task.id);
+    });
+  }
+  const targets = { 1: targetFor(1), 2: targetFor(2), 3: targetFor(3), 4: targetFor(4) };
+  function preview(q: Quadrant) {
+    return q === dragging.value?.quadrant || q === slot.value?.q ? targets[q].value : null;
+  }
   const cardNodes = new Map<Quadrant, NodeListOf<HTMLElement>>();
   let cachedZoneRects: ZoneRect[] | null = null;
   const cachedBodyRects = new Map<Quadrant, DOMRect>();
@@ -77,6 +84,7 @@ export function useBoardDrag(opts: Options) {
   let offsetY = 0;
   let pending: { task: Task; card: HTMLElement } | null = null;
   let origin: DropSlot | null = null;
+  let originTop = 0;
   let raf = 0;
   let unlock: (() => void) | null = null;
   // Touch gestures that start on a card either scroll the list or drag the card; cards set
@@ -180,10 +188,17 @@ export function useBoardDrag(opts: Options) {
     offsetX = startX - rect.left;
     offsetY = startY - rect.top;
     ghostSize.value = { width: rect.width, height: rect.height };
-    origin = { q: task.quadrant, index: opts.list(task.quadrant).findIndex((t) => t.id === task.id) };
+    dragging.value = task;
+    const source = targets[task.quadrant].value;
+    if (!source) {
+      dragging.value = null;
+      reset();
+      return;
+    }
+    origin = { q: task.quadrant, index: source.origin };
+    originTop = card.offsetTop - (bodies.get(task.quadrant)?.scrollTop ?? 0);
     slot.value = { ...origin };
     outside.value = false;
-    dragging.value = task;
     unlock = opts.lock();
     window.getSelection()?.removeAllRanges();
     document.documentElement.classList.add("board-dragging");
@@ -222,7 +237,8 @@ export function useBoardDrag(opts: Options) {
     if (!task) return null;
     const q = pickQuadrant(x, y, zoneRects());
     outside.value = q === null;
-    setSlot(q === null ? origin : { q, index: slotIndex(q, task) });
+    const list = q && targets[q].value;
+    setSlot(q && list ? { q, index: list.slotAt(slotIndex(q)) } : origin);
     return q;
   }
 
@@ -245,14 +261,13 @@ export function useBoardDrag(opts: Options) {
     return r;
   }
 
-  function slotIndex(q: Quadrant, task: Task): number {
-    const list = dropLists.value[q];
+  function slotIndex(q: Quadrant): number {
     // A windowed column has rows mounted out of sight: it answers from its own offsets, which
     // is the same binary search over midpoints the DOM path below performs.
     const windowed = opts.geometry?.(q)?.indexAtPointer(y);
-    if (windowed != null) return clampIndex(list, task.done, windowed);
+    if (windowed != null) return windowed;
     const body = bodies.get(q);
-    if (!body) return clampIndex(list, task.done, list.length);
+    if (!body) return 0;
     // offsetTop ignores the FLIP transforms of cards that are still animating.
     const top = bodyRect(q, body).top + body.clientTop - body.scrollTop;
     let cards = cardNodes.get(q);
@@ -260,8 +275,7 @@ export function useBoardDrag(opts: Options) {
       cards = body.querySelectorAll<HTMLElement>("[data-task-id]");
       cardNodes.set(q, cards);
     }
-    const index = lowerBound(cards.length, (i) => y <= top + cards![i].offsetTop + cards![i].offsetHeight / 2);
-    return clampIndex(list, task.done, index);
+    return lowerBound(cards.length, (i) => y <= top + cards![i].offsetTop + cards![i].offsetHeight / 2);
   }
 
   function autoScroll(q: Quadrant): boolean {
@@ -294,11 +308,19 @@ export function useBoardDrag(opts: Options) {
     }
     x = e.clientX;
     y = e.clientY;
+    const previousQ = slot.value?.q;
     track();
+    // A fast release can enter a quadrant before the next frame has rendered its preview.
+    if (previousQ !== slot.value?.q) {
+      await nextTick();
+      if (!dragging.value || settling.value) return;
+      track();
+    }
     const target = slot.value;
+    const list = target && targets[target.q].value;
     const moves =
-      target && !sameSlot(target, origin)
-        ? planDrop(task, target.q, dropLists.value[target.q], target.index)
+      target && list && !sameSlot(target, origin)
+        ? planDrop(task, target.q, list.siblings, list.slots.indexOf(target.index))
         : [];
     if (!moves.length) {
       await cancel();
@@ -307,18 +329,22 @@ export function useBoardDrag(opts: Options) {
     removePointerListeners();
     settling.value = true;
     await settleGhost();
-    finish(opts.commit(moves));
+    finish(opts.commit(moves, task));
   }
 
   /** Fly the ghost back to where the card came from. */
   async function cancel() {
     if (!dragging.value || settling.value) return;
+    const { quadrant, id } = dragging.value;
     removePointerListeners();
     setSlot(origin);
     outside.value = false;
     settling.value = true;
     await settleGhost();
     finish(Promise.resolve());
+    // Removing a large branch can change both the scroll range and the estimated heights.
+    await nextTick();
+    opts.geometry?.(quadrant)?.restorePosition(id, originTop);
   }
 
   /** Animate the ghost onto the placeholder of the current slot. */
@@ -410,15 +436,19 @@ export function useBoardDrag(opts: Options) {
     if (el) placeGhost();
   }, { flush: "post" });
 
-  // Card elements change only when dropLists changes; moving the placeholder slot keeps the same cards.
-  watch(dropLists, () => cardNodes.clear(), { flush: "post" });
+  // Entering a destination can expose a previously collapsed path. Measure the
+  // preview once it's mounted, even if the pointer hasn't moved since entry.
+  watch(() => slot.value?.q, () => {
+    cardNodes.clear();
+    if (dragging.value && !settling.value) schedule();
+  }, { flush: "post" });
 
   onBeforeUnmount(() => {
     if (dragging.value) finish(Promise.resolve());
     else reset();
   });
 
-  return { dragging, slot, outside, settling, ghostSize, ghostEl, setZone, setBody, onPointerDown };
+  return { dragging, preview, slot, outside, settling, ghostSize, ghostEl, setZone, setBody, onPointerDown };
 }
 
 function sameSlot(a: DropSlot | null, b: DropSlot | null): boolean {
