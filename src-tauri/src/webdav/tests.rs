@@ -19,6 +19,7 @@ struct Dav {
     body: Option<String>,
     version: usize,
     tags: bool,
+    unquoted: bool,
     omit_put_tag: bool,
     reject_upload: bool,
     requests: Vec<Request>,
@@ -31,6 +32,7 @@ impl Dav {
             body: None,
             version: 0,
             tags: true,
+            unquoted: false,
             omit_put_tag: false,
             reject_upload: false,
             requests: vec![],
@@ -110,7 +112,7 @@ impl Dav {
                 };
                 before(self, &request);
                 assert!(self.requests.len() < 6, "unbounded retries");
-                let current = format!("\"v{}\"", self.version);
+                let current = self.tag();
                 let status = match &request {
                     Get(_) if self.body.is_none() => 404,
                     Get(Some(tag)) if *tag == current => 304,
@@ -125,7 +127,7 @@ impl Dav {
                 };
                 self.requests.push(request);
                 let tag = if self.tags && (status == 200 || (status == 201 && !self.omit_put_tag)) {
-                    format!("ETag: \"v{}\"\r\n", self.version)
+                    format!("ETag: {}\r\n", self.tag())
                 } else {
                     String::new()
                 };
@@ -602,4 +604,36 @@ fn only_single_strong_validators_can_authorize_replacement() {
     for tag in ["*", "W/\"v1\"", "v1", "\"v1\", \"v2\"", "\"a b\""] {
         assert!(!strong_etag(tag));
     }
+}
+
+impl Dav {
+    fn tag(&self) -> String {
+        if self.unquoted {
+            format!("cloud_version-{}", self.version)
+        } else {
+            format!("\"v{}\"", self.version)
+        }
+    }
+}
+
+#[tokio::test]
+async fn reproduce_v3140_jianguoyun_upload_failure() {
+    let mut dav = Dav::new().await;
+    let local = Db::open_in_memory().unwrap();
+    let remote = Db::open_in_memory().unwrap();
+    add(&local, "local", None);
+    add(&remote, "peer", None);
+    dav.replace_from(&remote);
+    dav.unquoted = true;
+    let err = dav.interleave(&local, |_, _| {}).await.err().expect("expected the v3.14.0 error");
+    assert!(err.contains("版本号无法保护写入"));
+    assert_eq!(dav.requests, [Get(None)]);
+    assert_eq!(dav.titles(), ["peer"]);
+    assert_eq!(local.get_tasks().unwrap().len(), 2);
+    println!("v3.14.0 unquoted ETag rejected: {err}. GET only. Both local tasks retained.");
+    dav.unquoted = false;
+    dav.round(&local).await;
+    assert_eq!(dav.requests, [Get(None), Replace("\"v1\"".into())]);
+    assert_eq!(dav.titles(), ["local", "peer"]);
+    println!("v3.14.0 quoted control uploaded both tasks.");
 }

@@ -960,3 +960,17 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod baseline_status {
+    use super::*;
+
+    #[test]
+    fn reproduce_v3140_empty_and_prefixed_status() {
+        let json = r#"{"BackendState":"Running","Self":{"HostName":"Laptop","TailscaleIPs":["100.64.0.7"]}}"#;
+        assert!(parse_status(json).running);
+        for raw in ["", &format!("Warning: CLI and server versions differ\n{json}")] {
+            assert_eq!(parse_status(raw).message, "无法解析 Tailscale 状态");
+        }
+    }
+}
